@@ -601,11 +601,11 @@ impl ChatApi for CortexClient {
         }
         let response = self.authenticated(self.client.get(format!("{}/remote/sessions/{remote}/outputs/{chat}/{output}/children/{child}/events?after={after}",self.base)).header("Accept","text/event-stream"),false).send().map_err(|_|ChatFailure::Connection)?;
         let response = Self::checked(response)?;
-        if !response
+        if response
             .headers()
             .get("content-type")
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.split(';').next() == Some("text/event-stream"))
+            .is_none_or(|v| v.split(';').next() != Some("text/event-stream"))
         {
             return Err(ChatFailure::InvalidResponse);
         }

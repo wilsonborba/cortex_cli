@@ -5917,6 +5917,10 @@ mod tests {
                     "tool_call",
                     json!({"call_id":"30000000-0000-4000-8000-000000000031","name":"view_file","arguments":{"path":"example.txt","start_line":1}}),
                 ),
+                (
+                    "tool_result_accepted",
+                    json!({"protocol_version":1,"session_id":"10000000-0000-4000-8000-000000000001","output_id":"20000000-0000-4000-8000-000000000002","call_id":"30000000-0000-4000-8000-000000000031","name":"view_file"}),
+                ),
                 ("stage", json!({"stage":"answer","status":"started"})),
                 (
                     "step",
