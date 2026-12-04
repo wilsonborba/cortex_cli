@@ -2,6 +2,8 @@ name: CLI release artifacts
 
 on:
   push:
+    branches:
+      - feature/cli-release-packaging
     tags:
       - 'v*'
   workflow_dispatch:
@@ -21,6 +23,7 @@ jobs:
         id: version
         env:
           EVENT_NAME: ${{ github.event_name }}
+          GIT_REF: ${{ github.ref }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           package_version="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)"
@@ -28,7 +31,7 @@ jobs:
             echo "Cargo.toml must declare a stable X.Y.Z package version." >&2
             exit 1
           fi
-          if [[ "$EVENT_NAME" == push ]]; then
+          if [[ "$GIT_REF" == refs/tags/* ]]; then
             if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
               echo "Expected a stable vX.Y.Z tag, got: $RELEASE_TAG" >&2
               exit 1
@@ -38,6 +41,9 @@ jobs:
               echo "Tag version $tag_version does not match Cargo.toml $package_version" >&2
               exit 1
             fi
+          elif [[ "$EVENT_NAME" == push && "$GIT_REF" != refs/heads/feature/cli-release-packaging ]]; then
+            echo "Unexpected push ref: $GIT_REF" >&2
+            exit 1
           fi
           echo "version=$package_version" >> "$GITHUB_OUTPUT"
 
