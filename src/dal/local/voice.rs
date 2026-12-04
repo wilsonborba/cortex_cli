@@ -464,6 +464,11 @@ fn transcribe_with_model(
     model: &Path,
     cancel: &Arc<AtomicBool>,
 ) -> Result<String, VoiceFailure> {
+    // whisper.cpp emits model diagnostics and decoded token text through its
+    // process-wide C logging callback even when FullParams print flags are off.
+    // With whisper-rs' default no-backend features this hook suppresses those
+    // logs; transcription errors still return through the Result below.
+    whisper_rs::install_logging_hooks();
     let path = model.to_str().ok_or(VoiceFailure::Model)?;
     let context = WhisperContext::new_with_params(path, WhisperContextParameters::default())
         .map_err(|_| VoiceFailure::Transcription)?;
