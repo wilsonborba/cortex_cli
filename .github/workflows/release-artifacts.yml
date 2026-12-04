@@ -1,0 +1,166 @@
+name: CLI release artifacts
+
+on:
+  push:
+    branches:
+      - feature/cli-release-packaging
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  resolve-version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GIT_REF: ${{ github.ref }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          package_version="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)"
+          if [[ ! "$package_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Cargo.toml must declare a stable X.Y.Z package version." >&2
+            exit 1
+          fi
+          if [[ "$GIT_REF" == refs/tags/* ]]; then
+            if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Expected a stable vX.Y.Z tag, got: $RELEASE_TAG" >&2
+              exit 1
+            fi
+            tag_version="${RELEASE_TAG#v}"
+            if [[ "$tag_version" != "$package_version" ]]; then
+              echo "Tag version $tag_version does not match Cargo.toml $package_version" >&2
+              exit 1
+            fi
+          elif [[ "$EVENT_NAME" == push && "$GIT_REF" != refs/heads/feature/cli-release-packaging ]]; then
+            echo "Unexpected push ref: $GIT_REF" >&2
+            exit 1
+          fi
+          echo "version=$package_version" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: ${{ matrix.target }}
+    needs: resolve-version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - runner: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            libasound2-dev libdbus-1-dev pkg-config
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install 1.91.1 --profile minimal
+          rustup default 1.91.1
+
+      - name: Build native CLI
+        run: cargo build --locked --release --bin cortex
+
+      - name: Run release installer and CLI fixtures
+        run: >-
+          cargo test --locked --release
+          --test install_script --test package_release --test cli
+
+      - name: Check release binary version
+        env:
+          EXPECTED_VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          actual="$(target/release/cortex --version)"
+          expected="Cortex $EXPECTED_VERSION"
+          if [[ "$actual" != "$expected" ]]; then
+            echo "Expected '$expected', got '$actual'" >&2
+            exit 1
+          fi
+
+      - name: Package archive and checksum
+        env:
+          RELEASE_TARGET: ${{ matrix.target }}
+        run: |
+          staging="$RUNNER_TEMP/cortex-release"
+          mkdir -p "$staging"
+          scripts/package-release.sh \
+            --version '${{ needs.resolve-version.outputs.version }}' \
+            --target "$RELEASE_TARGET" \
+            --binary target/release/cortex \
+            --output-dir "$staging"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cortex-${{ matrix.target }}
+          path: ${{ runner.temp }}/cortex-release/*
+          if-no-files-found: error
+          retention-days: 14
+
+  assemble-release:
+    needs: [resolve-version, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all native artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cortex-*
+          path: ${{ runner.temp }}/cortex-release-input
+          merge-multiple: false
+
+      - name: Assemble and verify complete release bundle
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          input="$RUNNER_TEMP/cortex-release-input"
+          output="$RUNNER_TEMP/cortex-release"
+          mkdir -p "$output"
+          : > "$output/SHA256SUMS"
+          for target in \
+            x86_64-unknown-linux-gnu \
+            aarch64-unknown-linux-gnu \
+            x86_64-apple-darwin \
+            aarch64-apple-darwin; do
+            artifact="$input/cortex-$target"
+            archive="cortex-v${VERSION}-${target}.tar.gz"
+            checksums="$artifact/SHA256SUMS"
+            [[ -f "$artifact/$archive" && -f "$checksums" ]]
+            mapfile -t entries < "$checksums"
+            [[ "${#entries[@]}" -eq 1 ]]
+            read -r digest name extra <<< "${entries[0]}"
+            [[ "$digest" =~ ^[[:xdigit:]]{64}$ ]]
+            [[ "$name" == "$archive" && -z "${extra:-}" ]]
+            cp "$artifact/$archive" "$output/$archive"
+            printf '%s  %s\n' "$digest" "$name" >> "$output/SHA256SUMS"
+          done
+          [[ "$(wc -l < "$output/SHA256SUMS")" -eq 4 ]]
+          (cd "$output" && sha256sum --check SHA256SUMS)
+
+      - name: Upload complete release candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: cortex-release-v${{ needs.resolve-version.outputs.version }}
+          path: ${{ runner.temp }}/cortex-release/*
+          if-no-files-found: error
+          retention-days: 14

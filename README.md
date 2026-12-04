@@ -1,0 +1,222 @@
+# Cortex CLI
+
+Cortex in the terminal for Linux and macOS. Sign in through the normal Asodya
+browser flow, then use an inline conversation or print one answer.
+
+## Build and install
+
+Install Rust 1.91.1 or newer with Cargo, rustfmt and Clippy. From this repository:
+
+```sh
+cargo build --locked --release
+cargo install --locked --path .
+cortex --help
+cortex --version
+```
+
+Install the latest published stable Linux or macOS release with the public
+installer command:
+
+```sh
+curl -fsSL https://cortex.asodya.com/install.sh | bash
+```
+
+This installs to `~/.local/bin/cortex` by default and does not edit shell
+configuration. The command works only after an owner-authorized stable release
+and its checksum manifest are published.
+The CLI package targets x86_64 and aarch64 Linux, plus Intel and Apple silicon
+macOS; each archive must be built on its matching native platform. Android and
+iOS are not CLI package targets. The installer verifies SHA-256 checksums and
+does not claim or verify a release signature.
+
+Cargo installs `cortex` into its bin directory. Add that directory to your `PATH`.
+No account or provider credential is needed for these commands. A versioned
+release installer is prepared in `scripts/install.sh`; it downloads only the
+requested Linux or macOS build and verifies its SHA-256 entry before installing.
+Preview the selected asset and destination without network access or writes:
+
+```sh
+scripts/install.sh --version 0.1.0 --dry-run
+```
+
+For each native release build, stage its executable and checksum entry without
+publishing anything:
+
+```sh
+scripts/package-release.sh --version 0.1.0 --target x86_64-unknown-linux-gnu \
+  --binary target/release/cortex --output-dir /path/to/release-staging --dry-run
+```
+
+Run once per target in the same staging directory after reviewing the output.
+The package script writes a one-file archive and appends its SHA-256 entry to
+`SHA256SUMS`; release upload and tagging remain owner-controlled. A stable
+version tag matching `Cargo.toml` runs the native build matrix. A manual
+workflow run builds the selected ref using its `Cargo.toml` version, so candidate
+assets can be checked before making a release tag. After all four native builds
+pass, the workflow uploads a `cortex-release-v<version>` artifact containing the
+four versioned archives and one complete `SHA256SUMS` file. Per-target build
+artifacts are also retained for 14 days. The workflow does not publish a GitHub
+Release.
+
+The installer is usable only after an owner-authorized release publishes the
+matching archive and `SHA256SUMS` file. It does not edit shell configuration or
+sign in to Asodya. Linux release binaries use the system D-Bus and ALSA runtime
+libraries. A Secret Service session with an unlocked keyring is needed to keep
+credentials between runs; microphone capture uses the system ALSA audio device.
+
+Linux builds also need the D-Bus and ALSA development packages plus `pkg-config`.
+Debian and Ubuntu provide these as `libdbus-1-dev`, `libasound2-dev` and
+`pkg-config`. macOS uses the system Keychain for credentials and CoreAudio for
+microphone capture. Voice transcription downloads a local model on first use.
+The HTTP and app-context adapters use Rust cryptography.
+
+## Sign in
+
+```sh
+cortex login
+cortex logout
+```
+
+Open the printed link. Check that the browser shows the same four-character code.
+Sign in, return to the terminal and press Enter. Each Enter sends one Finish
+request. The CLI does not poll. If login is not finished, complete it in the
+browser and press Enter again. Type `cancel` or send end-of-input to cancel the
+pending login through the gateway.
+
+The success message shows the approximate login location when available. A country
+code is used when no localized country name is available. Unknown location shows
+`Logged in`.
+
+The OS keyring stores only this device session. Linux needs an unlocked Secret
+Service keyring; macOS uses Keychain. The CLI never saves credentials in a plain
+file. If secure storage is unavailable, the session stays in process memory and
+the next process must sign in again. `logout` revokes only the current session.
+If the gateway does not confirm logout, credentials remain for an explicit retry.
+
+Asodya sign-in does not grant access to external provider subscriptions. There is
+no Asodya API-key login option. Native login must be enabled in the deployed
+gateway and auth application. Local contract tests do not verify that deployment.
+
+## External providers
+
+Use your own API key for a supported provider. This key is separate from the
+Asodya session. The CLI asks for the key without terminal echo and stores it in
+the OS keyring. It does not read keys from shell arguments, environment
+variables, or files.
+
+```sh
+cortex provider set openrouter
+cortex provider set openai
+cortex provider set anthropic
+cortex provider set gemini
+cortex provider list
+cortex provider remove openai
+cortex --print 'Explain this idea' --provider openai --model <model-id>
+```
+
+The provider name and model ID select a documented API-key request. The CLI
+does not sign in to another provider account, use another product's token, or
+register a provider account. Provider charges follow the user's provider terms.
+External provider mode currently sends one prompt and prints one complete text
+answer. It does not use the Asodya conversation history or tools.
+
+Use these provider API guides to create keys and select model IDs:
+
+- [OpenRouter API authentication](https://openrouter.ai/docs/api/reference/authentication)
+- [OpenAI API keys](https://platform.openai.com/api-keys)
+- [Anthropic API keys](https://console.anthropic.com/settings/keys)
+- [Gemini API keys](https://ai.google.dev/gemini-api/docs/api-key)
+
+The requests use the [OpenRouter chat API](https://openrouter.ai/docs/api/api-reference/chat/create-a-chat-completion),
+[OpenAI chat API](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create),
+[Anthropic Messages API](https://platform.claude.com/docs/en/api/messages/create),
+and [Gemini generateContent API](https://ai.google.dev/api/generate-content).
+
+## Chat
+
+```sh
+cortex
+cortex --print 'Explain this idea'
+cortex --continue
+cortex --conversation <chat-id>
+cortex --remote-control
+```
+
+`-p`, `-c` and `-r` are the short forms. `--resume` also selects a chat by ID.
+Continue selects the most recently updated Cortex chat, including pinned chats.
+An explicit conversation shows its most recent history before the next prompt.
+
+Press Enter to send the prompt. Pasted line breaks stay in the prompt and do not
+send it. Ctrl+O expands or collapses real server activity for this session.
+Elapsed time uses the clock. A recent average appears only when the server
+supplies one. Ctrl+D exits an empty prompt. Normal terminal selection and copy
+work without mouse capture or an alternate screen.
+
+`--remote-control` keeps the interactive CLI connected to the Cortex phone
+session while it runs. Prompts sent from the phone enter the same chat, and
+existing file IDs attached by the phone are passed through as references; the
+CLI does not upload local files. Progress and answer text are sent back to the
+phone. The CLI must remain open and signed in for remote control to work. A
+phone cancellation requests the same server cancellation as Ctrl+C. Phone
+approval responses are acknowledged in the terminal.
+
+Print mode writes answer text to stdout. Login prompts use stderr when needed.
+It does not add terminal colours to the answer. Set `NO_COLOR` to disable colour
+in the interactive client.
+
+Ctrl+C requests cancellation once the server accepts an output. If the
+connection fails after acceptance, the client reconnects to that exact output
+and continues after the last received event. It never resends a prompt on a
+connection failure. Before acceptance, Ctrl+C disconnects; the remote request
+may continue. Resume a running conversation without a new prompt to replay and
+follow its output. No local commands or filesystem tools run from this chat
+client.
+
+Hold Space to dictate into the prompt, then edit the transcript before pressing
+Enter. Esc cancels recording. Audio is captured in memory and transcribed on the
+device; it is not written to disk or sent to a service. The multilingual
+`small-q5_1` model downloads on first voice use from the public whisper.cpp model
+repository and is SHA-256 checked before it is kept in the user cache. Remove it
+with `cortex voice --remove-model`.
+
+The CLI probes for Kitty keyboard press/release support. Kitty, Alacritty, foot,
+Ghostty, Rio and WezTerm with `enable_kitty_keyboard` enabled can use
+press/release detection, so recording starts after a short hold and stops on
+release. Other terminals use key-repeat detection: a short press inserts a
+space, holding starts recording when repeat events begin, and recording stops
+after repeat events pause. This fallback timing depends on the terminal and
+operating system keyboard repeat settings.
+
+## Checks
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-targets
+cargo build --locked --release
+```
+
+Run the same commands on macOS with its native Rust toolchain. Apple
+silicon uses `aarch64-apple-darwin`; Intel Macs use `x86_64-apple-darwin`.
+On macOS with Rust 1.91.1 installed:
+
+```sh
+rustup run 1.91.1 cargo fmt --all -- --check
+rustup run 1.91.1 cargo clippy --locked --all-targets -- -D warnings
+rustup run 1.91.1 cargo test --locked --all-targets
+rustup run 1.91.1 cargo build --locked --release
+./target/release/cortex --help
+./target/release/cortex --version
+```
+
+Use a native Apple silicon or Intel Mac for its architecture. A Linux build does
+not verify macOS linking or runtime behavior.
+
+## Structure
+
+`src/core` holds settings and diagnostics. `src/dal` holds local and remote data
+adapters. `src/domain` holds business models and services. `src/presentation/cli`
+separates commands, handlers, formatters and machine outputs. `src/app.rs` composes
+the application, and `src/main.rs` starts it.
+
+The CLI writes ordinary terminal output. It does not enter an alternate screen.

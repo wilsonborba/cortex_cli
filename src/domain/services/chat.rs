@@ -1,0 +1,387 @@
+//! Conversation selection and stream state from actual Cortex event data.
+
+use crate::{
+    dal::remote::sse::SseDecoder,
+    domain::models::{
+        chat::{ChatFailure, ChatPage, ChatSummary, StreamEvent, valid_id},
+        tools::{OutputActionReceipt, ToolRequest, ToolResult},
+    },
+};
+use serde_json::Value;
+use std::io::Read;
+
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct BoundChildDetail {
+    pub child_id: String,
+    pub parent_chat_session_id: Option<String>,
+    pub parent_output_id: Option<String>,
+    pub parent_call_id: Option<String>,
+    pub child_chat_session_id: Option<String>,
+    pub child_output_id: Option<String>,
+    pub status: String,
+}
+
+pub trait ChatApi: Send + Sync {
+    fn upload_temporary_text(&self, _name: &str, _text: &str) -> Result<String, ChatFailure> {
+        Err(ChatFailure::SourceUnavailable)
+    }
+    fn send(&self, chat: Option<&str>, text: &str) -> Result<Box<dyn Read + Send>, ChatFailure>;
+    fn send_with_files(
+        &self,
+        chat: Option<&str>,
+        text: &str,
+        file_ids: &[String],
+    ) -> Result<Box<dyn Read + Send>, ChatFailure> {
+        if file_ids.is_empty() {
+            self.send(chat, text)
+        } else {
+            Err(ChatFailure::InvalidInput)
+        }
+    }
+    fn send_tools_with_files(
+        &self,
+        chat: Option<&str>,
+        text: &str,
+        file_ids: &[String],
+    ) -> Result<Box<dyn Read + Send>, ChatFailure> {
+        self.send_with_files(chat, text, file_ids)
+    }
+    fn submit_tool_result(
+        &self,
+        _chat: &str,
+        _output: &str,
+        _result: &ToolResult,
+    ) -> Result<(), ChatFailure> {
+        Err(ChatFailure::InvalidResponse)
+    }
+    fn register_bound_child(
+        &self,
+        _remote_session: &str,
+        _chat: &str,
+        _output: &str,
+        _call_id: &str,
+    ) -> Result<String, ChatFailure> {
+        Err(ChatFailure::InvalidResponse)
+    }
+    fn bound_child_events(
+        &self,
+        _remote_session: &str,
+        _child_id: &str,
+        _after: u64,
+    ) -> Result<Box<dyn Read + Send>, ChatFailure> {
+        Err(ChatFailure::InvalidResponse)
+    }
+    fn bound_child_detail(
+        &self,
+        _remote_session: &str,
+        _child_id: &str,
+    ) -> Result<BoundChildDetail, ChatFailure> {
+        Err(ChatFailure::InvalidResponse)
+    }
+    fn create_output_action(
+        &self,
+        _remote_session: &str,
+        _chat: &str,
+        _output: &str,
+        _request: &ToolRequest,
+    ) -> Result<OutputActionReceipt, ChatFailure> {
+        Err(ChatFailure::InvalidResponse)
+    }
+    fn get_output_action(
+        &self,
+        _remote_session: &str,
+        _chat: &str,
+        _output: &str,
+        _action_id: &str,
+    ) -> Result<OutputActionReceipt, ChatFailure> {
+        Err(ChatFailure::InvalidResponse)
+    }
+    fn answer_output_action(
+        &self,
+        _remote_session: &str,
+        _chat: &str,
+        _output: &str,
+        _action_id: &str,
+        _approved: bool,
+    ) -> Result<OutputActionReceipt, ChatFailure> {
+        Err(ChatFailure::InvalidResponse)
+    }
+    fn claim_output_action(
+        &self,
+        _remote_session: &str,
+        _chat: &str,
+        _output: &str,
+        _action_id: &str,
+        _request: &ToolRequest,
+    ) -> Result<OutputActionReceipt, ChatFailure> {
+        Err(ChatFailure::InvalidResponse)
+    }
+    fn chats(&self) -> Result<Vec<ChatSummary>, ChatFailure>;
+    fn history(&self, id: &str) -> Result<ChatPage, ChatFailure>;
+    fn reconnect(
+        &self,
+        chat: &str,
+        output: &str,
+        after: u64,
+    ) -> Result<Box<dyn Read + Send>, ChatFailure>;
+    fn cancel(&self, chat: &str, output: &str) -> Result<(), ChatFailure>;
+}
+
+#[derive(Clone, Debug)]
+pub struct PendingOutputAction {
+    pub request: ToolRequest,
+    pub receipt: OutputActionReceipt,
+    pub preimage: crate::domain::services::tools::ActionPreimage,
+    pub completed_result: Option<String>,
+}
+
+pub fn latest_chat(api: &impl ChatApi) -> Result<Option<String>, ChatFailure> {
+    // API order is pinned-first, so select by actual update time instead.
+    Ok(api
+        .chats()?
+        .into_iter()
+        .filter(|chat| chat.app_id == "cortex")
+        .max_by(|a, b| {
+            let utc = |value: &str| {
+                value
+                    .trim_end_matches('Z')
+                    .trim_end_matches("+00:00")
+                    .to_owned()
+            };
+            utc(&a.updated_at).cmp(&utc(&b.updated_at))
+        })
+        .map(|chat| chat.session_id))
+}
+
+pub fn owned_history(api: &impl ChatApi, id: &str) -> Result<ChatPage, ChatFailure> {
+    let page = api.history(id)?;
+    if page.chat.app_id != "cortex" || !page.chat.session_id.eq_ignore_ascii_case(id) {
+        return Err(ChatFailure::InvalidInput);
+    }
+    running_output(&page)?;
+    Ok(page)
+}
+
+/// Resume only the output explicitly returned in the requested owned chat page.
+pub fn running_output(page: &ChatPage) -> Result<Option<String>, ChatFailure> {
+    let mut outputs = page
+        .outputs
+        .iter()
+        .filter(|output| output.status == "running");
+    let selected = outputs.next();
+    if outputs.next().is_some() {
+        return Err(ChatFailure::RunningOutput);
+    }
+    selected
+        .map(|output| {
+            if valid_id(&output.output_id) {
+                Ok(output.output_id.clone())
+            } else {
+                Err(ChatFailure::InvalidResponse)
+            }
+        })
+        .transpose()
+}
+
+#[derive(Default)]
+pub struct ChatState {
+    pub chat_id: Option<String>,
+    pub output_id: Option<String>,
+    pub last_event: u64,
+    pub answer: String,
+    pub activity: Vec<String>,
+    pub stage: String,
+    pub expected_ms: Option<u64>,
+    pub complete: bool,
+    pub total_ms: Option<u64>,
+    pub tool_request: Option<ToolRequest>,
+    pub pending_action: Option<PendingOutputAction>,
+    pub child_id: Option<String>,
+    pub child_call_id: Option<String>,
+}
+
+impl ChatState {
+    pub fn apply(&mut self, event: &StreamEvent) -> Result<bool, ChatFailure> {
+        if event.id.is_some_and(|id| id <= self.last_event) {
+            return Ok(false);
+        }
+        if let Some(id) = event.id {
+            self.last_event = id;
+        }
+        match event.name.as_str() {
+            "token" => self.answer.push_str(
+                event.data["text"]
+                    .as_str()
+                    .ok_or(ChatFailure::InvalidResponse)?,
+            ),
+            "tool_call" => {
+                if self.tool_request.is_some() {
+                    return Err(ChatFailure::InvalidResponse);
+                }
+                self.tool_request = Some(ToolRequest::from_event(&event.data)?);
+            }
+            "stage" => {
+                if event.data["stage"] == "accept"
+                    && event.data["status"] == "started"
+                    && (event.data.get("session_id").is_some()
+                        || event.data.get("output_id").is_some())
+                {
+                    self.identify(&event.data)?;
+                }
+                self.stage = event.data["stage"]
+                    .as_str()
+                    .ok_or(ChatFailure::InvalidResponse)?
+                    .to_owned();
+                if let Some(expected) = event.data.get("expected_ms") {
+                    self.expected_ms = expected.as_u64();
+                }
+                self.push_activity(format!(
+                    "{}: {}",
+                    self.stage,
+                    event.data["status"].as_str().unwrap_or("")
+                ));
+            }
+            "step" => {
+                let step = event.data["step"]
+                    .as_str()
+                    .ok_or(ChatFailure::InvalidResponse)?;
+                let detail = event
+                    .data
+                    .get("params")
+                    .filter(|v| !v.as_object().is_some_and(|o| o.is_empty()))
+                    .map(Value::to_string)
+                    .unwrap_or_default();
+                let progress = event.data["progress"]
+                    .as_array()
+                    .filter(|items| items.len() == 2)
+                    .and_then(|items| Some((items[0].as_u64()?, items[1].as_u64()?)))
+                    .filter(|(current, total)| *total > 0 && current <= total)
+                    .map(|(current, total)| format!(" {current}/{total}"))
+                    .unwrap_or_default();
+                self.push_activity(format!("{} ({step}){progress} {detail}", event.message));
+            }
+            "thinking" => self.push_activity(
+                event.data["text"]
+                    .as_str()
+                    .ok_or(ChatFailure::InvalidResponse)?
+                    .to_owned(),
+            ),
+            "notice" => self.push_activity(format!(
+                "Notice {}",
+                event.data["notice_number"]
+                    .as_u64()
+                    .ok_or(ChatFailure::InvalidResponse)?
+            )),
+            "error" => {
+                return Err(ChatFailure::Rejected(
+                    event.data["error_number"]
+                        .as_u64()
+                        .and_then(|n| u16::try_from(n).ok()),
+                ));
+            }
+            "sources" | "memories" => self.push_activity(event.message.clone()),
+            "done" => {
+                self.identify(&event.data)?;
+                self.total_ms = Some(
+                    event.data["total_ms"]
+                        .as_u64()
+                        .ok_or(ChatFailure::InvalidResponse)?,
+                );
+                self.complete = true;
+            }
+            _ => {}
+        }
+        Ok(true)
+    }
+
+    fn identify(&mut self, data: &Value) -> Result<(), ChatFailure> {
+        let chat = data["session_id"]
+            .as_str()
+            .filter(|id| valid_id(id))
+            .ok_or(ChatFailure::InvalidResponse)?;
+        let output = data["output_id"]
+            .as_str()
+            .filter(|id| valid_id(id))
+            .ok_or(ChatFailure::InvalidResponse)?;
+        if self
+            .chat_id
+            .as_ref()
+            .is_some_and(|id| !id.eq_ignore_ascii_case(chat))
+            || self
+                .output_id
+                .as_ref()
+                .is_some_and(|id| !id.eq_ignore_ascii_case(output))
+        {
+            return Err(ChatFailure::InvalidResponse);
+        }
+        self.chat_id = Some(chat.to_owned());
+        self.output_id = Some(output.to_owned());
+        Ok(())
+    }
+
+    fn push_activity(&mut self, text: String) {
+        if self.activity.last() == Some(&text) {
+            return;
+        }
+        if self.activity.len() == 256 {
+            self.activity.remove(0);
+        }
+        self.activity.push(text);
+    }
+}
+
+pub fn consume(
+    mut stream: Box<dyn Read + Send>,
+    mut sink: impl FnMut(StreamEvent) -> Result<(), ChatFailure>,
+) -> Result<(), ChatFailure> {
+    let mut decoder = SseDecoder::default();
+    let mut buffer = [0; 8192];
+    loop {
+        let count = stream
+            .read(&mut buffer)
+            .map_err(|_| ChatFailure::Connection)?;
+        if count == 0 {
+            return Err(ChatFailure::IncompleteStream);
+        }
+        for event in decoder.feed(&buffer[..count])? {
+            let terminal = matches!(event.name.as_str(), "done" | "error");
+            sink(event)?;
+            if terminal {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Recover transport loss with the exact accepted identity and event cursor.
+/// A failed POST is never repeated, because it may already have been accepted.
+pub fn follow(
+    api: &impl ChatApi,
+    mut stream: Box<dyn Read + Send>,
+    state: &mut ChatState,
+    mut sink: impl FnMut(StreamEvent) -> Result<(), ChatFailure>,
+) -> Result<(), ChatFailure> {
+    let mut retries = 0;
+    loop {
+        let result = consume(stream, |event| {
+            if state.apply(&event)? {
+                sink(event)?;
+            }
+            Ok(())
+        });
+        match result {
+            Err(error @ (ChatFailure::Connection | ChatFailure::IncompleteStream))
+                if retries < 2 =>
+            {
+                let (Some(chat), Some(output)) =
+                    (state.chat_id.as_deref(), state.output_id.as_deref())
+                else {
+                    return Err(error);
+                };
+                retries += 1;
+                stream = api.reconnect(chat, output, state.last_event)?;
+            }
+            result => return result,
+        }
+    }
+}
