@@ -14,7 +14,7 @@ use crate::domain::{
         remote_control::{RemoteEvent, RemoteEventKind, RemoteSession},
         tools::{MAX_TOOL_RESULT_BYTES, OutputActionReceipt, ToolRequest, ToolResult},
     },
-    services::chat::ChatApi,
+    services::chat::{ChatApi, ContextRequiredReceipt},
 };
 
 #[derive(Default)]
@@ -481,6 +481,61 @@ impl ChatApi for CortexClient {
         Ok(())
     }
 
+    fn require_workspace_context(
+        &self,
+        chat: &str,
+        output: &str,
+        request: &ToolRequest,
+        workspace_context_file_id: &str,
+    ) -> Result<ContextRequiredReceipt, ChatFailure> {
+        if !valid_id(chat)
+            || !valid_id(output)
+            || !valid_id(&request.call_id)
+            || !valid_id(workspace_context_file_id)
+        {
+            return Err(ChatFailure::InvalidInput);
+        }
+        let action_digest = request.action_digest();
+        let response = self
+            .authenticated(
+                self.client
+                    .post(format!(
+                        "{}/chats/{chat}/outputs/{output}/tool-results",
+                        self.base
+                    ))
+                    .timeout(Duration::from_secs(20))
+                    .json(&json!({
+                        "call_id": request.call_id,
+                        "name": request.name.as_str(),
+                        "result": {"context_required": {
+                            "workspace_context_file_id": workspace_context_file_id,
+                            "action_digest": action_digest
+                        }}
+                    })),
+                true,
+            )
+            .send()
+            .map_err(|_| ChatFailure::Connection)?;
+        if response.status().as_u16() != 202 {
+            return Err(Self::checked(response)
+                .err()
+                .unwrap_or(ChatFailure::InvalidResponse));
+        }
+        let value = Self::json(Self::checked(response)?)?;
+        let receipt: ContextRequiredReceipt = serde_json::from_value(value["data"].clone())
+            .map_err(|_| ChatFailure::InvalidResponse)?;
+        if receipt.session_id != chat
+            || receipt.output_id != output
+            || receipt.call_id != request.call_id
+            || receipt.disposition != "context_required"
+            || receipt.action_digest != action_digest
+            || !valid_sha256(&receipt.context_digest)
+        {
+            return Err(ChatFailure::InvalidResponse);
+        }
+        Ok(receipt)
+    }
+
     fn register_bound_child(
         &self,
         remote_session: &str,
@@ -834,6 +889,13 @@ impl ChatApi for CortexClient {
     }
 }
 
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -994,6 +1056,134 @@ mod tests {
                     name: crate::domain::models::tools::ToolName::ViewFile,
                     output: "1: example".into(),
                 },
+            ),
+            Err(ChatFailure::InvalidResponse)
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn context_required_uses_a_distinct_v2_result_and_binds_the_receipt() {
+        let request = ToolRequest::from_event(&json!({
+            "call_id":"30000000-0000-4000-8000-000000000003",
+            "name":"replace_file_content",
+            "arguments":{"path":"src/main.rs","find":"old","replace":"new"}
+        }))
+        .unwrap();
+        let digest = request.action_digest();
+        let context_digest = "ab".repeat(32);
+        let response = json!({"data":{
+            "session_id":CHAT,
+            "output_id":OUTPUT,
+            "call_id":request.call_id,
+            "disposition":"context_required",
+            "action_digest":digest,
+            "context_digest":context_digest
+        }})
+        .to_string();
+        let (client, worker) = server(202, "application/json", response);
+        let receipt = client
+            .require_workspace_context(
+                CHAT,
+                OUTPUT,
+                &request,
+                "40000000-0000-4000-8000-000000000004",
+            )
+            .unwrap();
+        assert_eq!(receipt.call_id, request.call_id);
+        assert_eq!(receipt.action_digest, request.action_digest());
+        assert_eq!(receipt.context_digest, context_digest);
+
+        let raw = worker.join().unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with(&format!(
+            "POST /apps/cortex/v1/chats/{CHAT}/outputs/{OUTPUT}/tool-results HTTP/1.1"
+        )));
+        let lower = head.to_lowercase();
+        assert!(lower.contains("x-csrf-token: fixture-csrf"));
+        assert!(lower.contains("cookie: sid=fixture-session; csrf=fixture-csrf"));
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "call_id":request.call_id,
+                "name":"replace_file_content",
+                "result":{"context_required":{
+                    "workspace_context_file_id":"40000000-0000-4000-8000-000000000004",
+                    "action_digest":request.action_digest()
+                }}
+            })
+        );
+        assert!(body["result"].get("output").is_none());
+    }
+
+    #[test]
+    fn context_required_rejects_wrong_owner_output_call_digest_or_stale_marker() {
+        let request = ToolRequest::from_event(&json!({
+            "call_id":"30000000-0000-4000-8000-000000000003",
+            "name":"view_file",
+            "arguments":{"path":"src/main.rs"}
+        }))
+        .unwrap();
+        let mut wrong_receipts = Vec::new();
+        for (field, value) in [
+            ("session_id", json!(OUTPUT)),
+            ("output_id", json!(CHAT)),
+            ("call_id", json!("60000000-0000-4000-8000-000000000006")),
+            ("action_digest", json!("00".repeat(32))),
+            ("context_digest", json!("not-a-digest")),
+            ("disposition", json!("accepted")),
+        ] {
+            let mut data = json!({
+                "session_id":CHAT,
+                "output_id":OUTPUT,
+                "call_id":request.call_id,
+                "disposition":"context_required",
+                "action_digest":request.action_digest(),
+                "context_digest":"ab".repeat(32)
+            });
+            data[field] = value;
+            wrong_receipts.push(json!({"data":data}).to_string());
+        }
+        for response in wrong_receipts {
+            let (client, worker) = server(202, "application/json", response);
+            assert_eq!(
+                client.require_workspace_context(
+                    CHAT,
+                    OUTPUT,
+                    &request,
+                    "40000000-0000-4000-8000-000000000004"
+                ),
+                Err(ChatFailure::InvalidResponse)
+            );
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn context_required_requires_accepted_http_status() {
+        let request = ToolRequest::from_event(&json!({
+            "call_id":"30000000-0000-4000-8000-000000000003",
+            "name":"view_file",
+            "arguments":{"path":"src/main.rs"}
+        }))
+        .unwrap();
+        let body = json!({"data":{
+            "session_id":CHAT,
+            "output_id":OUTPUT,
+            "call_id":request.call_id,
+            "disposition":"context_required",
+            "action_digest":request.action_digest(),
+            "context_digest":"ab".repeat(32)
+        }})
+        .to_string();
+        let (client, worker) = server(200, "application/json", body);
+        assert_eq!(
+            client.require_workspace_context(
+                CHAT,
+                OUTPUT,
+                &request,
+                "40000000-0000-4000-8000-000000000004"
             ),
             Err(ChatFailure::InvalidResponse)
         );

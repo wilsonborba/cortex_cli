@@ -21,6 +21,17 @@ pub struct BoundChildDetail {
     pub status: String,
 }
 
+#[derive(Clone, Debug, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ContextRequiredReceipt {
+    pub session_id: String,
+    pub output_id: String,
+    pub call_id: String,
+    pub disposition: String,
+    pub action_digest: String,
+    pub context_digest: String,
+}
+
 pub trait ChatApi: Send + Sync {
     fn upload_temporary_text(&self, _name: &str, _text: &str) -> Result<String, ChatFailure> {
         Err(ChatFailure::SourceUnavailable)
@@ -66,6 +77,15 @@ pub trait ChatApi: Send + Sync {
         _result: &ToolResult,
     ) -> Result<(), ChatFailure> {
         Err(ChatFailure::InvalidResponse)
+    }
+    fn require_workspace_context(
+        &self,
+        _chat: &str,
+        _output: &str,
+        _request: &ToolRequest,
+        _workspace_context_file_id: &str,
+    ) -> Result<ContextRequiredReceipt, ChatFailure> {
+        Err(ChatFailure::AgentProtocolUnavailable)
     }
     fn register_bound_child(
         &self,
