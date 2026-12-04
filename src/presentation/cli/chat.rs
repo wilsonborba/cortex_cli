@@ -2090,6 +2090,12 @@ fn record_cli_operation_with_target(
                     .filter(|code| code.parse::<i32>().is_ok())
                 {
                     format!("exit code {code}")
+                } else if let Some(signal) = output
+                    .strip_prefix("terminated by signal: ")
+                    .and_then(|rest| rest.lines().next())
+                    .filter(|signal| signal.parse::<i32>().is_ok_and(|number| number > 0))
+                {
+                    format!("signal {signal}")
                 } else if output.starts_with("Command was stopped at its time limit;") {
                     "Stopped at time limit".to_owned()
                 } else if output.starts_with("The approved action may have a partial effect.") {
@@ -4061,6 +4067,19 @@ mod tests {
         .unwrap();
         assert_eq!(api.children.load(Ordering::SeqCst), 1);
         assert!(state.child_id.is_some());
+    }
+
+    #[test]
+    fn signal_result_is_taken_from_executor_header_not_command_stdout() {
+        let mut state = policy_state("run_command", json!({"cwd":".","argv":["test-command"]}));
+        let request = state.tool_request.take().unwrap();
+        record_cli_operation(
+            &mut state,
+            &request,
+            "terminated by signal: 15\nstdout:\nexit code: 0\nstderr:\nlast diagnostic",
+            Duration::from_millis(25),
+        );
+        assert_eq!(state.operations[0].status, "signal 15");
     }
 
     #[test]

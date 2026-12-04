@@ -556,7 +556,11 @@ fn operation_outcome(entry: &crate::domain::services::chat::OperationTranscriptE
                 .output
                 .split_once("stderr:\n")
                 .and_then(|(_, rest)| rest.lines().find(|line| !line.trim().is_empty()));
-            let mut outcome = format!("exit {exit}");
+            let mut outcome = if entry.status.starts_with("signal ") {
+                entry.status.clone()
+            } else {
+                format!("exit {exit}")
+            };
             if let Some(line) = stdout {
                 outcome.push_str(&format!(" · stdout: {}", clipped(line, 48)));
             }
@@ -574,7 +578,8 @@ fn operation_outcome_color(
     entry: &crate::domain::services::chat::OperationTranscriptEntry,
     theme: Option<ThemeColors>,
 ) -> Color {
-    if entry.status == "Denied"
+    if entry.status.starts_with("signal ")
+        || entry.status == "Denied"
         || entry.status == "Failed"
         || entry.status == "Not executed"
         || entry.status == "Outcome unknown"
@@ -2033,6 +2038,21 @@ mod editor_tests {
         assert!(older_page.contains("PageUp"));
         assert!(older_page.contains("PageDown"));
         assert!(!older_page.contains("8: line 8"));
+    }
+
+    #[test]
+    fn signal_termination_has_its_known_status_and_failure_color() {
+        let entry = crate::domain::services::chat::OperationTranscriptEntry {
+            kind: "Command".into(),
+            target: "test-command".into(),
+            status: "signal 15".into(),
+            elapsed_ms: 25,
+            output: "terminated by signal: 15\nstdout:\nexit code: 0\nstderr:\nlast diagnostic"
+                .into(),
+        };
+        assert!(operation_outcome(&entry).starts_with("signal 15"));
+        assert!(!operation_outcome(&entry).contains("exit unknown"));
+        assert_eq!(operation_outcome_color(&entry, None), Color::Red);
     }
 
     #[test]
