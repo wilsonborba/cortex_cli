@@ -738,7 +738,18 @@ fn activity_lines_scrolled(
         .enumerate()
         .flat_map(|(index, entry)| {
             let show_details = expanded && index + 1 == visible_operations.len();
-            operation_rows(entry, show_details, detail_page, detail_budget, columns)
+            let mut rows = operation_rows(entry, show_details, detail_page, detail_budget, columns);
+            if expanded && committed_operations.contains(entry) {
+                // The permanent transcript already owns the operation header
+                // and outcome. Details are an attachment to it, not a new job.
+                if show_details {
+                    rows.drain(..2);
+                    rows.insert(0, format!("    Output · {}", clean(&entry.target)));
+                } else {
+                    rows.clear();
+                }
+            }
+            rows
         })
         .collect::<Vec<_>>();
     lines.extend(operation_rows);
@@ -754,7 +765,12 @@ fn activity_lines_scrolled(
     let visible_activity = state
         .activity
         .iter()
-        .filter(|_| expanded)
+        .filter(|entry| {
+            expanded
+                && entry.as_str() != "accept: started"
+                && !(state.task == Some("Reading attached file")
+                    && entry.contains(" (file.read.page)"))
+        })
         .collect::<Vec<_>>();
     lines.extend(
         visible_activity
@@ -824,7 +840,10 @@ fn activity_summary(text: &str) -> String {
         file,
         params.get("query").and_then(serde_json::Value::as_str),
     ) {
-        ("file.read.page", Some(file), _) => format!("Read {file} · {progress}"),
+        ("file.read.page", Some(file), _) if !progress.is_empty() => {
+            format!("Attachment {file} · pages {progress}")
+        }
+        ("file.read.page", Some(file), _) => format!("Reading attachment {file}"),
         ("grep.search", Some(path), Some(query)) => {
             format!("Search {path} for {query:?} · {progress}")
         }
@@ -1540,13 +1559,19 @@ impl Surface {
         theme: ThemeColors,
         new_line: bool,
     ) -> io::Result<()> {
+        queue!(out, SetBackgroundColor(Color::Reset))?;
         if new_line {
             write!(out, "\r\n")?;
         }
+        queue!(out, MoveToColumn(0))?;
         write!(out, "  ")?;
         queue!(out, SetBackgroundColor(theme.user_turn))?;
         write!(out, "{}", " ".repeat(self.columns.saturating_sub(4)))?;
-        queue!(out, MoveToColumn(2), SetBackgroundColor(theme.user_turn))?;
+        queue!(
+            out,
+            MoveToColumn(if new_line { 4 } else { 2 }),
+            SetBackgroundColor(theme.user_turn)
+        )?;
         Ok(())
     }
     pub fn paint(
@@ -1978,8 +2003,11 @@ mod editor_tests {
             std::slice::from_ref(&entry),
         )
         .join("\n");
-        assert!(expanded.contains("Read src/main.rs"));
+        assert!(!expanded.contains("• Read src/main.rs"));
+        assert!(!expanded.contains("└ 1 line"));
+        assert!(expanded.contains("Output · src/main.rs"));
         assert!(expanded.contains("1: actual line"));
+        assert!(!expanded.contains("Accepted"));
     }
 
     #[test]
@@ -2005,6 +2033,21 @@ mod editor_tests {
         assert!(older_page.contains("PageUp"));
         assert!(older_page.contains("PageDown"));
         assert!(!older_page.contains("8: line 8"));
+    }
+
+    #[test]
+    fn attached_page_progress_is_not_a_duplicate_local_read() {
+        let mut state = ChatState {
+            task: Some("Reading attached file"),
+            activity: vec![r#"Read (file.read.page) 3/10 {"file":"example.txt"}"#.into()],
+            ..Default::default()
+        };
+        let current = activity_lines(&state, true, Some(Duration::from_secs(1)), 24).join("\n");
+        assert!(current.contains("Reading attached file"));
+        assert!(!current.contains("3/10"));
+        state.task = Some("Generating response");
+        let history = activity_lines(&state, true, Some(Duration::from_secs(2)), 24).join("\n");
+        assert!(history.contains("Attachment example.txt · pages 3/10"));
     }
 
     #[test]

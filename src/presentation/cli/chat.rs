@@ -2994,13 +2994,22 @@ fn interactive<G: ChatApi + 'static>(
                                 child_state.tool_request.as_ref(),
                                 mode,
                             )?;
-                            let action_session = action_session_for(
-                                remote.as_ref(),
-                                &mut local_actions,
-                                child_state.tool_request.as_ref(),
-                                mode,
-                            )
-                            .map_err(failure)?;
+                            let action_session =
+                                if child_state.tool_request.as_ref().is_some_and(|request| {
+                                    child_state.replayed_tool_calls.contains(&request.call_id)
+                                }) {
+                                    // A cold historical effect has no proven execution owner.
+                                    // Do not create a fresh SID before reporting that uncertainty.
+                                    None
+                                } else {
+                                    action_session_for(
+                                        remote.as_ref(),
+                                        &mut local_actions,
+                                        child_state.tool_request.as_ref(),
+                                        mode,
+                                    )
+                                    .map_err(failure)?
+                                };
 
                             let result = submit_tool_call(
                                 api.as_ref(),
@@ -3231,13 +3240,22 @@ fn interactive<G: ChatApi + 'static>(
                                         dispatched_request.as_ref(),
                                         mode,
                                     )?;
-                                    let action_session = action_session_for(
-                                        remote.as_ref(),
-                                        &mut local_actions,
-                                        dispatched_request.as_ref(),
-                                        mode,
-                                    )
-                                    .map_err(failure)?;
+                                    let action_session =
+                                        if dispatched_request.as_ref().is_some_and(|request| {
+                                            state.replayed_tool_calls.contains(&request.call_id)
+                                        }) {
+                                            // A cold historical effect has no proven execution owner.
+                                            // Do not create a fresh SID before reporting that uncertainty.
+                                            None
+                                        } else {
+                                            action_session_for(
+                                                remote.as_ref(),
+                                                &mut local_actions,
+                                                dispatched_request.as_ref(),
+                                                mode,
+                                            )
+                                            .map_err(failure)?
+                                        };
 
                                     match submit_tool_call(
                                         api.as_ref(),
