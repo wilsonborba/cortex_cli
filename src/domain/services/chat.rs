@@ -190,6 +190,7 @@ pub struct ChatState {
     pub last_event: u64,
     pub answer: String,
     pub activity: Vec<String>,
+    pub operations: Vec<OperationTranscriptEntry>,
     pub stage: String,
     pub expected_ms: Option<u64>,
     pub complete: bool,
@@ -198,6 +199,15 @@ pub struct ChatState {
     pub pending_action: Option<PendingOutputAction>,
     pub child_id: Option<String>,
     pub child_call_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OperationTranscriptEntry {
+    pub kind: String,
+    pub target: String,
+    pub status: String,
+    pub elapsed_ms: u64,
+    pub output: String,
 }
 
 impl ChatState {

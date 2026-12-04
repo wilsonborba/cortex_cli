@@ -20,9 +20,10 @@ fn editing_preserves_unicode_and_multiline_paste_without_submitting() {
     editor.insert("EN ");
     assert!(editor.text.starts_with("EN สวัสดี\n"));
     for width in [20, 40, 80, 120] {
-        let (line, cursor) = editor_view(&editor, width);
-        assert!(line.width() < width);
+        let (line, cursor, row) = editor_view(&editor, width, 6);
+        assert!(line.lines().all(|line| line.width() < width));
         assert!(usize::from(cursor) < width);
+        assert!(usize::from(row) < line.lines().count());
     }
     editor.cursor = editor.text.len();
     editor.backspace();
@@ -41,7 +42,7 @@ fn detail_toggle_is_data_sensitive_and_estimates_are_never_invented() {
     };
     let collapsed = activity_lines(&state, false, Some(Duration::from_millis(2500)), 24).join("\n");
     let expanded = activity_lines(&state, true, Some(Duration::from_millis(2500)), 24).join("\n");
-    assert!(!collapsed.contains("Read page"));
+    assert!(collapsed.contains("Read page"));
     assert!(expanded.contains("Read page 3 of 10"));
     assert!(expanded.contains("2.5s"));
     assert!(!expanded.contains("average"));

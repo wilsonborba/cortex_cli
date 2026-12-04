@@ -3,7 +3,7 @@
 use super::{
     auth::finish_from_input,
     commands::ChatOptions,
-    terminal::{self, Editor, RawTerminal, Surface},
+    terminal::{self, Editor, RawTerminal, Surface, clipped},
 };
 use crate::{
     core::{
@@ -571,6 +571,8 @@ struct ActionWorker {
     owned_action_id: Option<String>,
     owned_call_id: Option<String>,
     owned_approval: Option<bool>,
+    action_started: Option<Instant>,
+    result_elapsed: Option<Duration>,
 }
 
 impl Default for ActionWorker {
@@ -584,6 +586,8 @@ impl Default for ActionWorker {
             owned_action_id: None,
             owned_call_id: None,
             owned_approval: None,
+            action_started: None,
+            result_elapsed: None,
         }
     }
 }
@@ -617,6 +621,8 @@ impl ActionWorker {
         self.owned_action_id = Some(action_id);
         self.owned_call_id = Some(owned_call_id);
         self.owned_approval = Some(approved);
+        self.action_started = Some(Instant::now());
+        self.result_elapsed = None;
     }
 
     fn owns_approval(&self, action_id: &str, call_id: &str, approved: bool) -> bool {
@@ -638,6 +644,7 @@ impl ActionWorker {
                 self.result = None;
                 self.join();
                 self.cancel = None;
+                self.result_elapsed = self.action_started.take().map(|start| start.elapsed());
                 Some(result)
             }
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -1517,7 +1524,7 @@ fn submit_tool_call(
     state: &mut ChatState,
     remote_session: Option<&str>,
     allow_child_creation: bool,
-) -> Result<(), ChatFailure> {
+) -> Result<Option<String>, ChatFailure> {
     let request = state
         .tool_request
         .take()
@@ -1533,8 +1540,9 @@ fn submit_tool_call(
         let child_id = api.register_bound_child(remote_session, chat, output, &request.call_id)?;
         state.child_id = Some(child_id);
         state.child_call_id = Some(request.call_id);
-        return Ok(());
+        return Ok(None);
     }
+    let operation_started = Instant::now();
     let output_text = match execute_readonly(&request) {
         Ok(Some(output)) => output,
         Ok(None) => match request.name {
@@ -1550,16 +1558,23 @@ fn submit_tool_call(
                     let preimage = match crate::domain::services::tools::prepare_action(&request) {
                         Ok(preimage) => preimage,
                         Err(error) => {
+                            let result = format!("Not executed: {error}");
                             api.submit_tool_result(
                                 chat,
                                 output,
                                 &ToolResult {
-                                    call_id: request.call_id,
+                                    call_id: request.call_id.clone(),
                                     name: request.name,
-                                    output: format!("Not executed: {error}"),
+                                    output: result.clone(),
                                 },
                             )?;
-                            return Ok(());
+                            let summary = record_cli_operation(
+                                state,
+                                &request,
+                                &result,
+                                operation_started.elapsed(),
+                            );
+                            return Ok(Some(summary));
                         }
                     };
                     match api.create_output_action(remote_session, chat, output, &request) {
@@ -1571,7 +1586,7 @@ fn submit_tool_call(
                                     preimage,
                                     completed_result: None,
                                 });
-                            return Ok(());
+                            return Ok(None);
                         }
                         _ => {
                             "Not executed: a verified output action could not be registered.".into()
@@ -1594,11 +1609,197 @@ fn submit_tool_call(
         chat,
         output,
         &ToolResult {
-            call_id: request.call_id,
+            call_id: request.call_id.clone(),
             name: request.name,
-            output: output_text,
+            output: output_text.clone(),
         },
-    )
+    )?;
+    let summary = record_cli_operation(state, &request, &output_text, operation_started.elapsed());
+    Ok(Some(summary))
+}
+
+fn record_cli_operation(
+    state: &mut ChatState,
+    request: &crate::domain::models::tools::ToolRequest,
+    output: &str,
+    elapsed: Duration,
+) -> String {
+    let (kind, target): (&str, String) = match request.name {
+        ToolName::ViewFile => (
+            "Read",
+            request.arguments["path"]
+                .as_str()
+                .unwrap_or("file")
+                .to_owned(),
+        ),
+        ToolName::GrepSearch => {
+            let paths = request.arguments["paths"]
+                .as_array()
+                .map(|paths| {
+                    paths
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            let query = request.arguments["query"].as_str().unwrap_or("");
+            return record_cli_operation_with_target(
+                state,
+                request.name,
+                "Search",
+                &format!("{paths} for {query:?}"),
+                output,
+                elapsed,
+            );
+        }
+        ToolName::RunCommand => (
+            "Command",
+            format!(
+                "{} · {}",
+                request.arguments["cwd"].as_str().unwrap_or("."),
+                serde_json::to_string(&request.arguments["argv"]).unwrap_or_default()
+            ),
+        ),
+        ToolName::ReplaceFileContent => (
+            "File change",
+            request.arguments["path"]
+                .as_str()
+                .unwrap_or("file")
+                .to_owned(),
+        ),
+        ToolName::InvokeSubagent => (
+            "Child task",
+            request.arguments["role"].as_str().unwrap_or("").to_owned(),
+        ),
+    };
+    record_cli_operation_with_target(state, request.name, kind, &target, output, elapsed)
+}
+
+fn record_cli_operation_with_target(
+    state: &mut ChatState,
+    operation: ToolName,
+    kind: &str,
+    target: &str,
+    output: &str,
+    elapsed: Duration,
+) -> String {
+    let target = clean(target);
+    let status = match operation {
+        ToolName::RunCommand => {
+            if let Some(code) = output
+                .strip_prefix("exit code: ")
+                .and_then(|s| s.lines().next())
+                .filter(|code| code.parse::<i32>().is_ok())
+            {
+                format!("exit code {code}")
+            } else if output.starts_with("Command was stopped at its time limit;") {
+                "Stopped at time limit".to_owned()
+            } else if output.starts_with("The approved action may have a partial effect.") {
+                "Outcome unknown".to_owned()
+            } else if output == "Not executed: approval was denied." {
+                "Denied".to_owned()
+            } else if output.starts_with("Not executed:") {
+                "Not executed".to_owned()
+            } else {
+                "Returned".to_owned()
+            }
+        }
+        ToolName::ReplaceFileContent => {
+            if output == "File change applied." {
+                "Applied".to_owned()
+            } else if output == "Not executed: approval was denied." {
+                "Denied".to_owned()
+            } else if output.starts_with("The approved action may have a partial effect.") {
+                "Outcome unknown".to_owned()
+            } else if output.starts_with("Not executed:") {
+                "Not executed".to_owned()
+            } else {
+                "Returned".to_owned()
+            }
+        }
+        ToolName::ViewFile | ToolName::GrepSearch | ToolName::InvokeSubagent => "Returned".into(),
+    };
+    let output = clean(output);
+    let elapsed_ms = elapsed.as_millis().min(u128::from(u64::MAX)) as u64;
+    if state.operations.len() == 256 {
+        state.operations.remove(0);
+    }
+    state
+        .operations
+        .push(crate::domain::services::chat::OperationTranscriptEntry {
+            kind: kind.to_owned(),
+            target: target.clone(),
+            status: status.clone(),
+            elapsed_ms,
+            output: output.clone(),
+        });
+    let preview = output
+        .lines()
+        .next()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| clipped(line, 46))
+        .unwrap_or_else(|| "No output".to_owned());
+    let duration = if elapsed_ms > 0 {
+        format!(" · {:.1}s", elapsed_ms as f64 / 1000.0)
+    } else {
+        String::new()
+    };
+    format!("{kind} {target} · {status}{duration} · {preview}")
+}
+
+fn approval_card(
+    action: &crate::domain::services::chat::PendingOutputAction,
+    child: bool,
+) -> String {
+    let heading = match action.request.name {
+        ToolName::RunCommand => "Approve command?",
+        ToolName::ReplaceFileContent => "Approve file change?",
+        _ => "Approve action?",
+    };
+    let mut lines = vec![if child {
+        format!("Child · {heading}")
+    } else {
+        heading.to_owned()
+    }];
+    lines.extend(
+        clean(&action.receipt.display)
+            .lines()
+            .map(|line| format!("  {line}")),
+    );
+    match action.request.name {
+        ToolName::RunCommand => {
+            lines.push(format!(
+                "  Directory: {}",
+                clean(action.request.arguments["cwd"].as_str().unwrap_or("."))
+            ));
+            lines.push(format!(
+                "  Arguments: {}",
+                clean(
+                    &serde_json::to_string(&action.request.arguments["argv"]).unwrap_or_default()
+                )
+            ));
+        }
+        ToolName::ReplaceFileContent => {
+            let path = action.request.arguments["path"].as_str().unwrap_or("file");
+            let before = action.request.arguments["find"].as_str().unwrap_or("");
+            let after = action.request.arguments["replace"].as_str().unwrap_or("");
+            lines.push(format!("  File: {}", clean(path)));
+            lines.push("  Proposed literal change:".to_owned());
+            lines.push(format!(
+                "  - {}",
+                serde_json::to_string(before).unwrap_or_default()
+            ));
+            lines.push(format!(
+                "  + {}",
+                serde_json::to_string(after).unwrap_or_default()
+            ));
+        }
+        _ => {}
+    }
+    lines.push(String::new());
+    lines.push("Y approve   N deny".to_owned());
+    format!("\n{}\n", lines.join("\n"))
 }
 
 fn answer_pending_action(
@@ -1622,12 +1823,19 @@ fn answer_pending_action(
             &chat,
             &output,
             &ToolResult {
-                call_id: pending.request.call_id,
+                call_id: pending.request.call_id.clone(),
                 name: pending.request.name,
-                output: result,
+                output: result.clone(),
             },
         )?;
+        record_cli_operation(
+            state,
+            &pending.request,
+            &result,
+            worker.result_elapsed.unwrap_or_default(),
+        );
         state.pending_action = None;
+        worker.result_elapsed = None;
         return Ok(());
     }
     let current =
@@ -1711,17 +1919,26 @@ fn submit_completed_action_result(
         .completed_result
         .as_ref()
         .ok_or(ChatFailure::InvalidResponse)?;
+    let request = pending.request.clone();
+    let detail = result.clone();
     api.submit_tool_result(
         chat,
         output,
         &ToolResult {
             call_id: pending.request.call_id.clone(),
             name: pending.request.name,
-            output: result.clone(),
+            output: detail.clone(),
         },
     )?;
+    record_cli_operation(
+        state,
+        &request,
+        &detail,
+        worker.result_elapsed.unwrap_or_default(),
+    );
     state.pending_action = None;
     worker.retry_at = Instant::now();
+    worker.result_elapsed = None;
     Ok(())
 }
 
@@ -2146,14 +2363,13 @@ fn interactive<G: ChatApi + 'static>(
         .flatten();
     if let Some(page) = history {
         for input in page.inputs.iter().rev() {
-            surface.text(out, &format!("\n> {}\n", clean(&input.text)))?;
+            surface.text(out, &format!("\nYou\n{}\n", clean(&input.text)))?;
             for output in page
                 .outputs
                 .iter()
                 .filter(|o| o.input_id == input.input_id && o.status != "running")
             {
-                surface.text(out, &clean(&output.text))?;
-                surface.text(out, "\n")?;
+                surface.text(out, &format!("\nCortex\n{}\n", clean(&output.text)))?;
             }
         }
     }
@@ -2177,6 +2393,8 @@ fn interactive<G: ChatApi + 'static>(
     let mut finish_pending = false;
     let mut started: Option<Instant> = None;
     let mut cleaner = TerminalText::default();
+    let mut assistant_started = false;
+    let mut child_answer_started = false;
     let mut controls = TurnControl::default();
     let mut remote_commands = RemoteCommandQueue::default();
     let mut action_worker = ActionWorker::default();
@@ -2267,6 +2485,7 @@ fn interactive<G: ChatApi + 'static>(
         for message in child_messages {
             match message {
                 BoundChildMessage::Bound(chat, output) => {
+                    child_answer_started = false;
                     child_state = Some(ChatState {
                         chat_id: Some(chat),
                         output_id: Some(output),
@@ -2278,31 +2497,36 @@ fn interactive<G: ChatApi + 'static>(
                         && child_state.apply(&event).unwrap_or(false)
                     {
                         if event.name == "token" {
-                            surface.text(
-                                out,
-                                &format!(
-                                    "\nChild: {}\n",
-                                    clean(event.data["text"].as_str().unwrap_or(""))
-                                ),
-                            )?;
+                            if !child_answer_started {
+                                surface.text(out, "\nChild\n")?;
+                                child_answer_started = true;
+                            }
+                            surface.text(out, &clean(event.data["text"].as_str().unwrap_or("")))?;
                         }
                         if event.name == "tool_call" {
-                            if let Err(error) = submit_tool_call(
+                            if !child_answer_started {
+                                surface.text(out, "\nChild\n")?;
+                                child_answer_started = true;
+                            }
+                            let result = submit_tool_call(
                                 api.as_ref(),
                                 child_state,
                                 remote.as_ref().map(|session| session.session_id.as_str()),
                                 false,
-                            ) {
-                                surface.text(out, &format!("\nChild tool failed: {error}\n"))?;
-                                child_state.pending_action = None;
-                            } else if let Some(action) = child_state.pending_action.as_ref() {
-                                surface.text(
-                                    out,
-                                    &format!(
-                                        "\nChild approval requested:\n{}\nPress Y to approve or N to deny.\n",
-                                        clean(&action.receipt.display)
-                                    ),
-                                )?;
+                            );
+                            match result {
+                                Ok(Some(summary)) => {
+                                    surface.text(out, &format!("\n{summary}\n"))?;
+                                }
+                                Ok(None) => {}
+                                Err(error) => {
+                                    surface
+                                        .text(out, &format!("\nChild tool failed: {error}\n"))?;
+                                    child_state.pending_action = None;
+                                }
+                            }
+                            if let Some(action) = child_state.pending_action.as_ref() {
+                                surface.text(out, &approval_card(action, true))?;
                             }
                         }
                         dirty = true;
@@ -2463,22 +2687,34 @@ fn interactive<G: ChatApi + 'static>(
                                 }
                             }
                             if event.name == "token" {
+                                if !assistant_started {
+                                    surface.text(out, "\nCortex\n")?;
+                                    assistant_started = true;
+                                }
                                 surface.text(
                                     out,
                                     &cleaner.push(event.data["text"].as_str().unwrap_or("")),
                                 )?;
                             }
                             if event.name == "tool_call" {
-                                if let Err(error) = submit_tool_call(
+                                if !assistant_started {
+                                    surface.text(out, "\nCortex\n")?;
+                                    assistant_started = true;
+                                }
+                                let dispatched_request = state.tool_request.clone();
+                                match submit_tool_call(
                                     api.as_ref(),
                                     &mut state,
                                     remote.as_ref().map(|session| session.session_id.as_str()),
                                     true,
                                 ) {
-                                    surface.text(out, &format!("\n{error}\n"))?;
-                                    finished = true;
-                                    break;
-                                }
+                                    Ok(_) => {}
+                                    Err(error) => {
+                                        surface.text(out, &format!("\n{error}\n"))?;
+                                        finished = true;
+                                        break;
+                                    }
+                                };
                                 if let (
                                     Some(remote),
                                     Some(child_id),
@@ -2504,23 +2740,33 @@ fn interactive<G: ChatApi + 'static>(
                                     ));
                                 }
                                 if let Some(action) = state.pending_action.as_ref() {
-                                    surface.text(
-                                        out,
-                                        &format!(
-                                            "\nApproval requested for this action:\n{}\nPress Y to approve or N to deny.\n",
-                                            clean(&action.receipt.display)
-                                        ),
-                                    )?;
+                                    surface.text(out, &approval_card(action, false))?;
                                 } else if state.child_id.is_some() {
                                     surface.text(
                                         out,
-                                        "\nBound child started; waiting for its result.\n",
+                                        &format!(
+                                            "\nChild · {} · started\n{}\n",
+                                            dispatched_request
+                                                .as_ref()
+                                                .and_then(
+                                                    |request| request.arguments["role"].as_str()
+                                                )
+                                                .map(clean)
+                                                .unwrap_or_else(|| "task".to_owned()),
+                                            dispatched_request
+                                                .as_ref()
+                                                .and_then(
+                                                    |request| request.arguments["task"].as_str()
+                                                )
+                                                .map(clean)
+                                                .unwrap_or_default()
+                                        ),
                                     )?;
-                                } else {
-                                    surface.text(out, "\nTool result returned to Cortex.\n")?;
                                 }
                             }
                             if state.complete {
+                                surface.text(out, "\n")?;
+                                assistant_started = false;
                                 chat = state.chat_id.clone();
                                 parent_done_pending = true;
                                 if parent_can_finish(parent_done_pending, child_tracker.as_ref()) {
@@ -2585,7 +2831,7 @@ fn interactive<G: ChatApi + 'static>(
         if receiver.is_none()
             && let Some((prompt, file_ids)) = remote_commands.prompts.pop_front()
         {
-            surface.text(out, &format!("\n> {}\n", clean(&prompt)))?;
+            surface.text(out, &format!("\nPhone\n{}\n", clean(&prompt)))?;
             state = ChatState {
                 chat_id: chat.clone(),
                 ..Default::default()
@@ -2791,12 +3037,21 @@ fn interactive<G: ChatApi + 'static>(
                         }
                         return surface.text(out, "\n");
                     }
+                    KeyCode::Char('j' | 'J') if control => editor.insert("\n"),
+                    KeyCode::Enter
+                        if key.modifiers.contains(KeyModifiers::ALT)
+                            || (reports_key_releases
+                                && key.modifiers.contains(KeyModifiers::SHIFT)) =>
+                    {
+                        editor.insert("\n");
+                    }
                     KeyCode::Enter => {
                         if editor.text.trim().is_empty() {
                             continue;
                         }
                         let text = editor.take();
-                        surface.text(out, &format!("\n> {}\n", clean(&text)))?;
+                        surface.text(out, &format!("\nYou\n{}\n", clean(&text)))?;
+                        assistant_started = false;
                         state = ChatState {
                             chat_id: chat.clone(),
                             ..Default::default()
@@ -2837,8 +3092,16 @@ fn interactive<G: ChatApi + 'static>(
                     KeyCode::Delete => editor.delete(),
                     KeyCode::Left => editor.left(),
                     KeyCode::Right => editor.right(),
-                    KeyCode::Home => editor.cursor = 0,
-                    KeyCode::End => editor.cursor = editor.text.len(),
+                    KeyCode::Up => {
+                        let width = crossterm::terminal::size()?.0.saturating_sub(4) as usize;
+                        editor.up(width);
+                    }
+                    KeyCode::Down => {
+                        let width = crossterm::terminal::size()?.0.saturating_sub(4) as usize;
+                        editor.down(width);
+                    }
+                    KeyCode::Home => editor.home(),
+                    KeyCode::End => editor.end(),
                     _ => {}
                 }
             }
@@ -4884,6 +5147,10 @@ mod tests {
                     "step",
                     json!({"stage":"gather","step":"file.read.page","params":{"file":"example.txt"},"progress":[3,10],"elapsed_ms":400}),
                 ),
+                (
+                    "tool_call",
+                    json!({"call_id":"30000000-0000-4000-8000-000000000031","name":"view_file","arguments":{"path":"example.txt","start_line":1}}),
+                ),
                 ("stage", json!({"stage":"answer","status":"started"})),
                 (
                     "step",
@@ -4926,6 +5193,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((chat.into(), output.into()));
+            Ok(())
+        }
+        fn submit_tool_result(&self, _: &str, _: &str, _: &ToolResult) -> Result<(), ChatFailure> {
             Ok(())
         }
     }
@@ -5228,6 +5498,119 @@ mod tests {
             )]
         );
         assert!(!crossterm::terminal::is_raw_mode_enabled().unwrap());
+    }
+
+    #[test]
+    fn operation_transcript_records_validated_target_and_delivered_output() {
+        let request = crate::domain::models::tools::ToolRequest::from_event(&json!({
+            "call_id":"30000000-0000-4000-8000-000000000019",
+            "name":"view_file",
+            "arguments":{"path":"example.txt","start_line":1}
+        }))
+        .unwrap();
+        let mut state = ChatState::default();
+        let summary = record_cli_operation(
+            &mut state,
+            &request,
+            "1: actual output\n2: more data\n",
+            Duration::from_millis(1200),
+        );
+        assert_eq!(
+            summary,
+            "Read example.txt · Returned · 1.2s · 1: actual output"
+        );
+        assert_eq!(state.operations.len(), 1);
+        assert_eq!(state.operations[0].target, "example.txt");
+        assert_eq!(
+            state.operations[0].output,
+            "1: actual output\n2: more data\n"
+        );
+        assert_eq!(state.operations[0].elapsed_ms, 1200);
+        let untrusted_text = record_cli_operation(
+            &mut state,
+            &request,
+            "This text mentions that approval was denied, as content only.",
+            Duration::ZERO,
+        );
+        assert!(untrusted_text.contains("Returned"));
+    }
+
+    #[test]
+    fn replacement_approval_card_shows_unambiguous_literal_diff() {
+        let request = crate::domain::models::tools::ToolRequest::from_event(&json!({
+            "call_id":"30000000-0000-4000-8000-000000000020",
+            "name":"replace_file_content",
+            "arguments":{"path":"example.txt","find":"old\nvalue","replace":"new\tvalue"}
+        }))
+        .unwrap();
+        let action = crate::domain::services::chat::PendingOutputAction {
+            request,
+            receipt: crate::domain::models::tools::OutputActionReceipt {
+                action_id: "40000000-0000-4000-8000-000000000020".into(),
+                call_id: "30000000-0000-4000-8000-000000000020".into(),
+                name: "replace_file_content".into(),
+                action_kind: "file_change".into(),
+                action_digest: String::new(),
+                display: "Replace the selected text in example.txt".into(),
+                expires_at: "later".into(),
+                status: "pending".into(),
+            },
+            preimage: crate::domain::services::tools::ActionPreimage::File {
+                path: std::path::PathBuf::from("example.txt"),
+                digest: String::new(),
+            },
+            completed_result: None,
+        };
+        let card = approval_card(&action, false);
+        assert!(card.contains("Approve file change?"));
+        assert!(card.contains("File: example.txt"));
+        assert!(card.contains("- \"old\\nvalue\""));
+        assert!(card.contains("+ \"new\\tvalue\""));
+        assert!(card.contains("Y approve   N deny"));
+    }
+
+    #[test]
+    #[ignore = "interactive visual fixture; renders a pending synthetic approval only"]
+    fn terminal_approval_review_fixture() {
+        assert!(io::stdin().is_terminal());
+        let request = crate::domain::models::tools::ToolRequest::from_event(&json!({
+            "call_id":"30000000-0000-4000-8000-000000000020",
+            "name":"replace_file_content",
+            "arguments":{"path":"example.txt","find":"old\nvalue","replace":"new\tvalue"}
+        }))
+        .unwrap();
+        let action = crate::domain::services::chat::PendingOutputAction {
+            request,
+            receipt: crate::domain::models::tools::OutputActionReceipt {
+                action_id: "40000000-0000-4000-8000-000000000020".into(),
+                call_id: "30000000-0000-4000-8000-000000000020".into(),
+                name: "replace_file_content".into(),
+                action_kind: "file_change".into(),
+                action_digest: String::new(),
+                display: "Replace the selected text in example.txt".into(),
+                expires_at: "later".into(),
+                status: "pending".into(),
+            },
+            preimage: crate::domain::services::tools::ActionPreimage::File {
+                path: std::path::PathBuf::from("example.txt"),
+                digest: String::new(),
+            },
+            completed_result: None,
+        };
+        let mut output = io::stdout().lock();
+        crossterm::terminal::enable_raw_mode().unwrap();
+        write!(output, "\x1b[2J\x1b[H").unwrap();
+        let mut surface = Surface::new(
+            crossterm::terminal::size().unwrap_or((80, 24)).0,
+            crossterm::terminal::size().unwrap_or((80, 24)).1,
+            true,
+        );
+        surface
+            .text(&mut output, &approval_card(&action, false))
+            .unwrap();
+        let _ = crossterm::event::read().unwrap();
+        crossterm::terminal::disable_raw_mode().unwrap();
+        std::process::exit(0);
     }
 
     #[test]
