@@ -230,8 +230,10 @@ pub struct ChatState {
     pub last_event: u64,
     pub answer: String,
     pub activity: Vec<String>,
+    pub notices: Vec<String>,
     pub operations: Vec<OperationTranscriptEntry>,
     pub stage: String,
+    pub task: Option<&'static str>,
     pub expected_ms: Option<u64>,
     pub complete: bool,
     pub total_ms: Option<u64>,
@@ -242,6 +244,12 @@ pub struct ChatState {
     pub pending_delegation: Option<ToolRequest>,
     pub replay_through: Option<u64>,
     pub awaiting_replay_boundary: bool,
+    pub cold_replay: bool,
+    /// Set locally only for the first attachment to a child just registered
+    /// under this process's verified execution-session/parent-call lineage.
+    pub replay_effects_owned: bool,
+    pub replayed_tool_calls: Vec<String>,
+    pub execution_waiting: bool,
     pub pending_action: Option<PendingOutputAction>,
     pub child_id: Option<String>,
     pub child_call_id: Option<String>,
@@ -280,14 +288,18 @@ impl ChatState {
                     .as_u64()
                     .ok_or(ChatFailure::InvalidResponse)?;
                 self.identify(&event.data)?;
+                self.cold_replay = self.awaiting_replay_boundary;
                 self.awaiting_replay_boundary = false;
                 self.replay_through = (through > self.last_event).then_some(through);
             }
-            "token" => self.answer.push_str(
-                event.data["text"]
-                    .as_str()
-                    .ok_or(ChatFailure::InvalidResponse)?,
-            ),
+            "token" => {
+                self.answer.push_str(
+                    event.data["text"]
+                        .as_str()
+                        .ok_or(ChatFailure::InvalidResponse)?,
+                );
+                self.task = Some("Generating response");
+            }
             "tool_call" => {
                 let request = ToolRequest::from_event(&event.data)?;
                 if actionable {
@@ -309,8 +321,15 @@ impl ChatState {
                     {
                         return Err(ChatFailure::InvalidResponse);
                     }
+                    if self.cold_replay
+                        && !self.replay_effects_owned
+                        && self.replay_through.is_some()
+                    {
+                        self.replayed_tool_calls.push(request.call_id.clone());
+                    }
                     self.seen_tool_calls.push((request.call_id.clone(), digest));
                     self.active_tool = Some(request.clone());
+                    self.execution_waiting = false;
                     self.tool_request = Some(request);
                 }
             }
@@ -348,6 +367,7 @@ impl ChatState {
                     self.accepted_tool_calls
                         .push((call.to_ascii_lowercase(), name));
                     self.active_tool = None;
+                    self.execution_waiting = false;
                     self.tool_request = None;
                     self.pending_action = None;
                     self.pending_delegation = None;
@@ -367,6 +387,7 @@ impl ChatState {
                     .as_str()
                     .ok_or(ChatFailure::InvalidResponse)?
                     .to_owned();
+                self.task = None;
                 if let Some(expected) = event.data.get("expected_ms") {
                     self.expected_ms = expected.as_u64();
                 }
@@ -380,6 +401,20 @@ impl ChatState {
                 let step = event.data["step"]
                     .as_str()
                     .ok_or(ChatFailure::InvalidResponse)?;
+                self.task = match step {
+                    "queue.wait" => Some("Waiting for model"),
+                    "model.load" => Some("Loading model"),
+                    "model.ready" => Some("Running model"),
+                    "web.queries" => Some("Preparing search"),
+                    "web.search" => Some("Searching web"),
+                    "web.page.read" => Some("Reading web page"),
+                    "file.read.page" => Some("Reading attached file"),
+                    "file.ocr.page" => Some("Reading page image"),
+                    "file.transcribe" => Some("Transcribing audio"),
+                    "memory.search" => Some("Searching memory"),
+                    "memory.found" | "chunks.selected" => Some("Loading context"),
+                    _ => self.task,
+                };
                 let detail = event
                     .data
                     .get("params")
@@ -401,12 +436,19 @@ impl ChatState {
                     .ok_or(ChatFailure::InvalidResponse)?
                     .to_owned(),
             ),
-            "notice" => self.push_activity(format!(
-                "Notice {}",
-                event.data["notice_number"]
+            "notice" => {
+                let number = event.data["notice_number"]
                     .as_u64()
-                    .ok_or(ChatFailure::InvalidResponse)?
-            )),
+                    .filter(|number| (1..=u64::from(u16::MAX)).contains(number))
+                    .ok_or(ChatFailure::InvalidResponse)?;
+                if event.message.trim().is_empty() || event.message.len() > 512 {
+                    return Err(ChatFailure::InvalidResponse);
+                }
+                if self.notices.len() == 32 {
+                    self.notices.remove(0);
+                }
+                self.notices.push(format!("{number} · {}", event.message));
+            }
             "error" => {
                 return Err(ChatFailure::Rejected(
                     event.data["error_number"]

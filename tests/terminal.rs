@@ -42,7 +42,8 @@ fn detail_toggle_is_data_sensitive_and_estimates_are_never_invented() {
     };
     let collapsed = activity_lines(&state, false, Some(Duration::from_millis(2500)), 24).join("\n");
     let expanded = activity_lines(&state, true, Some(Duration::from_millis(2500)), 24).join("\n");
-    assert!(collapsed.contains("Read page"));
+    assert!(!collapsed.contains("Read page"));
+    assert!(!collapsed.contains("Gathering"));
     assert!(expanded.contains("Read page 3 of 10"));
     assert!(expanded.contains("2.5s"));
     assert!(!expanded.contains("average"));

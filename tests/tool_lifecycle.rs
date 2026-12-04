@@ -102,6 +102,32 @@ fn cold_restore_cannot_execute_a_call_without_the_boundary() {
 }
 
 #[test]
+fn verified_fresh_child_attachment_reduces_history_before_exposing_virgin_pending_work() {
+    let mut state = state();
+    state.awaiting_replay_boundary = true;
+    state.replay_effects_owned = true;
+    state
+        .apply(&event(
+            None,
+            "replay_boundary",
+            json!({"protocol_version":1,"session_id":CHAT,"output_id":OUTPUT,"replay_through":3}),
+        ))
+        .unwrap();
+    state.apply(&call(1, A)).unwrap();
+    state.apply(&accepted(2, A)).unwrap();
+    let command = event(
+        Some(3),
+        "tool_call",
+        json!({"call_id":B,"name":"run_command","arguments":{"cwd":".","argv":["printf","child"]}}),
+    );
+    state.apply(&command).unwrap();
+    assert!(state.replay_through.is_none());
+    assert!(state.replayed_tool_calls.is_empty());
+    assert_eq!(state.tool_request.as_ref().unwrap().call_id, B);
+    assert_eq!(state.accepted_tool_calls[0].0, A);
+}
+
+#[test]
 fn duplicate_at_high_water_releases_the_pending_replayed_call() {
     let mut state = state();
     state.awaiting_replay_boundary = true;

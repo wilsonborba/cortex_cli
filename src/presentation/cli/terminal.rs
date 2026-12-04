@@ -466,6 +466,31 @@ fn semantic_color(
     theme.map(color).unwrap_or(fallback)
 }
 
+fn visible_literal(text: &str) -> String {
+    let mut visible = String::new();
+    for character in text.chars() {
+        match character {
+            '\n' => visible.push_str("\\n"),
+            '\r' => visible.push_str("\\r"),
+            '\t' => visible.push_str("\\t"),
+            character
+                if character.is_control()
+                    || matches!(
+                        character,
+                        '\u{200e}'
+                            | '\u{200f}'
+                            | '\u{202a}'..='\u{202e}'
+                            | '\u{2066}'..='\u{2069}'
+                    ) =>
+            {
+                visible.push_str(&format!("\\u{{{:x}}}", u32::from(character)));
+            }
+            character => visible.push(character),
+        }
+    }
+    visible
+}
+
 fn wrapped_indented(text: &str, cells: usize) -> Vec<String> {
     let indent_len = text.chars().take_while(|c| *c == ' ').count();
     let indent = &text[..indent_len];
@@ -483,6 +508,12 @@ fn operation_outcome(entry: &crate::domain::services::chat::OperationTranscriptE
         .find(|line| !line.trim().is_empty())
         .map(str::trim)
         .unwrap_or("No output");
+    if matches!(
+        entry.status.as_str(),
+        "Failed" | "Denied" | "Not executed" | "Outcome unknown" | "Stopped at time limit"
+    ) {
+        return format!("{} · {}", entry.status, clipped(first, 64));
+    }
     match entry.kind.as_str() {
         "Read" => {
             if first == "No lines in the requested range." {
@@ -539,23 +570,130 @@ fn operation_outcome(entry: &crate::domain::services::chat::OperationTranscriptE
     }
 }
 
+fn operation_outcome_color(
+    entry: &crate::domain::services::chat::OperationTranscriptEntry,
+    theme: Option<ThemeColors>,
+) -> Color {
+    if entry.status == "Denied"
+        || entry.status == "Failed"
+        || entry.status == "Not executed"
+        || entry.status == "Outcome unknown"
+        || entry
+            .status
+            .strip_prefix("exit code ")
+            .and_then(|code| code.parse::<i32>().ok())
+            .is_some_and(|code| code != 0)
+    {
+        theme.map_or(Color::Red, |theme| theme.failure)
+    } else if entry.status == "Applied"
+        || entry
+            .status
+            .strip_prefix("exit code ")
+            .and_then(|code| code.parse::<i32>().ok())
+            .is_some_and(|code| code == 0)
+    {
+        theme.map_or(Color::Green, |theme| theme.success)
+    } else {
+        theme.map_or(Color::Reset, |theme| theme.chrome)
+    }
+}
+
 pub fn activity_lines(
     state: &ChatState,
     expanded: bool,
     elapsed: Option<Duration>,
     height: usize,
 ) -> Vec<String> {
-    let mut lines = if state.complete {
+    activity_lines_scrolled(state, expanded, elapsed, height, usize::MAX / 4, 0, &[])
+}
+
+fn action_task_description(
+    request: &crate::domain::models::tools::ToolRequest,
+) -> (String, String) {
+    use crate::domain::models::tools::ToolName;
+    match request.name {
+        ToolName::ViewFile => (
+            "Read".into(),
+            visible_literal(request.arguments["path"].as_str().unwrap_or("file")),
+        ),
+        ToolName::GrepSearch => {
+            let paths = request.arguments["paths"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(visible_literal)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            let query = visible_literal(request.arguments["query"].as_str().unwrap_or(""));
+            ("Search".into(), format!("{query:?} in {paths}"))
+        }
+        ToolName::RunCommand => {
+            let cwd = visible_literal(request.arguments["cwd"].as_str().unwrap_or("."));
+            let argv = request.arguments["argv"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let argv = serde_json::to_string(&argv).unwrap_or_else(|_| "[]".into());
+            ("Run".into(), format!("{argv} · {cwd}"))
+        }
+        ToolName::ReplaceFileContent => (
+            "Change".into(),
+            visible_literal(request.arguments["path"].as_str().unwrap_or("file")),
+        ),
+        ToolName::InvokeSubagent => (
+            "Delegate".into(),
+            visible_literal(request.arguments["role"].as_str().unwrap_or("task")),
+        ),
+    }
+}
+
+fn activity_lines_scrolled(
+    state: &ChatState,
+    expanded: bool,
+    elapsed: Option<Duration>,
+    height: usize,
+    columns: usize,
+    detail_page: usize,
+    committed_operations: &[crate::domain::services::chat::OperationTranscriptEntry],
+) -> Vec<String> {
+    let mut lines = if let Some(action) = state.pending_action.as_ref() {
+        let (verb, target) = action_task_description(&action.request);
+        let status = match action.receipt.status.as_str() {
+            "pending" => "Waiting for approval",
+            "claimed" | "running" => "Running",
+            other => other,
+        };
+        let elapsed = elapsed
+            .map(|duration| format!(" · {:.1}s", duration.as_secs_f64()))
+            .unwrap_or_default();
+        vec![format!("  • {status} · {verb} {target}{elapsed}")]
+    } else if state.complete {
         let mut line = "  • Complete".to_owned();
         if let Some(total_ms) = state.total_ms {
             line.push_str(&format!(" · {:.1}s", total_ms as f64 / 1000.0));
         }
         vec![line]
     } else if let Some(time) = elapsed {
-        let task = match state.stage.as_str() {
-            "answer" => "Answering",
-            "gather" => "Gathering",
-            _ => "Working",
+        let task = if state.execution_waiting {
+            "Waiting for previous operation"
+        } else if state.child_id.is_some() {
+            "Waiting for child task"
+        } else if state.active_tool.is_some() {
+            "Returning tool result"
+        } else if let Some(task) = state.task {
+            task
+        } else {
+            match state.stage.as_str() {
+                "answer" => "Generating response",
+                "gather" | "assemble" => "Loading context",
+                "think" => "Reasoning",
+                "save" => "Saving conversation",
+                _ => "Contacting Cortex",
+            }
         };
         let mut line = format!("  • {task} · {:.1}s", time.as_secs_f64());
         if let Some(expected) = state.expected_ms.filter(|n| *n > 0) {
@@ -571,54 +709,66 @@ pub fn activity_lines(
     let count = height
         .saturating_sub(if lines.is_empty() { 4 } else { 5 })
         .min(8);
-    let operation_rows = state
-        .operations
+    let max_operations = if expanded && height < 20 {
+        1
+    } else {
+        count.min(4)
+    };
+    let mut visible_operations = Vec::new();
+    if expanded {
+        visible_operations.extend(state.operations.iter().rev().take(max_operations).rev());
+    } else {
+        let mut uncommitted = committed_operations.to_vec();
+        for entry in &state.operations {
+            if let Some(index) = uncommitted.iter().position(|committed| committed == entry) {
+                uncommitted.remove(index);
+            } else {
+                visible_operations.push(entry);
+            }
+        }
+        if visible_operations.len() > max_operations {
+            visible_operations.drain(..visible_operations.len() - max_operations);
+        }
+    }
+    let detail_budget = height
+        .saturating_sub(5 + lines.len() + visible_operations.len() * 2 + 1)
+        .min(64);
+    let operation_rows = visible_operations
         .iter()
-        .rev()
-        .take(count.min(4))
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .flat_map(|entry| operation_rows(entry, expanded))
+        .enumerate()
+        .flat_map(|(index, entry)| {
+            let show_details = expanded && index + 1 == visible_operations.len();
+            operation_rows(entry, show_details, detail_page, detail_budget, columns)
+        })
         .collect::<Vec<_>>();
     lines.extend(operation_rows);
+    lines.extend(
+        state
+            .notices
+            .iter()
+            .rev()
+            .take(4)
+            .rev()
+            .map(|notice| format!("  ! Notice {notice}")),
+    );
     let visible_activity = state
         .activity
         .iter()
-        .filter(|entry| {
-            if state.operations.is_empty() {
-                return true;
-            }
-            if ["accept: ", "gather: ", "answer: "]
-                .iter()
-                .any(|prefix| entry.starts_with(prefix))
-            {
-                return false;
-            }
-            if entry.contains("(file.read.page)")
-                && state.operations.iter().any(|op| op.kind == "Read")
-            {
-                return false;
-            }
-            if entry.contains("(grep.search)")
-                && state.operations.iter().any(|op| op.kind == "Search")
-            {
-                return false;
-            }
-            true
-        })
+        .filter(|_| expanded)
         .collect::<Vec<_>>();
     lines.extend(
         visible_activity
             .iter()
             .rev()
-            .take(count.saturating_sub(state.operations.len().min(4)))
+            .take(
+                count.saturating_sub(visible_operations.len().min(4) + state.notices.len().min(4)),
+            )
             .collect::<Vec<_>>()
             .into_iter()
             .rev()
             .flat_map(|entry| activity_rows(entry)),
     );
-    if !lines.is_empty() {
+    if !lines.is_empty() || elapsed.is_some() {
         lines.push(if elapsed.is_some() && !state.complete {
             let control = if state.output_id.is_some() {
                 "Ctrl+C stop"
@@ -695,6 +845,9 @@ fn activity_summary(text: &str) -> String {
 fn operation_rows(
     entry: &crate::domain::services::chat::OperationTranscriptEntry,
     expanded: bool,
+    detail_page: usize,
+    detail_budget: usize,
+    columns: usize,
 ) -> Vec<String> {
     let elapsed = if entry.elapsed_ms > 0 {
         format!(" · {:.1}s", entry.elapsed_ms as f64 / 1000.0)
@@ -705,20 +858,56 @@ fn operation_rows(
     let mut rows = vec![format!("  • {verb} {}{elapsed}", clean(&entry.target))];
     rows.push(format!("    └ {}", operation_outcome(entry)));
     if expanded {
-        const MAX_LINES: usize = 80;
         let output = entry.output.lines().collect::<Vec<_>>();
         if output.is_empty() {
             rows.push("      No output".to_owned());
-        } else {
-            rows.extend(
-                output
-                    .iter()
-                    .take(MAX_LINES)
-                    .map(|line| format!("      {}", clean(line))),
-            );
-            if output.len() > MAX_LINES {
-                rows.push("      … output truncated".to_owned());
+            return rows;
+        }
+        let wrap_width = columns.saturating_sub(1).max(1);
+        let mut wrapped_output = Vec::new();
+        for (line_index, line) in output.iter().enumerate() {
+            let cleaned = clean(line);
+            let display_line = if matches!(entry.kind.as_str(), "Read" | "Search") {
+                cleaned
+            } else {
+                format!("{}: {cleaned}", line_index + 1)
+            };
+            let wrapped_line = wrapped_indented(&format!("      {display_line}"), wrap_width);
+            for (fragment_index, fragment) in wrapped_line.into_iter().enumerate() {
+                wrapped_output.push((line_index + 1, fragment_index > 0, fragment));
             }
+        }
+        let page_capacity = detail_budget.saturating_sub(3).max(1);
+        let max_offset = wrapped_output.len().saturating_sub(1);
+        let offset = detail_page.saturating_mul(page_capacity).min(max_offset);
+        let end = wrapped_output.len().saturating_sub(offset);
+        let start = end.saturating_sub(page_capacity);
+        let first_source = wrapped_output[start].0;
+        let last_source = wrapped_output[end.saturating_sub(1)].0;
+        rows.push(format!(
+            "      Output lines {first_source}–{last_source} of {}",
+            output.len()
+        ));
+        if start > 0 {
+            rows.push(format!(
+                "      … {} earlier lines · PageUp",
+                first_source - 1
+            ));
+        }
+        for (line_number, continuation, fragment) in &wrapped_output[start..end] {
+            if *continuation {
+                rows.push(format!("         {}", fragment.trim_start()));
+            } else {
+                rows.push(fragment.clone());
+            }
+            let _ = line_number;
+        }
+        if end < wrapped_output.len() {
+            let first_later = wrapped_output[end].0;
+            rows.push(format!(
+                "      … lines {first_later}–{} later · PageDown",
+                output.len()
+            ));
         }
     }
     rows
@@ -768,7 +957,9 @@ fn render_activity_line(
         .find(|entry| operation_header(entry) == line)
     {
         let marker_color = match entry.status.as_str() {
-            "Denied" | "Not executed" | "Outcome unknown" => fg(|theme| theme.failure, Color::Red),
+            "Failed" | "Denied" | "Not executed" | "Outcome unknown" | "Stopped at time limit" => {
+                fg(|theme| theme.failure, Color::Red)
+            }
             "pending" | "running" => fg(|theme| theme.pending, Color::Yellow),
             _ => None,
         };
@@ -813,22 +1004,18 @@ fn render_activity_line(
             queue!(out, ResetColor)?;
         }
         let outcome = line.strip_prefix("    └ ").unwrap_or(line);
-        let failed_exit = outcome
-            .strip_prefix("exit ")
-            .and_then(|rest| rest.split_whitespace().next())
-            .and_then(|code| code.parse::<i32>().ok())
-            .is_some_and(|code| code != 0);
-        let color = if outcome.starts_with("No matches") || outcome.starts_with("No lines") {
-            fg(|theme| theme.chrome, Color::Reset)
-        } else if outcome.contains("Denied")
-            || outcome.contains("Not executed")
-            || outcome.contains("unknown")
-            || failed_exit
-        {
-            fg(|theme| theme.failure, Color::Red)
-        } else {
-            fg(|theme| theme.success, Color::Green)
-        };
+        let matching_entry = state
+            .operations
+            .iter()
+            .rev()
+            .find(|entry| operation_outcome(entry) == outcome);
+        let color = matching_entry.map(|entry| {
+            if outcome.starts_with("No matches") || outcome.starts_with("No lines") {
+                semantic_color(theme, |theme| theme.chrome, Color::Reset)
+            } else {
+                operation_outcome_color(entry, theme)
+            }
+        });
         if let Some(color) = color {
             queue!(out, SetForegroundColor(color))?;
         }
@@ -859,6 +1046,22 @@ fn render_activity_line(
         if colour {
             queue!(out, ResetColor)?;
         }
+        return Ok(());
+    }
+    if line.starts_with("  • Waiting for approval") || line.starts_with("  ! Notice") {
+        let marker = if line.starts_with("  !") { "!" } else { "•" };
+        if let Some(color) = fg(|theme| theme.pending, Color::Yellow) {
+            queue!(out, SetForegroundColor(color))?;
+        }
+        write!(out, "  {marker}")?;
+        if colour {
+            queue!(out, ResetColor)?;
+        }
+        let remainder = line
+            .strip_prefix("  !")
+            .or_else(|| line.strip_prefix("  •"))
+            .unwrap_or(line);
+        write!(out, "{remainder}")?;
         return Ok(());
     }
     if line.starts_with("  • Answering") || line.starts_with("  • Working") {
@@ -959,6 +1162,8 @@ pub struct Surface {
     has_transcript_block: bool,
     message_band: bool,
     colour: bool,
+    detail_page: usize,
+    committed_operations: Vec<crate::domain::services::chat::OperationTranscriptEntry>,
 }
 impl Surface {
     pub fn new(columns: u16, height: u16, colour: bool) -> Self {
@@ -975,6 +1180,8 @@ impl Surface {
             has_transcript_block: false,
             message_band: false,
             colour,
+            detail_page: 0,
+            committed_operations: Vec::new(),
         }
     }
     pub fn clear(&mut self, out: &mut impl Write) -> io::Result<()> {
@@ -1077,12 +1284,20 @@ impl Surface {
             queue!(out, ResetColor)?;
             self.message_band = false;
         }
+        self.message_indent.clear();
         self.clear(out)?;
-        write!(out, "\r\n  ")?;
+        self.text(
+            out,
+            if self.has_transcript_block {
+                "\n\n  • "
+            } else {
+                "\n  • "
+            },
+        )?;
         if self.colour {
             queue!(out, SetAttribute(Attribute::Bold))?;
         }
-        write!(out, "• {verb}")?;
+        self.text(out, verb)?;
         if self.colour {
             queue!(out, SetAttribute(Attribute::Reset))?;
             if let Some(theme) = terminal_theme() {
@@ -1091,14 +1306,165 @@ impl Surface {
                 queue!(out, SetForegroundColor(Color::Cyan))?;
             }
         }
-        write!(out, " {}", clean(target))?;
+        self.text(out, &format!(" {}", clean(target)))?;
         if self.colour {
             queue!(out, ResetColor)?;
         }
-        self.message_indent.clear();
-        self.line.clear();
+        self.text(out, "\n")?;
         self.has_transcript_block = true;
         out.flush()
+    }
+
+    /// Print only the result row for an operation whose header was emitted at start.
+    pub fn operation_result(
+        &mut self,
+        out: &mut impl Write,
+        entry: &crate::domain::services::chat::OperationTranscriptEntry,
+    ) -> io::Result<()> {
+        let outcome = operation_outcome(entry);
+        self.text(out, "    └ ")?;
+        if self.colour {
+            queue!(
+                out,
+                SetForegroundColor(operation_outcome_color(entry, terminal_theme()))
+            )?;
+        }
+        self.text(out, &outcome)?;
+        if self.colour {
+            queue!(out, ResetColor)?;
+        }
+        self.text(out, "\n")?;
+        if self.committed_operations.len() == 256 {
+            self.committed_operations.remove(0);
+        }
+        self.committed_operations.push(entry.clone());
+        self.has_transcript_block = true;
+        out.flush()
+    }
+
+    /// Advance the expanded output page. Positive moves toward earlier output.
+    pub fn scroll_details(&mut self, pages: isize) {
+        if pages > 0 {
+            self.detail_page = self.detail_page.saturating_add(pages as usize).min(10_000);
+        } else {
+            self.detail_page = self.detail_page.saturating_sub(pages.unsigned_abs());
+        }
+    }
+
+    /// Show the exact validated action proposal; this method has no authority effects.
+    pub fn approval(
+        &mut self,
+        out: &mut impl Write,
+        action: &crate::domain::services::chat::PendingOutputAction,
+        child: bool,
+    ) -> io::Result<()> {
+        use crate::domain::models::tools::ToolName;
+
+        if !action.receipt.matches(&action.request) || action.receipt.status != "pending" {
+            self.text(out, "\n  • Approval details unavailable\n")?;
+            return Ok(());
+        }
+        if self.message_band {
+            queue!(out, ResetColor)?;
+            self.message_band = false;
+        }
+        self.message_indent.clear();
+        let heading = if child {
+            "Child action needs approval"
+        } else {
+            "Action needs approval"
+        };
+        self.text(
+            out,
+            if self.has_transcript_block {
+                "\n\n  • "
+            } else {
+                "\n  • "
+            },
+        )?;
+        if self.colour {
+            queue!(out, SetAttribute(Attribute::Bold))?;
+            queue!(
+                out,
+                SetForegroundColor(terminal_theme().map_or(Color::Yellow, |theme| theme.pending))
+            )?;
+        }
+        self.text(out, heading)?;
+        if self.colour {
+            queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
+        }
+        match action.request.name {
+            ToolName::RunCommand => {
+                let cwd = action.request.arguments["cwd"].as_str().unwrap_or(".");
+                let argv = action.request.arguments["argv"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let argv = serde_json::to_string(&argv).unwrap_or_else(|_| "[]".to_owned());
+                self.text(out, "\n    Working directory: ")?;
+                self.text(out, &visible_literal(cwd))?;
+                self.text(out, "\n    Command argv: ")?;
+                self.text(out, &visible_literal(&argv))?;
+            }
+            ToolName::ReplaceFileContent => {
+                let path = action.request.arguments["path"].as_str().unwrap_or("file");
+                self.text(out, "\n    File: ")?;
+                if self.colour {
+                    queue!(
+                        out,
+                        SetForegroundColor(
+                            terminal_theme().map_or(Color::Cyan, |theme| theme.path)
+                        )
+                    )?;
+                }
+                self.text(out, &visible_literal(path))?;
+                if self.colour {
+                    queue!(out, ResetColor)?;
+                }
+                self.text(out, "\n    Proposed literal change (\\n marks a newline):")?;
+                let before = action.request.arguments["find"].as_str().unwrap_or("");
+                let after = action.request.arguments["replace"].as_str().unwrap_or("");
+                self.approval_fragment(out, '-', before, false)?;
+                self.approval_fragment(out, '+', after, true)?;
+            }
+            _ => self.text(out, "\n    Unsupported action details")?,
+        }
+        self.text(out, "\n    Y approve   N deny\n")?;
+        self.has_transcript_block = true;
+        out.flush()
+    }
+
+    fn approval_fragment(
+        &mut self,
+        out: &mut impl Write,
+        marker: char,
+        fragment: &str,
+        added: bool,
+    ) -> io::Result<()> {
+        let color = if added {
+            terminal_theme().map_or(Color::Green, |theme| theme.success)
+        } else {
+            terminal_theme().map_or(Color::Red, |theme| theme.failure)
+        };
+        let lines = fragment.split('\n').collect::<Vec<_>>();
+        for (index, line) in lines.iter().enumerate() {
+            self.text(out, "\n      ")?;
+            if self.colour {
+                queue!(out, SetForegroundColor(color))?;
+            }
+            self.text(out, &format!("{marker} "))?;
+            self.text(out, &visible_literal(line))?;
+            if self.colour {
+                queue!(out, ResetColor)?;
+            }
+            if index + 1 < lines.len() {
+                self.text(out, "\n        \\n")?;
+            }
+        }
+        if fragment.is_empty() {
+            self.text(out, "\n      (empty fragment)")?;
+        }
+        Ok(())
     }
 
     pub fn begin_assistant_turn(&mut self, out: &mut impl Write) -> io::Result<()> {
@@ -1194,22 +1560,15 @@ impl Surface {
     ) -> io::Result<()> {
         self.clear(out)?;
         let theme = if self.colour { terminal_theme() } else { None };
-        let mut lines = activity_lines(state, expanded, elapsed, self.height);
-        if expanded && lines.len() > 2 {
-            let mut details = lines[1..lines.len() - 1]
-                .iter()
-                .flat_map(|line| wrapped_indented(line, self.columns.saturating_sub(1)))
-                .collect::<Vec<_>>();
-            let maximum = self.height.saturating_sub(5).min(100);
-            if details.len() > maximum {
-                details.drain(..details.len() - maximum);
-            }
-            let footer = lines.pop().unwrap();
-            let heading = lines.remove(0);
-            lines = vec![heading];
-            lines.extend(details);
-            lines.push(footer);
-        }
+        let mut lines = activity_lines_scrolled(
+            state,
+            expanded,
+            elapsed,
+            self.height,
+            self.columns.saturating_sub(1),
+            self.detail_page,
+            &self.committed_operations,
+        );
         let mut cursor: Option<(u16, u16)> = None;
         let mut composer_band: Option<std::ops::Range<usize>> = None;
         if let Some(status) = voice_status {
@@ -1473,6 +1832,7 @@ mod editor_tests {
         assert!(expanded.contains("└ 2 lines"));
         assert!(expanded.contains("1: first line"));
         assert!(expanded.contains("2: second line"));
+        assert!(!expanded.contains("1: 1: first line"));
     }
 
     #[test]
@@ -1498,5 +1858,215 @@ mod editor_tests {
         streamed.text(&mut streamed_output, "one\n").unwrap();
         streamed.text(&mut streamed_output, "second").unwrap();
         assert_eq!(streamed_output, whole_output);
+    }
+
+    #[test]
+    fn operation_start_tracks_wrapped_target_and_result_has_no_duplicate_header() {
+        let mut surface = Surface::new(24, 8, false);
+        let mut output = Vec::new();
+        let target = "workspace/path/with/a/long/filename.rs";
+        surface
+            .operation_start(&mut output, "Read", target)
+            .unwrap();
+        surface
+            .paint(
+                &mut output,
+                &ChatState::default(),
+                false,
+                Some(Duration::from_millis(100)),
+                Some(&Editor::default()),
+                None,
+            )
+            .unwrap();
+        surface.clear(&mut output).unwrap();
+        assert_eq!(surface.panel_rows, 0);
+        surface
+            .operation_result(
+                &mut output,
+                &crate::domain::services::chat::OperationTranscriptEntry {
+                    kind: "Read".into(),
+                    target: target.into(),
+                    status: "Returned".into(),
+                    elapsed_ms: 140,
+                    output: "1: first line\n2: second line".into(),
+                },
+            )
+            .unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert_eq!(output.matches("• Read").count(), 1);
+        assert!(output.replace("\r\n", "").contains(target));
+        assert!(output.contains("└ 2 lines"));
+        assert!(surface.line.is_empty());
+    }
+
+    #[test]
+    fn typed_approval_shows_exact_path_newlines_and_safe_controls() {
+        let request = crate::domain::models::tools::ToolRequest {
+            call_id: "10000000-0000-4000-8000-000000000001".into(),
+            name: crate::domain::models::tools::ToolName::ReplaceFileContent,
+            arguments: serde_json::json!({
+                "path": "src/example.rs\u{001b}[31m",
+                "find": "old\nsecond",
+                "replace": "new\nlast\u{202e}"
+            }),
+        };
+        let receipt = crate::domain::models::tools::OutputActionReceipt {
+            action_id: "20000000-0000-4000-8000-000000000002".into(),
+            call_id: request.call_id.clone(),
+            name: request.name.as_str().into(),
+            action_kind: "file_change".into(),
+            action_digest: request.action_digest(),
+            display: "Replace source fragment".into(),
+            expires_at: "2030-01-01T00:00:00Z".into(),
+            status: "pending".into(),
+        };
+        let action = crate::domain::services::chat::PendingOutputAction {
+            request,
+            receipt,
+            preimage: crate::domain::services::tools::ActionPreimage::File {
+                path: std::path::PathBuf::from("src/example.rs"),
+                digest: "digest".into(),
+            },
+            completed_result: None,
+        };
+        let mut surface = Surface::new(80, 24, false);
+        let mut output = Vec::new();
+        surface.approval(&mut output, &action, false).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("src/example.rs\\u{1b}[31m"));
+        assert!(output.contains("- old"));
+        assert!(output.contains("\\n"));
+        assert!(output.contains("+ new"));
+        assert!(output.contains("\\u{202e}"));
+        assert!(output.contains("Y approve   N deny"));
+    }
+
+    #[test]
+    fn committed_operations_leave_the_default_pane_but_remain_in_details() {
+        let entry = crate::domain::services::chat::OperationTranscriptEntry {
+            kind: "Read".into(),
+            target: "src/main.rs".into(),
+            status: "Returned".into(),
+            elapsed_ms: 24,
+            output: "1: actual line".into(),
+        };
+        let state = ChatState {
+            operations: vec![entry.clone()],
+            activity: vec!["accept: started".into(), "answer: started".into()],
+            ..Default::default()
+        };
+        let collapsed = activity_lines_scrolled(
+            &state,
+            false,
+            Some(Duration::from_secs(1)),
+            24,
+            80,
+            0,
+            std::slice::from_ref(&entry),
+        )
+        .join("\n");
+        assert!(!collapsed.contains("Read src/main.rs"));
+        assert!(!collapsed.contains("Accepted"));
+        assert!(!collapsed.contains("answer"));
+        let expanded = activity_lines_scrolled(
+            &state,
+            true,
+            Some(Duration::from_secs(1)),
+            24,
+            80,
+            0,
+            std::slice::from_ref(&entry),
+        )
+        .join("\n");
+        assert!(expanded.contains("Read src/main.rs"));
+        assert!(expanded.contains("1: actual line"));
+    }
+
+    #[test]
+    fn expanded_output_pages_keep_header_outcome_and_show_omission_ranges() {
+        let entry = crate::domain::services::chat::OperationTranscriptEntry {
+            kind: "Read".into(),
+            target: "src/main.rs".into(),
+            status: "Returned".into(),
+            elapsed_ms: 24,
+            output: (1..=8)
+                .map(|line| format!("{line}: line {line}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        };
+        let state = ChatState {
+            operations: vec![entry],
+            ..Default::default()
+        };
+        let older_page = activity_lines_scrolled(&state, true, None, 12, 36, 1, &[]).join("\n");
+        assert!(older_page.contains("• Read src/main.rs"));
+        assert!(older_page.contains("└ 8 lines"));
+        assert!(older_page.contains("Output lines"));
+        assert!(older_page.contains("PageUp"));
+        assert!(older_page.contains("PageDown"));
+        assert!(!older_page.contains("8: line 8"));
+    }
+
+    #[test]
+    fn native_notice_is_default_but_raw_backend_activity_is_details_only() {
+        let state = ChatState {
+            notices: vec!["1201 · Context was shortened".into()],
+            activity: vec!["answer (provider.reasoning) thinking hard".into()],
+            ..Default::default()
+        };
+        let collapsed = activity_lines(&state, false, None, 24).join("\n");
+        assert!(collapsed.contains("Notice 1201 · Context was shortened"));
+        assert!(!collapsed.contains("provider.reasoning"));
+        let expanded = activity_lines(&state, true, None, 24).join("\n");
+        assert!(expanded.contains("provider.reasoning"));
+    }
+
+    #[test]
+    fn pending_action_status_names_real_target_and_failed_reads_keep_error() {
+        let request = crate::domain::models::tools::ToolRequest {
+            call_id: "10000000-0000-4000-8000-000000000001".into(),
+            name: crate::domain::models::tools::ToolName::RunCommand,
+            arguments: serde_json::json!({
+                "cwd":"workspace",
+                "argv":["python3", "-c", "print('ok')"]
+            }),
+        };
+        let action = crate::domain::services::chat::PendingOutputAction {
+            receipt: crate::domain::models::tools::OutputActionReceipt {
+                action_id: "20000000-0000-4000-8000-000000000002".into(),
+                call_id: request.call_id.clone(),
+                name: "run_command".into(),
+                action_kind: "command".into(),
+                action_digest: request.action_digest(),
+                display: "command".into(),
+                expires_at: "2030-01-01T00:00:00Z".into(),
+                status: "pending".into(),
+            },
+            request,
+            preimage: crate::domain::services::tools::ActionPreimage::Command {
+                cwd: std::path::PathBuf::from("workspace"),
+            },
+            completed_result: None,
+        };
+        let state = ChatState {
+            pending_action: Some(action),
+            stage: "gather".into(),
+            ..Default::default()
+        };
+        let pending =
+            activity_lines(&state, false, Some(Duration::from_millis(350)), 24).join("\n");
+        assert!(pending.contains("Waiting for approval · Run"));
+        assert!(pending.contains("python3"));
+        assert!(!pending.contains("Working"));
+
+        let failed = crate::domain::services::chat::OperationTranscriptEntry {
+            kind: "Read".into(),
+            target: "missing.txt".into(),
+            status: "Failed".into(),
+            elapsed_ms: 10,
+            output: "File not found".into(),
+        };
+        assert_eq!(operation_outcome(&failed), "Failed · File not found");
+        assert_eq!(operation_outcome_color(&failed, None), Color::Red);
     }
 }

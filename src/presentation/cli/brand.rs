@@ -83,6 +83,7 @@ fn render(
         }
         LogoMode::Truecolor | LogoMode::Indexed => {
             let large = columns >= 80 && height >= 32;
+            let image_columns = if large { 40 } else { 32 };
             let image = match (mode, large) {
                 (LogoMode::Truecolor, false) => TRUECOLOR,
                 (LogoMode::Truecolor, true) => LARGE_TRUECOLOR,
@@ -97,7 +98,7 @@ fn render(
                     write!(out, " \x1b[2mv{}\x1b[0m", settings::VERSION)?;
                 } else if row == middle + 1 {
                     write!(out, "  ")?;
-                    write_metadata(out, columns, 2 + pixels.width() + 2, &current_directory())?;
+                    write_metadata(out, columns, 2 + image_columns + 2, &current_directory())?;
                 } else if row == middle + 2
                     && let Some(permissions) = permissions
                 {
@@ -105,7 +106,7 @@ fn render(
                     write_metadata(
                         out,
                         columns,
-                        2 + pixels.width() + 2,
+                        2 + image_columns + 2,
                         &format!("Permissions  {permissions}"),
                     )?;
                 }

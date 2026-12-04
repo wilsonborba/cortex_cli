@@ -1721,6 +1721,16 @@ fn submit_tool_call(
         (Some(chat), Some(output)) => (chat, output),
         _ => return Err(ChatFailure::InvalidResponse),
     };
+    if matches!(
+        request.name,
+        ToolName::ReplaceFileContent | ToolName::RunCommand | ToolName::InvokeSubagent
+    ) && state
+        .replayed_tool_calls
+        .iter()
+        .any(|id| id == &request.call_id)
+    {
+        return Err(ChatFailure::ExecutionOutcomeUncertain);
+    }
     let root = std::env::current_dir().map_err(|_| ChatFailure::InvalidInput)?;
     let decision = crate::domain::services::execution::facts_for_request(&request, &root)
         .map(|facts| crate::domain::services::execution::decide(mode, facts));
@@ -1764,6 +1774,7 @@ fn submit_tool_call(
         return Ok(None);
     }
     let operation_started = Instant::now();
+    let mut local_failure = false;
     let output_text = match execute_readonly(&request) {
         Ok(Some(output)) => output,
         Ok(None) => match request.name {
@@ -1776,10 +1787,28 @@ fn submit_tool_call(
             }
             ToolName::ReplaceFileContent | ToolName::RunCommand => {
                 if let Some(remote_session) = remote_session {
+                    let receipt = api
+                        .create_output_action(remote_session, chat, output, &request)
+                        .map_err(|_| ChatFailure::ExecutionOutcomeUncertain)?;
+                    if !receipt.matches(&request) || receipt.status != "pending" {
+                        return Err(ChatFailure::ExecutionOutcomeUncertain);
+                    }
                     let preimage = match crate::domain::services::tools::prepare_action(&request) {
                         Ok(preimage) => preimage,
                         Err(error) => {
                             let result = format!("Not executed: {error}");
+                            let denied = api
+                                .answer_output_action(
+                                    remote_session,
+                                    chat,
+                                    output,
+                                    &receipt.action_id,
+                                    false,
+                                )
+                                .map_err(|_| ChatFailure::ExecutionOutcomeUncertain)?;
+                            if !denied.matches(&request) || denied.status != "denied" {
+                                return Err(ChatFailure::ExecutionOutcomeUncertain);
+                            }
                             api.submit_tool_result(
                                 chat,
                                 output,
@@ -1798,21 +1827,14 @@ fn submit_tool_call(
                             return Ok(Some(summary));
                         }
                     };
-                    match api.create_output_action(remote_session, chat, output, &request) {
-                        Ok(receipt) if receipt.matches(&request) && receipt.status == "pending" => {
-                            state.pending_action =
-                                Some(crate::domain::services::chat::PendingOutputAction {
-                                    request,
-                                    receipt,
-                                    preimage,
-                                    completed_result: None,
-                                });
-                            return Ok(None);
-                        }
-                        _ => {
-                            "Not executed: a verified output action could not be registered.".into()
-                        }
-                    }
+                    state.pending_action =
+                        Some(crate::domain::services::chat::PendingOutputAction {
+                            request,
+                            receipt,
+                            preimage,
+                            completed_result: None,
+                        });
+                    return Ok(None);
                 } else {
                     "Not executed: an active owner-bound session is required for approval.".into()
                 }
@@ -1821,7 +1843,10 @@ fn submit_tool_call(
                 return Err(ChatFailure::InvalidResponse);
             }
         },
-        Err(error) => error.to_string(),
+        Err(error) => {
+            local_failure = true;
+            error.to_string()
+        }
     };
     if output_text.len() > crate::domain::models::tools::MAX_TOOL_RESULT_BYTES {
         return Err(ChatFailure::InvalidResponse);
@@ -1835,7 +1860,13 @@ fn submit_tool_call(
             output: output_text.clone(),
         },
     )?;
-    let summary = record_cli_operation(state, &request, &output_text, operation_started.elapsed());
+    let summary = record_cli_operation_status(
+        state,
+        &request,
+        &output_text,
+        operation_started.elapsed(),
+        local_failure.then_some("Failed"),
+    );
     Ok(Some(summary))
 }
 
@@ -1874,6 +1905,38 @@ fn show_permission_notice(
     mode: ExecutionMode,
 ) -> io::Result<()> {
     if let Some(request) = request {
+        let (verb, target) = match request.name {
+            ToolName::ViewFile => (
+                "Read",
+                request.arguments["path"].as_str().unwrap_or("").to_owned(),
+            ),
+            ToolName::GrepSearch => (
+                "Search",
+                format!(
+                    "{} for {:?}",
+                    request.arguments["paths"],
+                    request.arguments["query"].as_str().unwrap_or("")
+                ),
+            ),
+            ToolName::RunCommand => (
+                "Run",
+                format!(
+                    "{} · {}",
+                    request.arguments["cwd"].as_str().unwrap_or("."),
+                    request.arguments["argv"]
+                ),
+            ),
+            ToolName::ReplaceFileContent => (
+                "Change",
+                request.arguments["path"].as_str().unwrap_or("").to_owned(),
+            ),
+            ToolName::InvokeSubagent => (
+                "Delegate",
+                request.arguments["role"].as_str().unwrap_or("").to_owned(),
+            ),
+        };
+        surface.operation_start(out, verb, &target)?;
+
         let root = std::env::current_dir()?;
         if let Ok(facts) = crate::domain::services::execution::facts_for_request(request, &root) {
             let notice = match crate::domain::services::execution::decide(mode, facts) {
@@ -1893,6 +1956,16 @@ fn record_cli_operation(
     request: &crate::domain::models::tools::ToolRequest,
     output: &str,
     elapsed: Duration,
+) -> String {
+    record_cli_operation_status(state, request, output, elapsed, None)
+}
+
+fn record_cli_operation_status(
+    state: &mut ChatState,
+    request: &crate::domain::models::tools::ToolRequest,
+    output: &str,
+    elapsed: Duration,
+    trusted_status: Option<&str>,
 ) -> String {
     let (kind, target): (&str, String) = match request.name {
         ToolName::ViewFile => (
@@ -1921,6 +1994,7 @@ fn record_cli_operation(
                 &format!("{paths} for {query:?}"),
                 output,
                 elapsed,
+                trusted_status,
             );
         }
         ToolName::RunCommand => (
@@ -1943,25 +2017,54 @@ fn record_cli_operation(
             request.arguments["role"].as_str().unwrap_or("").to_owned(),
         ),
     };
-    record_cli_operation_with_target(state, request.name, kind, &target, output, elapsed)
+    record_cli_operation_with_target(
+        state,
+        request.name,
+        kind,
+        &target,
+        output,
+        elapsed,
+        trusted_status,
+    )
 }
 
-fn apply_chat_event(state: &mut ChatState, event: &StreamEvent) -> Result<bool, ChatFailure> {
+fn apply_chat_event(
+    state: &mut ChatState,
+    event: &StreamEvent,
+    elapsed: Option<Duration>,
+    surface: &mut Surface,
+    out: &mut impl Write,
+) -> Result<bool, ChatFailure> {
     let recovered = if event.name == "tool_result_accepted" {
-        state.pending_action.as_ref().and_then(|action| {
-            action
-                .completed_result
-                .as_ref()
-                .map(|result| (action.request.clone(), result.clone()))
-        })
+        state
+            .pending_action
+            .as_ref()
+            .filter(|action| {
+                event.data["call_id"] == action.request.call_id
+                    && event.data["name"] == action.request.name.as_str()
+            })
+            .and_then(|action| {
+                action
+                    .completed_result
+                    .as_ref()
+                    .map(|result| (action.request.clone(), result.clone()))
+            })
     } else {
         None
     };
     let applied = state.apply(event)?;
-    if applied && let Some((request, result)) = recovered {
+    if applied
+        && state.pending_action.is_none()
+        && let Some((request, result)) = recovered
+    {
         // A lost HTTP response does not erase an observed local effect. The
         // validated journal marker is the result-delivery confirmation.
-        record_cli_operation(state, &request, &result, Duration::ZERO);
+        record_cli_operation(state, &request, &result, elapsed.unwrap_or_default());
+        if let Some(entry) = state.operations.last() {
+            surface
+                .operation_result(out, entry)
+                .map_err(|_| ChatFailure::Connection)?;
+        }
     }
     Ok(applied)
 }
@@ -1973,42 +2076,49 @@ fn record_cli_operation_with_target(
     target: &str,
     output: &str,
     elapsed: Duration,
+    trusted_status: Option<&str>,
 ) -> String {
     let target = clean(target);
-    let status = match operation {
-        ToolName::RunCommand => {
-            if let Some(code) = output
-                .strip_prefix("exit code: ")
-                .and_then(|s| s.lines().next())
-                .filter(|code| code.parse::<i32>().is_ok())
-            {
-                format!("exit code {code}")
-            } else if output.starts_with("Command was stopped at its time limit;") {
-                "Stopped at time limit".to_owned()
-            } else if output.starts_with("The approved action may have a partial effect.") {
-                "Outcome unknown".to_owned()
-            } else if output == "Not executed: approval was denied." {
-                "Denied".to_owned()
-            } else if output.starts_with("Not executed:") {
-                "Not executed".to_owned()
-            } else {
-                "Returned".to_owned()
+    let status = if let Some(status) = trusted_status {
+        status.to_owned()
+    } else {
+        match operation {
+            ToolName::RunCommand => {
+                if let Some(code) = output
+                    .strip_prefix("exit code: ")
+                    .and_then(|s| s.lines().next())
+                    .filter(|code| code.parse::<i32>().is_ok())
+                {
+                    format!("exit code {code}")
+                } else if output.starts_with("Command was stopped at its time limit;") {
+                    "Stopped at time limit".to_owned()
+                } else if output.starts_with("The approved action may have a partial effect.") {
+                    "Outcome unknown".to_owned()
+                } else if output == "Not executed: approval was denied." {
+                    "Denied".to_owned()
+                } else if output.starts_with("Not executed:") {
+                    "Not executed".to_owned()
+                } else {
+                    "Returned".to_owned()
+                }
+            }
+            ToolName::ReplaceFileContent => {
+                if output == "File change applied." {
+                    "Applied".to_owned()
+                } else if output == "Not executed: approval was denied." {
+                    "Denied".to_owned()
+                } else if output.starts_with("The approved action may have a partial effect.") {
+                    "Outcome unknown".to_owned()
+                } else if output.starts_with("Not executed:") {
+                    "Not executed".to_owned()
+                } else {
+                    "Returned".to_owned()
+                }
+            }
+            ToolName::ViewFile | ToolName::GrepSearch | ToolName::InvokeSubagent => {
+                "Returned".into()
             }
         }
-        ToolName::ReplaceFileContent => {
-            if output == "File change applied." {
-                "Applied".to_owned()
-            } else if output == "Not executed: approval was denied." {
-                "Denied".to_owned()
-            } else if output.starts_with("The approved action may have a partial effect.") {
-                "Outcome unknown".to_owned()
-            } else if output.starts_with("Not executed:") {
-                "Not executed".to_owned()
-            } else {
-                "Returned".to_owned()
-            }
-        }
-        ToolName::ViewFile | ToolName::GrepSearch | ToolName::InvokeSubagent => "Returned".into(),
     };
     let output = clean(output);
     let elapsed_ms = elapsed.as_millis().min(u128::from(u64::MAX)) as u64;
@@ -2038,6 +2148,7 @@ fn record_cli_operation_with_target(
     format!("{kind} {target} · {status}{duration} · {preview}")
 }
 
+#[cfg(test)]
 fn approval_card(
     action: &crate::domain::services::chat::PendingOutputAction,
     child: bool,
@@ -2165,6 +2276,9 @@ fn answer_pending_action(
     {
         return Err(ChatFailure::InvalidResponse);
     }
+    if let Some(action) = state.pending_action.as_mut() {
+        action.receipt = answered;
+    }
     let output_text = if effective_approval {
         let claimed = api.claim_output_action(
             remote_session,
@@ -2175,6 +2289,9 @@ fn answer_pending_action(
         )?;
         if !claimed.matches(&pending.request) || claimed.status != "claimed" {
             return Err(ChatFailure::InvalidResponse);
+        }
+        if let Some(action) = state.pending_action.as_mut() {
+            action.receipt = claimed;
         }
         worker.start(
             pending.request.clone(),
@@ -2238,9 +2355,9 @@ fn poll_action_worker(
     worker: &mut ActionWorker,
     turn_id: Option<&str>,
     publisher: Option<&RemotePublisher>,
-) {
+) -> bool {
     if state.pending_action.is_none() {
-        return;
+        return false;
     }
     if let Some(result) = worker.take_result() {
         match result {
@@ -2261,7 +2378,7 @@ fn poll_action_worker(
                     );
                 }
                 state.pending_action = None;
-                return;
+                return false;
             }
             Err(crate::domain::services::tools::ToolError::ActionTimedOut) => {
                 if let Some(action) = state.pending_action.as_mut() {
@@ -2285,10 +2402,10 @@ fn poll_action_worker(
         }
     }
     if worker.result.is_some() || Instant::now() < worker.retry_at {
-        return;
+        return false;
     }
     let Some((chat, output)) = state.chat_id.clone().zip(state.output_id.clone()) else {
-        return;
+        return false;
     };
     if state
         .pending_action
@@ -2296,10 +2413,11 @@ fn poll_action_worker(
         .is_some_and(|action| action.completed_result.is_some())
     {
         match submit_completed_action_result(api, state, &chat, &output, worker) {
-            Ok(()) => {}
+            Ok(()) => return true,
             Err(_) => worker.retry_at = Instant::now() + Duration::from_secs(1),
         }
     }
+    false
 }
 
 fn effective_approval(status: &str, requested: bool) -> Option<bool> {
@@ -2782,21 +2900,27 @@ fn interactive<G: ChatApi + 'static>(
         let active_turn_id = active_remote_turn
             .as_ref()
             .and_then(RemoteTurnContext::turn_id);
-        poll_action_worker(
+        let parent_result_recorded = poll_action_worker(
             api.as_ref(),
             &mut state,
             &mut action_worker,
             active_turn_id.as_deref(),
             remote.as_ref().map(|remote| &remote.publisher),
         );
+        if parent_result_recorded && let Some(entry) = state.operations.last() {
+            surface.operation_result(out, entry)?;
+        }
         if let Some(child_state) = child_state.as_mut() {
-            poll_action_worker(
+            let child_result_recorded = poll_action_worker(
                 api.as_ref(),
                 child_state,
                 &mut action_worker,
                 active_turn_id.as_deref(),
                 remote.as_ref().map(|remote| &remote.publisher),
             );
+            if child_result_recorded && let Some(entry) = child_state.operations.last() {
+                surface.operation_result(out, entry)?;
+            }
         }
         if let (Some(session), Some(child), Some(chat), Some(output), Some(call)) = (
             remote
@@ -2837,12 +2961,20 @@ fn interactive<G: ChatApi + 'static>(
                         chat_id: Some(chat),
                         output_id: Some(output),
                         awaiting_replay_boundary: true,
+                        replay_effects_owned: true,
                         ..Default::default()
                     });
                 }
                 BoundChildMessage::Output(event) => {
                     if let Some(child_state) = child_state.as_mut()
-                        && apply_chat_event(child_state, &event).map_err(failure)?
+                        && apply_chat_event(
+                            child_state,
+                            &event,
+                            action_worker.result_elapsed,
+                            &mut surface,
+                            out,
+                        )
+                        .map_err(failure)?
                     {
                         if event.name == "token" {
                             if !child_answer_started {
@@ -2856,6 +2988,12 @@ fn interactive<G: ChatApi + 'static>(
                             && child_state.replay_through.is_none()
                         {
                             child_answer_started = false;
+                            show_permission_notice(
+                                out,
+                                &mut surface,
+                                child_state.tool_request.as_ref(),
+                                mode,
+                            )?;
                             let action_session = action_session_for(
                                 remote.as_ref(),
                                 &mut local_actions,
@@ -2863,12 +3001,7 @@ fn interactive<G: ChatApi + 'static>(
                                 mode,
                             )
                             .map_err(failure)?;
-                            show_permission_notice(
-                                out,
-                                &mut surface,
-                                child_state.tool_request.as_ref(),
-                                mode,
-                            )?;
+
                             let result = submit_tool_call(
                                 api.as_ref(),
                                 child_state,
@@ -2878,8 +3011,10 @@ fn interactive<G: ChatApi + 'static>(
                                 false,
                             );
                             match result {
-                                Ok(Some(summary)) => {
-                                    surface.text(out, &format!("\n{summary}\n"))?;
+                                Ok(Some(_)) => {
+                                    if let Some(entry) = child_state.operations.last() {
+                                        surface.operation_result(out, entry)?;
+                                    }
                                 }
                                 Ok(None) => {}
                                 Err(error) => {
@@ -2905,7 +3040,7 @@ fn interactive<G: ChatApi + 'static>(
                                 .as_ref()
                                 .filter(|_| action_worker.result.is_none())
                             {
-                                surface.text(out, &approval_card(action, true))?;
+                                surface.approval(out, action, true)?;
                             }
                         }
                         dirty = true;
@@ -3046,167 +3181,191 @@ fn interactive<G: ChatApi + 'static>(
                     }
                 };
                 match result {
-                    Ok(event) => match apply_chat_event(&mut state, &event) {
-                        Ok(true) => {
-                            if controls.cancel_pending
-                                && let (Some(chat_id), Some(output_id)) =
-                                    (state.chat_id.as_deref(), state.output_id.as_deref())
-                            {
-                                match api.cancel(chat_id, output_id) {
-                                    Ok(()) => {
-                                        controls.cancel_pending = false;
-                                        controls.stop_requested = true;
-                                        surface
-                                            .text(out, "\nCancellation requested from phone.\n")?;
-                                    }
-                                    Err(error) => {
-                                        controls.cancel_pending = false;
-                                        surface.text(out, &format!("\n{error}\n"))?;
+                    Ok(event) => {
+                        match apply_chat_event(
+                            &mut state,
+                            &event,
+                            action_worker.result_elapsed,
+                            &mut surface,
+                            out,
+                        ) {
+                            Ok(true) => {
+                                if controls.cancel_pending
+                                    && let (Some(chat_id), Some(output_id)) =
+                                        (state.chat_id.as_deref(), state.output_id.as_deref())
+                                {
+                                    match api.cancel(chat_id, output_id) {
+                                        Ok(()) => {
+                                            controls.cancel_pending = false;
+                                            controls.stop_requested = true;
+                                            surface.text(
+                                                out,
+                                                "\nCancellation requested from phone.\n",
+                                            )?;
+                                        }
+                                        Err(error) => {
+                                            controls.cancel_pending = false;
+                                            surface.text(out, &format!("\n{error}\n"))?;
+                                        }
                                     }
                                 }
-                            }
-                            if event.name == "token" {
-                                if !assistant_started {
-                                    surface.begin_assistant_turn(out)?;
-                                    assistant_started = true;
-                                }
-                                surface.text(
-                                    out,
-                                    &cleaner.push(event.data["text"].as_str().unwrap_or("")),
-                                )?;
-                            }
-                            if !controls.stop_requested
-                                && state.tool_request.is_some()
-                                && state.replay_through.is_none()
-                            {
-                                assistant_started = false;
-                                let dispatched_request = state.tool_request.clone();
-                                let action_session = action_session_for(
-                                    remote.as_ref(),
-                                    &mut local_actions,
-                                    dispatched_request.as_ref(),
-                                    mode,
-                                )
-                                .map_err(failure)?;
-                                show_permission_notice(
-                                    out,
-                                    &mut surface,
-                                    dispatched_request.as_ref(),
-                                    mode,
-                                )?;
-                                match submit_tool_call(
-                                    api.as_ref(),
-                                    &mut state,
-                                    action_session.as_deref(),
-                                    true,
-                                    mode,
-                                    false,
-                                ) {
-                                    Ok(Some(summary)) => {
-                                        surface.text(out, &format!("\n{summary}\n"))?
+                                if event.name == "token" {
+                                    if !assistant_started {
+                                        surface.begin_assistant_turn(out)?;
+                                        assistant_started = true;
                                     }
-                                    Ok(None) => {}
-                                    Err(error) => {
-                                        surface.text(out, &format!("\n{error}\n"))?;
+                                    surface.text(
+                                        out,
+                                        &cleaner.push(event.data["text"].as_str().unwrap_or("")),
+                                    )?;
+                                }
+                                if !controls.stop_requested
+                                    && state.tool_request.is_some()
+                                    && state.replay_through.is_none()
+                                {
+                                    assistant_started = false;
+                                    let dispatched_request = state.tool_request.clone();
+                                    show_permission_notice(
+                                        out,
+                                        &mut surface,
+                                        dispatched_request.as_ref(),
+                                        mode,
+                                    )?;
+                                    let action_session = action_session_for(
+                                        remote.as_ref(),
+                                        &mut local_actions,
+                                        dispatched_request.as_ref(),
+                                        mode,
+                                    )
+                                    .map_err(failure)?;
+
+                                    match submit_tool_call(
+                                        api.as_ref(),
+                                        &mut state,
+                                        action_session.as_deref(),
+                                        true,
+                                        mode,
+                                        false,
+                                    ) {
+                                        Ok(Some(_)) => {
+                                            if let Some(entry) = state.operations.last() {
+                                                surface.operation_result(out, entry)?;
+                                            }
+                                        }
+                                        Ok(None) => {}
+                                        Err(ChatFailure::ExecutionOutcomeUncertain) => {
+                                            state.execution_waiting = true;
+                                            surface.text(
+                                                out,
+                                                &format!(
+                                                    "\n{}\n",
+                                                    ChatFailure::ExecutionOutcomeUncertain
+                                                ),
+                                            )?;
+                                        }
+                                        Err(error) => {
+                                            surface.text(out, &format!("\n{error}\n"))?;
+                                            finished = true;
+                                            break;
+                                        }
+                                    };
+                                    auto_run_pending_action(
+                                        api.as_ref(),
+                                        &mut state,
+                                        action_session.as_deref(),
+                                        mode,
+                                        &mut action_worker,
+                                    )
+                                    .map_err(failure)?;
+                                    if let (
+                                        Some(action_session),
+                                        Some(child_id),
+                                        Some(parent_chat),
+                                        Some(parent_output),
+                                        Some(parent_call),
+                                    ) = (
+                                        action_session.as_ref(),
+                                        state.child_id.as_ref(),
+                                        state.chat_id.as_ref(),
+                                        state.output_id.as_ref(),
+                                        state.child_call_id.as_ref(),
+                                    ) && watched_child.as_deref() != Some(child_id)
+                                    {
+                                        watched_child = Some(child_id.clone());
+                                        child_tracker = Some(begin_bound_child_tracker(
+                                            api.clone(),
+                                            action_session.clone(),
+                                            child_id.clone(),
+                                            parent_chat.clone(),
+                                            parent_output.clone(),
+                                            parent_call.clone(),
+                                        ));
+                                    }
+                                    if let Some(request) = state.pending_delegation.as_ref() {
+                                        surface.text(out, &format!("\nStart child agent · {}\n{}\nPress Y to approve or N to deny.\n", clean(request.arguments["role"].as_str().unwrap_or("task")), clean(request.arguments["task"].as_str().unwrap_or(""))))?;
+                                    } else if let Some(action) = state
+                                        .pending_action
+                                        .as_ref()
+                                        .filter(|_| action_worker.result.is_none())
+                                    {
+                                        surface.approval(out, action, false)?;
+                                    } else if state.child_id.is_some() {
+                                        surface.text(
+                                            out,
+                                            &format!(
+                                                "\nChild · {} · started\n{}\n",
+                                                dispatched_request
+                                                    .as_ref()
+                                                    .and_then(|request| request.arguments["role"]
+                                                        .as_str())
+                                                    .map(clean)
+                                                    .unwrap_or_else(|| "task".to_owned()),
+                                                dispatched_request
+                                                    .as_ref()
+                                                    .and_then(|request| request.arguments["task"]
+                                                        .as_str())
+                                                    .map(clean)
+                                                    .unwrap_or_default()
+                                            ),
+                                        )?;
+                                    }
+                                }
+                                if state.complete {
+                                    surface.text(out, "\n")?;
+                                    assistant_started = false;
+                                    chat = state.chat_id.clone();
+                                    parent_done_pending = true;
+                                    if parent_can_finish(
+                                        parent_done_pending,
+                                        child_tracker.as_ref(),
+                                    ) {
                                         finished = true;
                                         break;
                                     }
-                                };
-                                auto_run_pending_action(
-                                    api.as_ref(),
-                                    &mut state,
-                                    action_session.as_deref(),
-                                    mode,
-                                    &mut action_worker,
-                                )
-                                .map_err(failure)?;
-                                if let (
-                                    Some(action_session),
-                                    Some(child_id),
-                                    Some(parent_chat),
-                                    Some(parent_output),
-                                    Some(parent_call),
-                                ) = (
-                                    action_session.as_ref(),
-                                    state.child_id.as_ref(),
-                                    state.chat_id.as_ref(),
-                                    state.output_id.as_ref(),
-                                    state.child_call_id.as_ref(),
-                                ) && watched_child.as_deref() != Some(child_id)
-                                {
-                                    watched_child = Some(child_id.clone());
-                                    child_tracker = Some(begin_bound_child_tracker(
-                                        api.clone(),
-                                        action_session.clone(),
-                                        child_id.clone(),
-                                        parent_chat.clone(),
-                                        parent_output.clone(),
-                                        parent_call.clone(),
-                                    ));
                                 }
-                                if let Some(request) = state.pending_delegation.as_ref() {
-                                    surface.text(out, &format!("\nStart child agent · {}\n{}\nPress Y to approve or N to deny.\n", clean(request.arguments["role"].as_str().unwrap_or("task")), clean(request.arguments["task"].as_str().unwrap_or(""))))?;
-                                } else if let Some(action) = state
-                                    .pending_action
+                            }
+                            Ok(false) => {}
+                            Err(error) => {
+                                surface.text(out, &format!("\n{error}\n"))?;
+                                if let Some(context) = active_remote_turn.as_ref() {
+                                    context.record_failure(error);
+                                    publish_turn_event(
+                                        remote.as_ref().map(|session| &session.publisher),
+                                        RemoteEventKind::Progress,
+                                        json!({"stage":"parent_error","message":error.to_string()}),
+                                        context.turn_id().as_deref(),
+                                    );
+                                }
+                                let child_live = child_tracker
                                     .as_ref()
-                                    .filter(|_| action_worker.result.is_none())
-                                {
-                                    surface.text(out, &approval_card(action, false))?;
-                                } else if state.child_id.is_some() {
-                                    surface.text(
-                                        out,
-                                        &format!(
-                                            "\nChild · {} · started\n{}\n",
-                                            dispatched_request
-                                                .as_ref()
-                                                .and_then(
-                                                    |request| request.arguments["role"].as_str()
-                                                )
-                                                .map(clean)
-                                                .unwrap_or_else(|| "task".to_owned()),
-                                            dispatched_request
-                                                .as_ref()
-                                                .and_then(
-                                                    |request| request.arguments["task"].as_str()
-                                                )
-                                                .map(clean)
-                                                .unwrap_or_default()
-                                        ),
-                                    )?;
-                                }
-                            }
-                            if state.complete {
-                                surface.text(out, "\n")?;
-                                assistant_started = false;
-                                chat = state.chat_id.clone();
-                                parent_done_pending = true;
-                                if parent_can_finish(parent_done_pending, child_tracker.as_ref()) {
+                                    .is_some_and(|tracker| !tracker.terminal);
+                                if matches!(parent_pump.fail(child_live), ParentEventPoll::Failed) {
                                     finished = true;
-                                    break;
                                 }
+                                break;
                             }
                         }
-                        Ok(false) => {}
-                        Err(error) => {
-                            surface.text(out, &format!("\n{error}\n"))?;
-                            if let Some(context) = active_remote_turn.as_ref() {
-                                context.record_failure(error);
-                                publish_turn_event(
-                                    remote.as_ref().map(|session| &session.publisher),
-                                    RemoteEventKind::Progress,
-                                    json!({"stage":"parent_error","message":error.to_string()}),
-                                    context.turn_id().as_deref(),
-                                );
-                            }
-                            let child_live = child_tracker
-                                .as_ref()
-                                .is_some_and(|tracker| !tracker.terminal);
-                            if matches!(parent_pump.fail(child_live), ParentEventPoll::Failed) {
-                                finished = true;
-                            }
-                            break;
-                        }
-                    },
+                    }
                     Err(error) => {
                         surface.text(out, &format!("\n{error}\n"))?;
                         let child_live = child_tracker
@@ -3384,6 +3543,10 @@ fn interactive<G: ChatApi + 'static>(
                     reports_key_releases,
                 );
                 let control = key.modifiers.contains(KeyModifiers::CONTROL);
+                if expanded && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+                    surface.scroll_details(if key.code == KeyCode::PageUp { 1 } else { -1 });
+                    continue;
+                }
                 if control && matches!(key.code, KeyCode::Char('o' | 'O')) {
                     expanded = !expanded;
                     #[cfg(test)]
@@ -3673,6 +3836,7 @@ mod tests {
         request: Mutex<Option<crate::domain::models::tools::ToolRequest>>,
         results: Mutex<Vec<ToolResult>>,
         children: std::sync::atomic::AtomicUsize,
+        reject_creation: bool,
     }
     impl PolicyFixture {
         fn receipt(&self, status: &str) -> crate::domain::models::tools::OutputActionReceipt {
@@ -3726,6 +3890,9 @@ mod tests {
             _: &str,
             request: &crate::domain::models::tools::ToolRequest,
         ) -> Result<crate::domain::models::tools::OutputActionReceipt, ChatFailure> {
+            if self.reject_creation {
+                return Err(ChatFailure::Rejected(Some(1003)));
+            }
             *self.request.lock().unwrap() = Some(request.clone());
             Ok(self.receipt("pending"))
         }
@@ -3876,6 +4043,149 @@ mod tests {
         .unwrap();
         assert_eq!(api.children.load(Ordering::SeqCst), 1);
         assert!(state.child_id.is_some());
+    }
+
+    #[test]
+    fn recovered_acceptance_records_only_its_matching_completed_action() {
+        const A: &str = "30000000-0000-4000-8000-000000000003";
+        const B: &str = "30000000-0000-4000-8000-000000000004";
+        let mut state = policy_state("run_command", json!({"cwd":".","argv":["printf","B"]}));
+        let mut request = state.tool_request.take().unwrap();
+        request.call_id = B.into();
+        state.active_tool = Some(request.clone());
+        state
+            .accepted_tool_calls
+            .push((A.into(), ToolName::RunCommand));
+        let api = PolicyFixture::default();
+        *api.request.lock().unwrap() = Some(request.clone());
+        state.pending_action = Some(crate::domain::services::chat::PendingOutputAction {
+            request,
+            receipt: api.receipt("claimed"),
+            preimage: crate::domain::services::tools::ActionPreimage::Command {
+                cwd: std::path::PathBuf::from("."),
+            },
+            completed_result: Some("exit code: 0\nstdout:\nB".into()),
+        });
+        let accepted = |id, call| {
+            StreamEvent::from_payload(
+                Some(id),
+                "tool_result_accepted".into(),
+                json!({"message":"fixture","data":{
+                    "protocol_version":1,"session_id":"10000000-0000-4000-8000-000000000001",
+                    "output_id":"20000000-0000-4000-8000-000000000002",
+                    "call_id":call,"name":"run_command"
+                }})
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap()
+        };
+        let mut surface = Surface::new(80, 24, false);
+        let mut out = Vec::new();
+        apply_chat_event(
+            &mut state,
+            &accepted(1, A),
+            Some(Duration::from_millis(12)),
+            &mut surface,
+            &mut out,
+        )
+        .unwrap();
+        assert!(state.pending_action.is_some());
+        assert!(state.operations.is_empty() && out.is_empty());
+        apply_chat_event(
+            &mut state,
+            &accepted(2, B),
+            Some(Duration::from_millis(37)),
+            &mut surface,
+            &mut out,
+        )
+        .unwrap();
+        assert!(state.pending_action.is_none());
+        assert_eq!(state.operations.len(), 1);
+        assert_eq!(state.operations[0].elapsed_ms, 37);
+        assert!(state.operations[0].output.contains('B'));
+        let shown = out.len();
+        apply_chat_event(
+            &mut state,
+            &accepted(3, B),
+            Some(Duration::from_millis(50)),
+            &mut surface,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(state.operations.len(), 1);
+        assert_eq!(out.len(), shown);
+    }
+
+    #[test]
+    fn cold_process_effect_replay_never_registers_or_posts_a_fabricated_result() {
+        for mode in [
+            ExecutionMode::ReadOnly,
+            ExecutionMode::Supervised,
+            ExecutionMode::Project,
+            ExecutionMode::Full,
+        ] {
+            let api = PolicyFixture::default();
+            for (name, args) in [
+                (
+                    "run_command",
+                    json!({"cwd":".","argv":["printf","must not run"]}),
+                ),
+                (
+                    "replace_file_content",
+                    json!({"path":"Cargo.toml","find":"[package]","replace":"changed"}),
+                ),
+                (
+                    "invoke_subagent",
+                    json!({"role":"coder","task":"must not repeat"}),
+                ),
+            ] {
+                let mut state = policy_state(name, args);
+                state
+                    .replayed_tool_calls
+                    .push(state.tool_request.as_ref().unwrap().call_id.clone());
+                assert_eq!(
+                    submit_tool_call(
+                        &api,
+                        &mut state,
+                        Some("40000000-0000-4000-8000-000000000004"),
+                        true,
+                        mode,
+                        false
+                    ),
+                    Err(ChatFailure::ExecutionOutcomeUncertain)
+                );
+                assert!(state.pending_action.is_none() && state.pending_delegation.is_none());
+            }
+            assert!(api.results.lock().unwrap().is_empty());
+            assert!(api.request.lock().unwrap().is_none());
+            assert_eq!(api.children.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn unconfirmed_registration_is_not_reported_as_not_executed() {
+        let api = PolicyFixture {
+            reject_creation: true,
+            ..Default::default()
+        };
+        let mut state = policy_state(
+            "replace_file_content",
+            json!({"path":"Cargo.toml","find":"not in this file","replace":"replacement"}),
+        );
+        assert_eq!(
+            submit_tool_call(
+                &api,
+                &mut state,
+                Some("40000000-0000-4000-8000-000000000004"),
+                true,
+                ExecutionMode::Full,
+                false
+            ),
+            Err(ChatFailure::ExecutionOutcomeUncertain)
+        );
+        assert!(api.results.lock().unwrap().is_empty());
+        assert!(state.operations.is_empty());
     }
 
     #[test]
@@ -6349,6 +6659,7 @@ mod tests {
             "arguments":{"path":"example.txt","find":"old\nvalue","replace":"new\tvalue"}
         }))
         .unwrap();
+        let digest = request.action_digest();
         let action = crate::domain::services::chat::PendingOutputAction {
             request,
             receipt: crate::domain::models::tools::OutputActionReceipt {
@@ -6356,7 +6667,7 @@ mod tests {
                 call_id: "30000000-0000-4000-8000-000000000020".into(),
                 name: "replace_file_content".into(),
                 action_kind: "file_change".into(),
-                action_digest: String::new(),
+                action_digest: digest,
                 display: "Replace the selected text in example.txt".into(),
                 expires_at: "later".into(),
                 status: "pending".into(),
@@ -6375,9 +6686,7 @@ mod tests {
             crossterm::terminal::size().unwrap_or((80, 24)).1,
             true,
         );
-        surface
-            .text(&mut output, &approval_card(&action, false))
-            .unwrap();
+        surface.approval(&mut output, &action, false).unwrap();
         let _ = crossterm::event::read().unwrap();
         crossterm::terminal::disable_raw_mode().unwrap();
         std::process::exit(0);
