@@ -3,7 +3,7 @@ use std::{
     fs,
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
@@ -17,6 +17,10 @@ use serde::Deserialize;
 const MAX_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_GREP_SCAN_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_GREP_VISITED_PATHS: usize = 5000;
+const COMMAND_CAPTURE_BYTES: usize = MAX_TOOL_RESULT_BYTES / 2;
+const COMMAND_RESULT_FRAMING_RESERVE: usize = 512;
+const COMMAND_STREAM_RESULT_BYTES: usize =
+    (MAX_TOOL_RESULT_BYTES - COMMAND_RESULT_FRAMING_RESERVE) / 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolError {
@@ -87,14 +91,7 @@ fn prepare_action_at(request: &ToolRequest, root: &Path) -> Result<ActionPreimag
             let args: ReplaceActionArgs = serde_json::from_value(request.arguments.clone())
                 .map_err(|_| ToolError::ReadFailed)?;
             let path = resolve(root, &args.path)?;
-            if fs::metadata(&path)
-                .map_err(|_| ToolError::ReadFailed)?
-                .len()
-                > 1024 * 1024
-            {
-                return Err(ToolError::ResultTooLarge);
-            }
-            let content = fs::read_to_string(&path).map_err(|_| ToolError::ReadFailed)?;
+            let content = read_regular_file_to_string(&path, 1024 * 1024)?;
             if args.find.is_empty() || content.matches(&args.find).count() != 1 {
                 return Err(ToolError::ReadFailed);
             }
@@ -149,7 +146,7 @@ fn execute_approved_action_at(
             if resolve(root, &args.path)? != *path {
                 return Err(ToolError::InvalidPath);
             }
-            let content = fs::read_to_string(path).map_err(|_| ToolError::ReadFailed)?;
+            let content = read_regular_file_to_string(path, 1024 * 1024)?;
             if digest_bytes(content.as_bytes()) != *digest
                 || content.matches(&args.find).count() != 1
             {
@@ -162,7 +159,7 @@ fn execute_approved_action_at(
             if cancelled.load(Ordering::Acquire) || resolve(root, &args.path)? != *path {
                 return Err(ToolError::ActionCancelled);
             }
-            let current = fs::read_to_string(path).map_err(|_| ToolError::ReadFailed)?;
+            let current = read_regular_file_to_string(path, 1024 * 1024)?;
             if digest_bytes(current.as_bytes()) != *digest {
                 return Err(ToolError::ReadFailed);
             }
@@ -196,7 +193,6 @@ fn run_command(
     cwd: &Path,
     cancelled: &AtomicBool,
 ) -> Result<String, ToolError> {
-    const MAX_COMMAND_OUTPUT: usize = 16 * 1024;
     const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
     let mut command = Command::new(&args.argv[0]);
     command
@@ -218,10 +214,8 @@ fn run_command(
         terminate_process_tree(&mut child);
         return Err(ToolError::ActionOutcomeUnknown);
     }
-    let mut stdout_bytes = Vec::with_capacity(MAX_COMMAND_OUTPUT);
-    let mut stderr_bytes = Vec::with_capacity(MAX_COMMAND_OUTPUT);
-    let mut stdout_truncated = false;
-    let mut stderr_truncated = false;
+    let mut stdout_capture = CapturedOutput::new(COMMAND_CAPTURE_BYTES);
+    let mut stderr_capture = CapturedOutput::new(COMMAND_CAPTURE_BYTES);
     let mut stdout_eof = false;
     let mut stderr_eof = false;
     let started = Instant::now();
@@ -235,22 +229,8 @@ fn run_command(
             terminate_process_tree(&mut child);
             return Err(ToolError::ActionTimedOut);
         }
-        if read_capped(
-            &mut stdout,
-            &mut stdout_bytes,
-            &mut stdout_truncated,
-            MAX_COMMAND_OUTPUT,
-            &mut stdout_eof,
-        )
-        .is_err()
-            || read_capped(
-                &mut stderr,
-                &mut stderr_bytes,
-                &mut stderr_truncated,
-                MAX_COMMAND_OUTPUT,
-                &mut stderr_eof,
-            )
-            .is_err()
+        if read_capped(&mut stdout, &mut stdout_capture, &mut stdout_eof).is_err()
+            || read_capped(&mut stderr, &mut stderr_capture, &mut stderr_eof).is_err()
         {
             terminate_process_tree(&mut child);
             return Err(ToolError::ActionOutcomeUnknown);
@@ -277,25 +257,11 @@ fn run_command(
         }
         thread::sleep(Duration::from_millis(25));
     };
-    let mut output = format!(
-        "exit code: {}\nstdout:\n{}\nstderr:\n{}{}",
-        status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&stdout_bytes),
-        String::from_utf8_lossy(&stderr_bytes),
-        if stdout_truncated || stderr_truncated {
-            "\noutput truncated"
-        } else {
-            ""
-        }
-    );
-    if output.len() > MAX_TOOL_RESULT_BYTES {
-        let mut end = MAX_TOOL_RESULT_BYTES;
-        while !output.is_char_boundary(end) {
-            end -= 1;
-        }
-        output.truncate(end);
-    }
-    Ok(output)
+    Ok(format_command_result(
+        &status,
+        &stdout_capture,
+        &stderr_capture,
+    ))
 }
 
 fn terminate_process_tree(child: &mut Child) {
@@ -329,11 +295,142 @@ fn terminate_process_group(process_id: u32) {
 #[cfg(not(unix))]
 fn terminate_process_group(_process_id: u32) {}
 
+struct CapturedOutput {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    head_limit: usize,
+    tail_limit: usize,
+    total_bytes: u128,
+}
+
+impl CapturedOutput {
+    fn new(limit: usize) -> Self {
+        Self {
+            head: Vec::with_capacity(limit / 2),
+            tail: VecDeque::with_capacity(limit - limit / 2),
+            head_limit: limit / 2,
+            tail_limit: limit - limit / 2,
+            total_bytes: 0,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        self.total_bytes = self.total_bytes.saturating_add(bytes.len() as u128);
+        let head_count = bytes
+            .len()
+            .min(self.head_limit.saturating_sub(self.head.len()));
+        self.head.extend_from_slice(&bytes[..head_count]);
+        let remaining = &bytes[head_count..];
+        if remaining.len() >= self.tail_limit {
+            self.tail.clear();
+            self.tail.extend(
+                remaining[remaining.len() - self.tail_limit..]
+                    .iter()
+                    .copied(),
+            );
+        } else if !remaining.is_empty() {
+            let excess = self
+                .tail
+                .len()
+                .saturating_add(remaining.len())
+                .saturating_sub(self.tail_limit);
+            self.tail.drain(..excess);
+            self.tail.extend(remaining.iter().copied());
+        }
+    }
+
+    fn render(&self, name: &str, budget: usize) -> String {
+        let stored = self.head.len().saturating_add(self.tail.len());
+        const OMISSION_RESERVE: usize = 128;
+        let raw_limit = stored
+            .min(self.total_bytes.min(usize::MAX as u128) as usize)
+            .min(budget.saturating_sub(OMISSION_RESERVE));
+        let output = self.render_selection(name, raw_limit);
+        if output.len() <= budget {
+            return output;
+        }
+
+        // Lossy UTF-8 decoding can expand malformed byte sequences to a
+        // three-byte replacement character. Reduce the captured raw bytes to
+        // one third of the body budget in that case, retaining both ends.
+        let safe_limit = budget.saturating_sub(OMISSION_RESERVE) / 3;
+        let output = self.render_selection(name, raw_limit.min(safe_limit));
+        debug_assert!(output.len() <= budget);
+        output
+    }
+
+    fn render_selection(&self, name: &str, raw_limit: usize) -> String {
+        let (head, tail) = self.selected_parts(raw_limit);
+        let shown_bytes = head.len().saturating_add(tail.len());
+        let omitted = self.total_bytes.saturating_sub(shown_bytes as u128);
+        let mut output = String::new();
+        if omitted == 0 {
+            let mut bytes = Vec::with_capacity(shown_bytes);
+            bytes.extend_from_slice(head);
+            bytes.extend_from_slice(&tail);
+            output.push_str(&String::from_utf8_lossy(&bytes));
+        } else {
+            output.push_str(&String::from_utf8_lossy(head));
+            output.push_str(&format!("\n...[{omitted} bytes omitted from {name}]...\n"));
+            output.push_str(&String::from_utf8_lossy(&tail));
+        }
+        output
+    }
+
+    fn selected_parts(&self, raw_limit: usize) -> (&[u8], Vec<u8>) {
+        let stored = self.head.len().saturating_add(self.tail.len());
+        if raw_limit >= stored {
+            return (&self.head, self.tail.iter().copied().collect());
+        }
+        if self.tail.is_empty() {
+            return (&self.head[..raw_limit.min(self.head.len())], Vec::new());
+        }
+        let desired_tail = raw_limit / 2;
+        let tail_count = desired_tail.min(self.tail.len());
+        let head_count = raw_limit.saturating_sub(tail_count).min(self.head.len());
+        let tail_start = self.tail.len().saturating_sub(tail_count);
+        (
+            &self.head[..head_count],
+            self.tail.iter().skip(tail_start).copied().collect(),
+        )
+    }
+}
+
+fn command_exit_description(status: &ExitStatus) -> String {
+    if let Some(code) = status.code() {
+        return format!("exit code: {code}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return format!("terminated by signal: {signal}");
+        }
+    }
+    "terminated without an exit code".into()
+}
+
+fn format_command_result(
+    status: &ExitStatus,
+    stdout: &CapturedOutput,
+    stderr: &CapturedOutput,
+) -> String {
+    let output = format!(
+        "{}\nstdout:\n{}\nstderr:\n{}",
+        command_exit_description(status),
+        stdout.render("stdout", COMMAND_STREAM_RESULT_BYTES),
+        stderr.render("stderr", COMMAND_STREAM_RESULT_BYTES),
+    );
+    // The per-stream render budgets reserve room for all framing and exact
+    // omission counts. Keep this guard as a safe failure instead of cutting
+    // off the tail of stderr where the actual failure reason often appears.
+    debug_assert!(output.len() <= MAX_TOOL_RESULT_BYTES);
+    output
+}
+
 fn read_capped(
     reader: &mut impl Read,
-    output: &mut Vec<u8>,
-    truncated: &mut bool,
-    limit: usize,
+    output: &mut CapturedOutput,
     eof: &mut bool,
 ) -> io::Result<()> {
     let mut buffer = [0u8; 4096];
@@ -350,10 +447,7 @@ fn read_capped(
             return Ok(());
         }
         drained += count;
-        let remaining = limit.saturating_sub(output.len());
-        let kept = count.min(remaining);
-        output.extend_from_slice(&buffer[..kept]);
-        *truncated |= kept < count;
+        output.push(&buffer[..count]);
         if drained >= 64 * 1024 {
             return Ok(());
         }
@@ -432,6 +526,37 @@ fn resolve(root: &Path, path: &str) -> Result<PathBuf, ToolError> {
     Ok(path)
 }
 
+fn read_regular_file_to_string(path: &Path, max_bytes: u64) -> Result<String, ToolError> {
+    let path_metadata = fs::symlink_metadata(path).map_err(|_| ToolError::ReadFailed)?;
+    if !path_metadata.file_type().is_file() {
+        return Err(ToolError::ReadFailed);
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOFOLLOW);
+    }
+    let file = options.open(path).map_err(|_| ToolError::ReadFailed)?;
+    let metadata = file.metadata().map_err(|_| ToolError::ReadFailed)?;
+    if !metadata.file_type().is_file() {
+        return Err(ToolError::ReadFailed);
+    }
+    if metadata.len() > max_bytes {
+        return Err(ToolError::ResultTooLarge);
+    }
+    let mut content = String::with_capacity(metadata.len() as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_string(&mut content)
+        .map_err(|_| ToolError::ReadFailed)?;
+    if content.len() as u64 > max_bytes {
+        return Err(ToolError::ResultTooLarge);
+    }
+    Ok(content)
+}
+
 fn view_file(root: &Path, args: &ViewFileArgs) -> Result<String, ToolError> {
     let start_line = args.start_line.unwrap_or(1);
     if start_line == 0 || args.end_line == Some(0) {
@@ -444,14 +569,7 @@ fn view_file(root: &Path, args: &ViewFileArgs) -> Result<String, ToolError> {
         return Err(ToolError::ReadFailed);
     }
     let path = resolve(root, &args.path)?;
-    if fs::metadata(&path)
-        .map_err(|_| ToolError::ReadFailed)?
-        .len()
-        > 1024 * 1024
-    {
-        return Err(ToolError::ResultTooLarge);
-    }
-    let content = fs::read_to_string(path).map_err(|_| ToolError::ReadFailed)?;
+    let content = read_regular_file_to_string(&path, 1024 * 1024)?;
     let start = start_line as usize;
     let take = end_line
         .saturating_sub(start_line)
@@ -475,7 +593,12 @@ fn grep(root: &Path, args: &GrepArgs) -> Result<String, ToolError> {
     let max = args.max_results.unwrap_or(50).min(100) as usize;
     let mut pending = VecDeque::new();
     for path in &args.paths {
-        pending.push_back(resolve(root, path)?);
+        let path = resolve(root, path)?;
+        let metadata = fs::symlink_metadata(&path).map_err(|_| ToolError::ReadFailed)?;
+        if !metadata.is_dir() && !metadata.file_type().is_file() {
+            return Err(ToolError::ReadFailed);
+        }
+        pending.push_back(path);
     }
     let mut output = String::new();
     let mut visited = 0usize;
@@ -513,6 +636,9 @@ fn grep(root: &Path, args: &GrepArgs) -> Result<String, ToolError> {
             }
             continue;
         }
+        if !metadata.file_type().is_file() {
+            continue;
+        }
         if metadata.len() > MAX_GREP_FILE_BYTES {
             continue;
         }
@@ -520,7 +646,7 @@ fn grep(root: &Path, args: &GrepArgs) -> Result<String, ToolError> {
         if scanned_bytes > MAX_GREP_SCAN_BYTES {
             break;
         }
-        let Ok(content) = fs::read_to_string(&path) else {
+        let Ok(content) = read_regular_file_to_string(&path, MAX_GREP_FILE_BYTES) else {
             continue;
         };
         for (line_number, line) in content.lines().enumerate() {
@@ -568,7 +694,7 @@ mod tests {
         path::PathBuf,
         process::Command,
         sync::atomic::AtomicBool,
-        time::{SystemTime, UNIX_EPOCH},
+        time::{Instant, SystemTime, UNIX_EPOCH},
     };
 
     #[test]
@@ -755,5 +881,161 @@ mod tests {
         );
         let _ = unrelated.kill();
         let _ = unrelated.wait();
+    }
+
+    #[test]
+    fn large_command_output_stays_within_budget_and_keeps_late_stderr_failure() {
+        use crate::domain::models::tools::MAX_TOOL_RESULT_BYTES;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("cortex-cli-command-output-{nonce}"));
+        fs::create_dir_all(&root).unwrap();
+        let request = ToolRequest::from_event(&json!({
+            "call_id":"30000000-0000-4000-8000-000000000003",
+            "name":"run_command",
+            "arguments":{
+                "cwd":".",
+                "argv":["sh","-c",r#"dd if=/dev/zero bs=50000 count=1 2>/dev/null | tr '\000' O; printf 'ERR-HEAD\n' >&2; dd if=/dev/zero bs=50000 count=1 2>/dev/null | tr '\000' E >&2; printf 'LATE-FAILURE-SENTINEL\n' >&2; exit 7"#]
+            }
+        }))
+        .unwrap();
+        let preimage = prepare_action_at(&request, &root).unwrap();
+        let output =
+            execute_approved_action_at(&request, &preimage, &AtomicBool::new(false), &root)
+                .unwrap();
+
+        assert!(output.len() <= MAX_TOOL_RESULT_BYTES);
+        assert!(output.starts_with("exit code: 7\nstdout:\nO"));
+        assert!(output.contains("\nstderr:\nERR-HEAD\n"));
+        assert!(output.contains("LATE-FAILURE-SENTINEL\n"));
+        let stdout = output
+            .split_once("stdout:\n")
+            .unwrap()
+            .1
+            .split_once("\nstderr:\n")
+            .unwrap()
+            .0;
+        let stderr = output.split_once("\nstderr:\n").unwrap().1;
+        assert_eq!(
+            stdout.matches('O').count() as u128 + omitted_bytes(stdout, "stdout"),
+            50_000
+        );
+        assert_eq!(
+            stderr.matches('E').count() as u128
+                - "ERR-HEAD\nLATE-FAILURE-SENTINEL\n".matches('E').count() as u128
+                + omitted_bytes(stderr, "stderr"),
+            50_000
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn command_output_budget_remains_utf8_safe_with_unicode_and_invalid_bytes() {
+        let unicode = "🦊\n".repeat(12_000);
+        let mut capture = super::CapturedOutput::new(super::COMMAND_CAPTURE_BYTES);
+        capture.push(unicode.as_bytes());
+        let rendered = capture.render("stdout", super::COMMAND_STREAM_RESULT_BYTES);
+        assert!(rendered.len() <= super::COMMAND_STREAM_RESULT_BYTES);
+        assert!(rendered.is_char_boundary(rendered.len()));
+        assert!(rendered.contains("🦊"));
+
+        let invalid = vec![0xff; 12_000];
+        let mut capture = super::CapturedOutput::new(super::COMMAND_CAPTURE_BYTES);
+        capture.push(&invalid);
+        let rendered = capture.render("stdout", super::COMMAND_STREAM_RESULT_BYTES);
+        assert!(rendered.len() <= super::COMMAND_STREAM_RESULT_BYTES);
+        assert!(rendered.is_char_boundary(rendered.len()));
+        assert_eq!(
+            rendered.matches('�').count() as u128 + omitted_bytes(&rendered, "stdout"),
+            invalid.len() as u128
+        );
+    }
+
+    fn omitted_bytes(section: &str, stream: &str) -> u128 {
+        let prefix = "...[";
+        section
+            .lines()
+            .find_map(|line| {
+                let count = line.strip_prefix(prefix)?;
+                let count = count.strip_suffix("]...")?;
+                let (count, label) = count.split_once(" bytes omitted from ")?;
+                (label == stream).then(|| count.parse().ok()).flatten()
+            })
+            .expect("an exact omission marker for each truncated stream")
+    }
+
+    #[test]
+    fn command_result_distinguishes_signal_termination_from_exit_code() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("cortex-cli-command-signal-{nonce}"));
+        fs::create_dir_all(&root).unwrap();
+        let request = ToolRequest::from_event(&json!({
+            "call_id":"30000000-0000-4000-8000-000000000003",
+            "name":"run_command",
+            "arguments":{"cwd":".","argv":["sh","-c","kill -TERM $$"]}
+        }))
+        .unwrap();
+        let preimage = prepare_action_at(&request, &root).unwrap();
+        let output =
+            execute_approved_action_at(&request, &preimage, &AtomicBool::new(false), &root)
+                .unwrap();
+        assert!(output.starts_with("terminated by signal: 15\n"));
+        assert!(!output.contains("exit code: -1"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn fifo_paths_are_rejected_without_blocking_file_tools() {
+        use nix::{sys::stat::Mode, unistd::mkfifo};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("cortex-cli-tool-fifo-{nonce}"));
+        fs::create_dir_all(&root).unwrap();
+        let fifo = root.join("pipe");
+        mkfifo(&fifo, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+
+        let view = ToolRequest::from_event(&json!({
+            "call_id":"30000000-0000-4000-8000-000000000003",
+            "name":"view_file",
+            "arguments":{"path":"pipe"}
+        }))
+        .unwrap();
+        let grep = ToolRequest::from_event(&json!({
+            "call_id":"30000000-0000-4000-8000-000000000003",
+            "name":"grep_search",
+            "arguments":{"query":"needle","paths":["pipe"]}
+        }))
+        .unwrap();
+        let replace = ToolRequest::from_event(&json!({
+            "call_id":"30000000-0000-4000-8000-000000000003",
+            "name":"replace_file_content",
+            "arguments":{"path":"pipe","find":"old","replace":"new"}
+        }))
+        .unwrap();
+        let started = Instant::now();
+        assert_eq!(
+            execute_readonly_at(&view, &root),
+            Err(ToolError::ReadFailed)
+        );
+        assert_eq!(
+            execute_readonly_at(&grep, &root),
+            Err(ToolError::ReadFailed)
+        );
+        assert_eq!(
+            prepare_action_at(&replace, &root),
+            Err(ToolError::ReadFailed)
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        fs::remove_file(fifo).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 }
