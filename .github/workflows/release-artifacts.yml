@@ -81,6 +81,22 @@ jobs:
       - name: Build native CLI
         run: cargo build --locked --release --bin cortex
 
+      - name: Run release installer and CLI fixtures
+        run: >-
+          cargo test --locked --release
+          --test install_script --test package_release --test cli
+
+      - name: Check release binary version
+        env:
+          EXPECTED_VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          actual="$(target/release/cortex --version)"
+          expected="Cortex $EXPECTED_VERSION"
+          if [[ "$actual" != "$expected" ]]; then
+            echo "Expected '$expected', got '$actual'" >&2
+            exit 1
+          fi
+
       - name: Package archive and checksum
         env:
           RELEASE_TARGET: ${{ matrix.target }}
