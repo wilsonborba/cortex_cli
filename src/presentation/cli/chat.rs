@@ -21,6 +21,7 @@ use crate::{
         models::{
             annotations::SelectedContext,
             chat::{ChatFailure, ChatPage, StreamEvent, valid_id},
+            execution::{ExecutionDecision, ExecutionMode},
             native_auth::{AuthFailure, Session},
             remote_control::{RemoteEvent, RemoteEventKind},
             tools::{ToolName, ToolResult},
@@ -28,7 +29,10 @@ use crate::{
         services::{
             annotations::{selected_context, upload_context},
             auth::AuthService,
-            chat::{ChatApi, ChatState, follow, latest_chat, owned_history, running_output},
+            chat::{
+                ChatApi, ChatState, follow, follow_transport, latest_chat, owned_history,
+                running_output,
+            },
             remote_control::reconnect_delay,
             telemetry::{Telemetry, TrackingApi, establish_consent},
             tools::execute_readonly,
@@ -537,6 +541,122 @@ struct RemoteSessionGuard {
     stop: Arc<AtomicBool>,
 }
 
+/// A local action binding is not a phone listener/publisher. Registration is
+/// deferred until a permitted action needs the existing server-owned binding.
+type SessionHeartbeat = (mpsc::Receiver<Result<(), ChatFailure>>, JoinHandle<()>);
+
+struct LocalActionSession {
+    api: Option<Arc<CortexClient>>,
+    session_id: Option<String>,
+    next_heartbeat: Instant,
+    heartbeat_job: Option<SessionHeartbeat>,
+    heartbeat_failed: bool,
+}
+
+#[derive(Default)]
+struct InteractiveRuntime {
+    mode: ExecutionMode,
+    phone_api: Option<Arc<CortexClient>>,
+    action_api: Option<Arc<CortexClient>>,
+}
+
+impl LocalActionSession {
+    fn new(api: Option<Arc<CortexClient>>) -> Self {
+        Self {
+            api,
+            session_id: None,
+            next_heartbeat: Instant::now(),
+            heartbeat_job: None,
+            heartbeat_failed: false,
+        }
+    }
+    fn ensure(&mut self) -> Result<&str, ChatFailure> {
+        if self.session_id.is_none() {
+            let session = self
+                .api
+                .as_ref()
+                .ok_or(ChatFailure::InvalidInput)?
+                .register_local_session()?;
+            self.session_id = Some(session.session_id);
+            self.next_heartbeat = Instant::now() + Duration::from_secs(15);
+        }
+        self.heartbeat()?;
+        if self.heartbeat_failed {
+            return Err(ChatFailure::Connection);
+        }
+        self.session_id
+            .as_deref()
+            .ok_or(ChatFailure::InvalidResponse)
+    }
+    fn heartbeat(&mut self) -> Result<(), ChatFailure> {
+        if let Some((receiver, _)) = self.heartbeat_job.as_ref() {
+            let result = match receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err(ChatFailure::Connection)),
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                if let Some((_, worker)) = self.heartbeat_job.take() {
+                    let _ = worker.join();
+                }
+                self.heartbeat_failed = result.is_err();
+                self.next_heartbeat = Instant::now() + Duration::from_secs(15);
+                return result;
+            }
+            return Ok(());
+        }
+        if Instant::now() < self.next_heartbeat {
+            return Ok(());
+        }
+        if let (Some(api), Some(id)) = (&self.api, &self.session_id) {
+            // Back off even on failure; do not spin or replace an action
+            // binding whose previous operation may already have taken effect.
+            self.next_heartbeat = Instant::now() + Duration::from_secs(15);
+            let (sender, receiver) = mpsc::channel();
+            let api = api.clone();
+            let id = id.clone();
+            let worker = thread::spawn(move || {
+                let _ = sender.send(api.heartbeat_session(&id));
+            });
+            self.heartbeat_job = Some((receiver, worker));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for LocalActionSession {
+    fn drop(&mut self) {
+        if let Some((_, worker)) = self.heartbeat_job.take() {
+            let _ = worker.join();
+        }
+        if let (Some(api), Some(id)) = (&self.api, &self.session_id) {
+            let _ = api.unregister_remote_session(id);
+        }
+    }
+}
+
+fn action_session_for(
+    remote: Option<&RemoteSessionGuard>,
+    local: &mut LocalActionSession,
+    request: Option<&crate::domain::models::tools::ToolRequest>,
+    mode: ExecutionMode,
+) -> Result<Option<String>, ChatFailure> {
+    if let Some(remote) = remote {
+        return Ok(Some(remote.session_id.clone()));
+    }
+    if mode != ExecutionMode::ReadOnly
+        && request.is_some_and(|request| {
+            matches!(
+                request.name,
+                ToolName::ReplaceFileContent | ToolName::RunCommand | ToolName::InvokeSubagent
+            )
+        })
+    {
+        return local.ensure().map(|id| Some(id.to_owned()));
+    }
+    Ok(local.session_id.clone())
+}
+
 trait RemoteCommandApi: Send + Sync {
     fn chat_api(&self) -> &dyn ChatApi;
     fn cancel_output(&self, chat: &str, output: &str) -> Result<(), ChatFailure>;
@@ -923,7 +1043,7 @@ fn follow_remote_turn<G: ChatApi>(
     mut on_event: impl FnMut(StreamEvent) -> Result<(), ChatFailure>,
 ) -> Result<(), ChatFailure> {
     let mut answer = String::new();
-    let result = follow(api, stream, state, |event| {
+    let result = follow_transport(api, stream, state, |event| {
         let turn_id = context.and_then(|context| context.observe_event(&event));
         if event.name == "token" && publisher.is_some() {
             answer.push_str(event.data["text"].as_str().unwrap_or(""));
@@ -971,11 +1091,35 @@ fn follow_remote_turn<G: ChatApi>(
     result
 }
 
+struct AgentInput {
+    text: String,
+    file_ids: Vec<String>,
+    workspace_context_file_id: Option<String>,
+}
+
+fn workspace_context_for_turn(api: &dyn ChatApi) -> Result<Option<String>, ChatFailure> {
+    let cwd = std::env::current_dir().map_err(|_| ChatFailure::InvalidInput)?;
+    let root = crate::domain::services::workspace::project_root(&cwd)
+        .map_err(|_| ChatFailure::InvalidInput)?;
+    let document = crate::domain::services::workspace::load_for(&root, &cwd)
+        .map_err(|_| ChatFailure::InvalidInput)?;
+    if document.text.is_empty() {
+        return Ok(None);
+    }
+    // Instructions are temporary caller-owned context for this accepted turn,
+    // not permanent chat attachments. Refresh before the POST; never retry an
+    // ambiguous chat POST merely to replace an expired context identity.
+    let id = api.upload_temporary_text("project-instructions.json", &document.text)?;
+    if !valid_id(&id) {
+        return Err(ChatFailure::InvalidResponse);
+    }
+    Ok(Some(id))
+}
+
 fn spawn_turn<G: ChatApi + 'static>(
     api: Arc<G>,
     chat_id: Option<String>,
-    prompt: String,
-    file_ids: Vec<String>,
+    input: AgentInput,
     remote_turn: Option<RemoteTurnPublisher>,
     telemetry: Option<Arc<Telemetry>>,
     sender: mpsc::Sender<Result<StreamEvent, ChatFailure>>,
@@ -988,7 +1132,12 @@ fn spawn_turn<G: ChatApi + 'static>(
             ..Default::default()
         };
         let result = api
-            .send_tools_with_files(chat_id.as_deref(), &prompt, &file_ids)
+            .send_agent_with_files(
+                chat_id.as_deref(),
+                &input.text,
+                &input.file_ids,
+                input.workspace_context_file_id.as_deref(),
+            )
             .and_then(|stream| {
                 follow_remote_turn(
                     api.as_ref(),
@@ -1008,6 +1157,7 @@ fn spawn_turn<G: ChatApi + 'static>(
     });
 }
 
+#[cfg(test)]
 fn begin_turn_with_context<G: ChatApi + 'static>(
     api: Arc<G>,
     chat_id: Option<String>,
@@ -1017,12 +1167,33 @@ fn begin_turn_with_context<G: ChatApi + 'static>(
     turn_context: Option<RemoteTurnContext>,
     telemetry: Option<Arc<Telemetry>>,
 ) -> mpsc::Receiver<Result<StreamEvent, ChatFailure>> {
+    begin_agent_turn(
+        api,
+        chat_id,
+        AgentInput {
+            text: prompt,
+            file_ids,
+            workspace_context_file_id: None,
+        },
+        publisher,
+        turn_context,
+        telemetry,
+    )
+}
+
+fn begin_agent_turn<G: ChatApi + 'static>(
+    api: Arc<G>,
+    chat_id: Option<String>,
+    input: AgentInput,
+    publisher: Option<RemotePublisher>,
+    turn_context: Option<RemoteTurnContext>,
+    telemetry: Option<Arc<Telemetry>>,
+) -> mpsc::Receiver<Result<StreamEvent, ChatFailure>> {
     let (sender, receiver) = mpsc::channel();
     spawn_turn(
         api,
         chat_id,
-        prompt,
-        file_ids,
+        input,
         publisher.map(|publisher| RemoteTurnPublisher {
             publisher,
             context: turn_context,
@@ -1051,16 +1222,18 @@ fn spawn_reconnect_turn<G: ChatApi + 'static>(
         if let Some(context) = turn_context.as_ref() {
             context.set_turn_id(Some(&output_id));
         }
-        let result = api.reconnect(&chat_id, &output_id, 0).and_then(|stream| {
-            follow_remote_turn(
-                api.as_ref(),
-                stream,
-                &mut state,
-                publisher.as_ref(),
-                turn_context.as_ref(),
-                |event| sender.send(Ok(event)).map_err(|_| ChatFailure::Connection),
-            )
-        });
+        let result = api
+            .reconnect_agent(&chat_id, &output_id, 0)
+            .and_then(|stream| {
+                follow_remote_turn(
+                    api.as_ref(),
+                    stream,
+                    &mut state,
+                    publisher.as_ref(),
+                    turn_context.as_ref(),
+                    |event| sender.send(Ok(event)).map_err(|_| ChatFailure::Connection),
+                )
+            });
         if let Some(telemetry) = telemetry {
             telemetry.chat_result(result);
         }
@@ -1501,8 +1674,8 @@ fn begin_bound_child_tracker<G: ChatApi + 'static>(
                 output_id: Some(output_id.clone()),
                 ..Default::default()
             };
-            let stream = api.reconnect(&chat_id, &output_id, 0)?;
-            follow(api.as_ref(), stream, &mut state, |event| {
+            let stream = api.reconnect_agent(&chat_id, &output_id, 0)?;
+            follow_transport(api.as_ref(), stream, &mut state, |event| {
                 sender
                     .send(BoundChildMessage::Output(event))
                     .map_err(|_| ChatFailure::Connection)
@@ -1524,6 +1697,8 @@ fn submit_tool_call(
     state: &mut ChatState,
     remote_session: Option<&str>,
     allow_child_creation: bool,
+    mode: ExecutionMode,
+    confirmed_delegation: bool,
 ) -> Result<Option<String>, ChatFailure> {
     let request = state
         .tool_request
@@ -1533,6 +1708,39 @@ fn submit_tool_call(
         (Some(chat), Some(output)) => (chat, output),
         _ => return Err(ChatFailure::InvalidResponse),
     };
+    let root = std::env::current_dir().map_err(|_| ChatFailure::InvalidInput)?;
+    let decision = crate::domain::services::execution::facts_for_request(&request, &root)
+        .map(|facts| crate::domain::services::execution::decide(mode, facts));
+    if decision.as_ref().is_err() || matches!(decision, Ok(ExecutionDecision::Deny)) {
+        let observation = if decision.is_err() {
+            "Not executed: the requested project path could not be verified."
+        } else {
+            "Not executed: this session's read-only permission mode denies the operation."
+        };
+        api.submit_tool_result(
+            chat,
+            output,
+            &ToolResult {
+                call_id: request.call_id.clone(),
+                name: request.name,
+                output: observation.into(),
+            },
+        )?;
+        return Ok(Some(record_cli_operation(
+            state,
+            &request,
+            observation,
+            Duration::ZERO,
+        )));
+    }
+    if request.name == ToolName::InvokeSubagent
+        && allow_child_creation
+        && matches!(decision, Ok(ExecutionDecision::Ask { .. }))
+        && !confirmed_delegation
+    {
+        state.pending_delegation = Some(request);
+        return Ok(None);
+    }
     if allow_child_creation
         && request.name == ToolName::InvokeSubagent
         && let Some(remote_session) = remote_session
@@ -1616,6 +1824,55 @@ fn submit_tool_call(
     )?;
     let summary = record_cli_operation(state, &request, &output_text, operation_started.elapsed());
     Ok(Some(summary))
+}
+
+fn auto_run_pending_action(
+    api: &dyn ChatApi,
+    state: &mut ChatState,
+    session: Option<&str>,
+    mode: ExecutionMode,
+    worker: &mut ActionWorker,
+) -> Result<(), ChatFailure> {
+    let Some(pending) = state.pending_action.as_ref() else {
+        return Ok(());
+    };
+    let root = std::env::current_dir().map_err(|_| ChatFailure::InvalidInput)?;
+    let facts = crate::domain::services::execution::facts_for_request(&pending.request, &root)
+        .map_err(|_| ChatFailure::InvalidInput)?;
+    if matches!(
+        crate::domain::services::execution::decide(mode, facts),
+        ExecutionDecision::Allow { .. }
+    ) {
+        answer_pending_action(
+            api,
+            state,
+            session.ok_or(ChatFailure::InvalidInput)?,
+            true,
+            worker,
+        )?;
+    }
+    Ok(())
+}
+
+fn show_permission_notice(
+    out: &mut impl Write,
+    surface: &mut Surface,
+    request: Option<&crate::domain::models::tools::ToolRequest>,
+    mode: ExecutionMode,
+) -> io::Result<()> {
+    if let Some(request) = request {
+        let root = std::env::current_dir()?;
+        if let Ok(facts) = crate::domain::services::execution::facts_for_request(request, &root) {
+            let notice = match crate::domain::services::execution::decide(mode, facts) {
+                ExecutionDecision::Allow { notice } | ExecutionDecision::Ask { notice } => notice,
+                ExecutionDecision::Deny => None,
+            };
+            if let Some(notice) = notice {
+                surface.text(out, &format!("\n{}\n", notice.message()))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn record_cli_operation(
@@ -2088,6 +2345,7 @@ impl RemoteCommandQueue {
                         "no_active_turn"
                     }
                 }
+                RemoteEventKind::ApprovalAnswer if controls.stop_requested => "output_stopping",
                 RemoteEventKind::ApprovalAnswer => {
                     let decision = event.payload["approved"].as_bool();
                     let action_id = event.payload["approval_id"].as_str();
@@ -2271,7 +2529,20 @@ pub fn execute(options: ChatOptions, out: &mut impl Write) -> io::Result<()> {
         return writeln!(out);
     }
     let remote_api = options.remote_control.then(|| api.clone());
-    interactive(api, chat, history, telemetry, out, remote_api, context)
+    let action_api = api.clone();
+    interactive(
+        api,
+        chat,
+        history,
+        telemetry,
+        out,
+        InteractiveRuntime {
+            mode: options.execution_mode,
+            phone_api: remote_api,
+            action_api: Some(action_api),
+        },
+        context,
+    )
 }
 
 fn selected_context_files_for_submission(
@@ -2342,10 +2613,13 @@ fn interactive<G: ChatApi + 'static>(
     history: Option<ChatPage>,
     telemetry: Option<Arc<Telemetry>>,
     out: &mut impl Write,
-    remote_api: Option<Arc<CortexClient>>,
+    runtime: InteractiveRuntime,
     context: SelectedContext,
 ) -> io::Result<()> {
-    let remote = remote_api
+    let mode = runtime.mode;
+    let mut local_actions = LocalActionSession::new(runtime.action_api);
+    let remote = runtime
+        .phone_api
         .map(|remote_api| RemoteSessionGuard::start(remote_api, out))
         .transpose()?;
     let remote_publisher = remote.as_ref().map(|session| session.publisher.clone());
@@ -2353,6 +2627,13 @@ fn interactive<G: ChatApi + 'static>(
     let reports_key_releases = _raw.reports_key_releases();
     let colour = std::env::var_os("NO_COLOR").is_none();
     terminal::logo(out, colour)?;
+    writeln!(out, "Permissions: {}", mode.label())?;
+    if mode == ExecutionMode::Full {
+        writeln!(
+            out,
+            "Operations run as your OS account without approval prompts. Risk notices remain visible."
+        )?;
+    }
     let (width, height) = crossterm::terminal::size()?;
     let mut surface = Surface::new(width, height, colour);
     let running = history
@@ -2376,6 +2657,7 @@ fn interactive<G: ChatApi + 'static>(
     let mut state = ChatState {
         chat_id: chat.clone(),
         output_id: running.clone(),
+        awaiting_replay_boundary: running.is_some(),
         ..Default::default()
     };
     let mut active_remote_turn = remote_publisher
@@ -2383,6 +2665,7 @@ fn interactive<G: ChatApi + 'static>(
         .map(|_| RemoteTurnContext::new(running.as_deref()));
     let mut editor = Editor::default();
     let mut context_uploaded = context.text.is_empty();
+    let mut pending_context_files: Option<Vec<String>> = None;
     let mut expanded = false;
     let mut receiver: Option<mpsc::Receiver<Result<StreamEvent, ChatFailure>>> = None;
     let mut parent_pump = ParentEventPump::default();
@@ -2423,6 +2706,12 @@ fn interactive<G: ChatApi + 'static>(
         );
     }
     loop {
+        if let Err(error) = local_actions.heartbeat() {
+            surface.text(
+                out,
+                &format!("\nLocal action session heartbeat failed: {error}\n"),
+            )?;
+        }
         if let Some(remote) = remote.as_ref() {
             let online = remote.listener_online.load(Ordering::Relaxed);
             if online != remote_online {
@@ -2472,6 +2761,27 @@ fn interactive<G: ChatApi + 'static>(
                 remote.as_ref().map(|remote| &remote.publisher),
             );
         }
+        if let (Some(session), Some(child), Some(chat), Some(output), Some(call)) = (
+            remote
+                .as_ref()
+                .map(|remote| remote.session_id.as_str())
+                .or(local_actions.session_id.as_deref()),
+            state.child_id.as_ref(),
+            state.chat_id.as_ref(),
+            state.output_id.as_ref(),
+            state.child_call_id.as_ref(),
+        ) && watched_child.as_deref() != Some(child)
+        {
+            watched_child = Some(child.clone());
+            child_tracker = Some(begin_bound_child_tracker(
+                api.clone(),
+                session.to_owned(),
+                child.clone(),
+                chat.clone(),
+                output.clone(),
+                call.clone(),
+            ));
+        }
         let child_messages = child_tracker
             .as_ref()
             .map(|tracker| {
@@ -2489,12 +2799,13 @@ fn interactive<G: ChatApi + 'static>(
                     child_state = Some(ChatState {
                         chat_id: Some(chat),
                         output_id: Some(output),
+                        awaiting_replay_boundary: true,
                         ..Default::default()
                     });
                 }
                 BoundChildMessage::Output(event) => {
                     if let Some(child_state) = child_state.as_mut()
-                        && child_state.apply(&event).unwrap_or(false)
+                        && child_state.apply(&event).map_err(failure)?
                     {
                         if event.name == "token" {
                             if !child_answer_started {
@@ -2503,15 +2814,33 @@ fn interactive<G: ChatApi + 'static>(
                             }
                             surface.text(out, &clean(event.data["text"].as_str().unwrap_or("")))?;
                         }
-                        if event.name == "tool_call" {
+                        if !controls.stop_requested
+                            && child_state.tool_request.is_some()
+                            && child_state.replay_through.is_none()
+                        {
                             if !child_answer_started {
                                 surface.text(out, "\nChild\n")?;
                                 child_answer_started = true;
                             }
+                            let action_session = action_session_for(
+                                remote.as_ref(),
+                                &mut local_actions,
+                                child_state.tool_request.as_ref(),
+                                mode,
+                            )
+                            .map_err(failure)?;
+                            show_permission_notice(
+                                out,
+                                &mut surface,
+                                child_state.tool_request.as_ref(),
+                                mode,
+                            )?;
                             let result = submit_tool_call(
                                 api.as_ref(),
                                 child_state,
-                                remote.as_ref().map(|session| session.session_id.as_str()),
+                                action_session.as_deref(),
+                                false,
+                                mode,
                                 false,
                             );
                             match result {
@@ -2525,7 +2854,23 @@ fn interactive<G: ChatApi + 'static>(
                                     child_state.pending_action = None;
                                 }
                             }
-                            if let Some(action) = child_state.pending_action.as_ref() {
+                            let session = remote
+                                .as_ref()
+                                .map(|s| s.session_id.as_str())
+                                .or(local_actions.session_id.as_deref());
+                            auto_run_pending_action(
+                                api.as_ref(),
+                                child_state,
+                                session,
+                                mode,
+                                &mut action_worker,
+                            )
+                            .map_err(failure)?;
+                            if let Some(action) = child_state
+                                .pending_action
+                                .as_ref()
+                                .filter(|_| action_worker.result.is_none())
+                            {
                                 surface.text(out, &approval_card(action, true))?;
                             }
                         }
@@ -2696,33 +3041,62 @@ fn interactive<G: ChatApi + 'static>(
                                     &cleaner.push(event.data["text"].as_str().unwrap_or("")),
                                 )?;
                             }
-                            if event.name == "tool_call" {
+                            if !controls.stop_requested
+                                && state.tool_request.is_some()
+                                && state.replay_through.is_none()
+                            {
                                 if !assistant_started {
                                     surface.text(out, "\nCortex\n")?;
                                     assistant_started = true;
                                 }
                                 let dispatched_request = state.tool_request.clone();
+                                let action_session = action_session_for(
+                                    remote.as_ref(),
+                                    &mut local_actions,
+                                    dispatched_request.as_ref(),
+                                    mode,
+                                )
+                                .map_err(failure)?;
+                                show_permission_notice(
+                                    out,
+                                    &mut surface,
+                                    dispatched_request.as_ref(),
+                                    mode,
+                                )?;
                                 match submit_tool_call(
                                     api.as_ref(),
                                     &mut state,
-                                    remote.as_ref().map(|session| session.session_id.as_str()),
+                                    action_session.as_deref(),
                                     true,
+                                    mode,
+                                    false,
                                 ) {
-                                    Ok(_) => {}
+                                    Ok(Some(summary)) => {
+                                        surface.text(out, &format!("\n{summary}\n"))?
+                                    }
+                                    Ok(None) => {}
                                     Err(error) => {
                                         surface.text(out, &format!("\n{error}\n"))?;
                                         finished = true;
                                         break;
                                     }
                                 };
+                                auto_run_pending_action(
+                                    api.as_ref(),
+                                    &mut state,
+                                    action_session.as_deref(),
+                                    mode,
+                                    &mut action_worker,
+                                )
+                                .map_err(failure)?;
                                 if let (
-                                    Some(remote),
+                                    Some(action_session),
                                     Some(child_id),
                                     Some(parent_chat),
                                     Some(parent_output),
                                     Some(parent_call),
                                 ) = (
-                                    remote.as_ref(),
+                                    action_session.as_ref(),
                                     state.child_id.as_ref(),
                                     state.chat_id.as_ref(),
                                     state.output_id.as_ref(),
@@ -2732,14 +3106,20 @@ fn interactive<G: ChatApi + 'static>(
                                     watched_child = Some(child_id.clone());
                                     child_tracker = Some(begin_bound_child_tracker(
                                         api.clone(),
-                                        remote.session_id.clone(),
+                                        action_session.clone(),
                                         child_id.clone(),
                                         parent_chat.clone(),
                                         parent_output.clone(),
                                         parent_call.clone(),
                                     ));
                                 }
-                                if let Some(action) = state.pending_action.as_ref() {
+                                if let Some(request) = state.pending_delegation.as_ref() {
+                                    surface.text(out, &format!("\nStart child agent · {}\n{}\nPress Y to approve or N to deny.\n", clean(request.arguments["role"].as_str().unwrap_or("task")), clean(request.arguments["task"].as_str().unwrap_or(""))))?;
+                                } else if let Some(action) = state
+                                    .pending_action
+                                    .as_ref()
+                                    .filter(|_| action_worker.result.is_none())
+                                {
                                     surface.text(out, &approval_card(action, false))?;
                                 } else if state.child_id.is_some() {
                                     surface.text(
@@ -2829,6 +3209,7 @@ fn interactive<G: ChatApi + 'static>(
             }
         }
         if receiver.is_none()
+            && Instant::now() >= remote_commands.retry_at
             && let Some((prompt, file_ids)) = remote_commands.prompts.pop_front()
         {
             surface.text(out, &format!("\nPhone\n{}\n", clean(&prompt)))?;
@@ -2841,11 +3222,26 @@ fn interactive<G: ChatApi + 'static>(
                 .map(|_| RemoteTurnContext::new(None));
             cleaner = TerminalText::default();
             started = Some(Instant::now());
-            receiver = Some(begin_turn_with_context(
+            let workspace_context_file_id = match workspace_context_for_turn(api.as_ref()) {
+                Ok(id) => id,
+                Err(error) => {
+                    surface.text(out, &format!("\nPhone prompt was not sent: project context could not be prepared: {error}\n"))?;
+                    remote_commands.prompts.push_front((prompt, file_ids));
+                    started = None;
+                    // No chat POST was sent. Back off preflight retries instead
+                    // of spinning/re-uploading on every paint.
+                    remote_commands.retry_at = Instant::now() + Duration::from_secs(15);
+                    continue;
+                }
+            };
+            receiver = Some(begin_agent_turn(
                 api.clone(),
                 chat.clone(),
-                prompt,
-                file_ids,
+                AgentInput {
+                    text: prompt,
+                    file_ids,
+                    workspace_context_file_id,
+                },
                 remote_publisher.clone(),
                 active_remote_turn.clone(),
                 telemetry.clone(),
@@ -2967,6 +3363,58 @@ fn interactive<G: ChatApi + 'static>(
                     }
                     continue;
                 }
+                if controls.stop_requested && receiver.is_some() {
+                    continue;
+                }
+                if state.pending_delegation.is_some()
+                    && !control
+                    && !key.modifiers.contains(KeyModifiers::ALT)
+                    && matches!(key.code, KeyCode::Char('y' | 'Y' | 'n' | 'N'))
+                {
+                    let request = state.pending_delegation.take().expect("delegation pending");
+                    if matches!(key.code, KeyCode::Char('y' | 'Y')) {
+                        state.tool_request = Some(request);
+                        let session = action_session_for(
+                            remote.as_ref(),
+                            &mut local_actions,
+                            state.tool_request.as_ref(),
+                            mode,
+                        )
+                        .map_err(failure)?;
+                        submit_tool_call(
+                            api.as_ref(),
+                            &mut state,
+                            session.as_deref(),
+                            true,
+                            mode,
+                            true,
+                        )
+                        .map_err(failure)?;
+                        surface.text(out, "\nChild task approved and registered.\n")?;
+                    } else {
+                        let result = "Not executed: child delegation was denied.";
+                        api.submit_tool_result(
+                            state
+                                .chat_id
+                                .as_deref()
+                                .ok_or_else(|| failure(ChatFailure::InvalidResponse))?,
+                            state
+                                .output_id
+                                .as_deref()
+                                .ok_or_else(|| failure(ChatFailure::InvalidResponse))?,
+                            &ToolResult {
+                                call_id: request.call_id.clone(),
+                                name: request.name,
+                                output: result.into(),
+                            },
+                        )
+                        .map_err(failure)?;
+                        let summary =
+                            record_cli_operation(&mut state, &request, result, Duration::ZERO);
+                        surface.text(out, &format!("\n{summary}\n"))?;
+                    }
+                    continue;
+                }
                 if (state.pending_action.is_some()
                     || child_state
                         .as_ref()
@@ -2976,7 +3424,11 @@ fn interactive<G: ChatApi + 'static>(
                     && matches!(key.code, KeyCode::Char('y' | 'Y' | 'n' | 'N'))
                 {
                     let approved = matches!(key.code, KeyCode::Char('y' | 'Y'));
-                    let Some(remote) = remote.as_ref() else {
+                    let session = remote
+                        .as_ref()
+                        .map(|remote| remote.session_id.as_str())
+                        .or(local_actions.session_id.as_deref());
+                    let Some(session) = session else {
                         surface.text(
                             out,
                             "\nApproval session unavailable; action not executed.\n",
@@ -2998,7 +3450,7 @@ fn interactive<G: ChatApi + 'static>(
                     match answer_pending_action(
                         api.as_ref(),
                         target,
-                        &remote.session_id,
+                        session,
                         approved,
                         &mut action_worker,
                     ) {
@@ -3049,7 +3501,40 @@ fn interactive<G: ChatApi + 'static>(
                         if editor.text.trim().is_empty() {
                             continue;
                         }
-                        let text = editor.take();
+                        let text = editor.text.clone();
+                        let file_ids = if let Some(files) = pending_context_files.as_ref() {
+                            files.clone()
+                        } else {
+                            match selected_context_files_for_submission(
+                                api.as_ref(),
+                                &context,
+                                &text,
+                                &mut context_uploaded,
+                            ) {
+                                Ok(files) => {
+                                    pending_context_files = Some(files.clone());
+                                    files
+                                }
+                                Err(error) => {
+                                    surface.text(out, &format!("\n{error}\n"))?;
+                                    continue;
+                                }
+                            }
+                        };
+                        active_remote_turn = remote_publisher
+                            .as_ref()
+                            .map(|_| RemoteTurnContext::new(None));
+                        let workspace_context_file_id = match workspace_context_for_turn(
+                            api.as_ref(),
+                        ) {
+                            Ok(id) => id,
+                            Err(error) => {
+                                surface.text(out, &format!("\nProject instructions could not be prepared; no chat request was sent: {error}\n"))?;
+                                continue;
+                            }
+                        };
+                        editor.take();
+                        pending_context_files = None;
                         surface.text(out, &format!("\nYou\n{}\n", clean(&text)))?;
                         assistant_started = false;
                         state = ChatState {
@@ -3058,26 +3543,14 @@ fn interactive<G: ChatApi + 'static>(
                         };
                         cleaner = TerminalText::default();
                         started = Some(Instant::now());
-                        let file_ids = match selected_context_files_for_submission(
-                            api.as_ref(),
-                            &context,
-                            &text,
-                            &mut context_uploaded,
-                        ) {
-                            Ok(files) => files,
-                            Err(error) => {
-                                surface.text(out, &format!("\n{error}\n"))?;
-                                continue;
-                            }
-                        };
-                        active_remote_turn = remote_publisher
-                            .as_ref()
-                            .map(|_| RemoteTurnContext::new(None));
-                        receiver = Some(begin_turn_with_context(
+                        receiver = Some(begin_agent_turn(
                             api.clone(),
                             chat.clone(),
-                            text,
-                            file_ids,
+                            AgentInput {
+                                text,
+                                file_ids,
+                                workspace_context_file_id,
+                            },
                             remote_publisher.clone(),
                             active_remote_turn.clone(),
                             telemetry.clone(),
@@ -3125,6 +3598,216 @@ mod tests {
     static CANCELLATIONS: std::sync::Mutex<Vec<(String, String)>> =
         std::sync::Mutex::new(Vec::new());
     type SubmittedToolResult = (String, String, String, String, String);
+
+    #[derive(Default)]
+    struct PolicyFixture {
+        request: Mutex<Option<crate::domain::models::tools::ToolRequest>>,
+        results: Mutex<Vec<ToolResult>>,
+        children: std::sync::atomic::AtomicUsize,
+    }
+    impl PolicyFixture {
+        fn receipt(&self, status: &str) -> crate::domain::models::tools::OutputActionReceipt {
+            let request = self.request.lock().unwrap().clone().unwrap();
+            crate::domain::models::tools::OutputActionReceipt {
+                action_id: "50000000-0000-4000-8000-000000000005".into(),
+                call_id: request.call_id.clone(),
+                name: request.name.as_str().into(),
+                action_kind: if request.name == ToolName::RunCommand {
+                    "command"
+                } else {
+                    "file_change"
+                }
+                .into(),
+                action_digest: request.action_digest(),
+                display: "Fixture operation".into(),
+                expires_at: "2030-01-01T00:00:00Z".into(),
+                status: status.into(),
+            }
+        }
+    }
+    impl ChatApi for PolicyFixture {
+        fn send(&self, _: Option<&str>, _: &str) -> Result<Box<dyn Read + Send>, ChatFailure> {
+            panic!("no prompt")
+        }
+        fn chats(&self) -> Result<Vec<ChatSummary>, ChatFailure> {
+            panic!("no selection")
+        }
+        fn history(&self, _: &str) -> Result<ChatPage, ChatFailure> {
+            panic!("no selection")
+        }
+        fn reconnect(&self, _: &str, _: &str, _: u64) -> Result<Box<dyn Read + Send>, ChatFailure> {
+            panic!("no reconnect")
+        }
+        fn cancel(&self, _: &str, _: &str) -> Result<(), ChatFailure> {
+            panic!("no cancellation")
+        }
+        fn submit_tool_result(
+            &self,
+            _: &str,
+            _: &str,
+            result: &ToolResult,
+        ) -> Result<(), ChatFailure> {
+            self.results.lock().unwrap().push(result.clone());
+            Ok(())
+        }
+        fn create_output_action(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            request: &crate::domain::models::tools::ToolRequest,
+        ) -> Result<crate::domain::models::tools::OutputActionReceipt, ChatFailure> {
+            *self.request.lock().unwrap() = Some(request.clone());
+            Ok(self.receipt("pending"))
+        }
+        fn get_output_action(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<crate::domain::models::tools::OutputActionReceipt, ChatFailure> {
+            Ok(self.receipt("pending"))
+        }
+        fn answer_output_action(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            approved: bool,
+        ) -> Result<crate::domain::models::tools::OutputActionReceipt, ChatFailure> {
+            Ok(self.receipt(if approved { "approved" } else { "denied" }))
+        }
+        fn claim_output_action(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &crate::domain::models::tools::ToolRequest,
+        ) -> Result<crate::domain::models::tools::OutputActionReceipt, ChatFailure> {
+            Ok(self.receipt("claimed"))
+        }
+        fn register_bound_child(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<String, ChatFailure> {
+            self.children.fetch_add(1, Ordering::SeqCst);
+            Ok("60000000-0000-4000-8000-000000000006".into())
+        }
+    }
+    fn policy_state(name: &str, arguments: Value) -> ChatState {
+        ChatState {
+            chat_id:Some("10000000-0000-4000-8000-000000000001".into()),output_id:Some("20000000-0000-4000-8000-000000000002".into()),
+            tool_request:Some(crate::domain::models::tools::ToolRequest::from_event(&json!({"call_id":"30000000-0000-4000-8000-000000000003","name":name,"arguments":arguments})).unwrap()),..Default::default()
+        }
+    }
+
+    #[test]
+    fn read_only_denies_effects_before_registration_or_execution() {
+        let api = PolicyFixture::default();
+        for (name, args) in [
+            (
+                "run_command",
+                json!({"cwd":".","argv":["printf","must not run"]}),
+            ),
+            (
+                "replace_file_content",
+                json!({"path":"Cargo.toml","find":"[package]","replace":"replacement"}),
+            ),
+            (
+                "invoke_subagent",
+                json!({"role":"coder","task":"Change a file"}),
+            ),
+        ] {
+            let mut state = policy_state(name, args);
+            submit_tool_call(
+                &api,
+                &mut state,
+                Some("40000000-0000-4000-8000-000000000004"),
+                true,
+                ExecutionMode::ReadOnly,
+                false,
+            )
+            .unwrap();
+            assert!(state.pending_action.is_none() && state.pending_delegation.is_none());
+        }
+        assert!(api.request.lock().unwrap().is_none());
+        assert_eq!(api.children.load(Ordering::SeqCst), 0);
+        let results = api.results.lock().unwrap();
+        assert_eq!(results.len(), 3);
+        assert!(results.iter().all(|r| r.output.contains("read-only")));
+    }
+
+    #[test]
+    fn supervised_and_project_commands_wait_but_explicit_full_runs_the_same_command() {
+        const SESSION: &str = "40000000-0000-4000-8000-000000000004";
+        for mode in [
+            ExecutionMode::Supervised,
+            ExecutionMode::Project,
+            ExecutionMode::Full,
+        ] {
+            let api = PolicyFixture::default();
+            let mut state = policy_state(
+                "run_command",
+                json!({"cwd":".","argv":["printf","harness-policy-fixture"]}),
+            );
+            let mut worker = ActionWorker::default();
+            submit_tool_call(&api, &mut state, Some(SESSION), true, mode, false).unwrap();
+            auto_run_pending_action(&api, &mut state, Some(SESSION), mode, &mut worker).unwrap();
+            if mode == ExecutionMode::Full {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while state.pending_action.is_some() && Instant::now() < deadline {
+                    poll_action_worker(&api, &mut state, &mut worker, None, None);
+                    thread::sleep(Duration::from_millis(1));
+                }
+                assert!(state.pending_action.is_none());
+                let results = api.results.lock().unwrap();
+                assert_eq!(results.len(), 1);
+                assert!(results[0].output.starts_with("exit code: 0"));
+                assert!(results[0].output.contains("harness-policy-fixture"));
+            } else {
+                assert!(state.pending_action.is_some());
+                assert!(worker.result.is_none());
+                assert!(api.results.lock().unwrap().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn supervised_child_is_registered_only_after_the_local_decision() {
+        let api = PolicyFixture::default();
+        let mut state = policy_state(
+            "invoke_subagent",
+            json!({"role":"coder","task":"Inspect the project"}),
+        );
+        submit_tool_call(
+            &api,
+            &mut state,
+            Some("40000000-0000-4000-8000-000000000004"),
+            true,
+            ExecutionMode::Supervised,
+            false,
+        )
+        .unwrap();
+        assert_eq!(api.children.load(Ordering::SeqCst), 0);
+        state.tool_request = state.pending_delegation.take();
+        submit_tool_call(
+            &api,
+            &mut state,
+            Some("40000000-0000-4000-8000-000000000004"),
+            true,
+            ExecutionMode::Supervised,
+            true,
+        )
+        .unwrap();
+        assert_eq!(api.children.load(Ordering::SeqCst), 1);
+        assert!(state.child_id.is_some());
+    }
 
     #[test]
     fn invoke_subagent_registers_server_child_without_fake_parent_result() {
@@ -3213,6 +3896,8 @@ mod tests {
             &mut state,
             Some("40000000-0000-4000-8000-000000000004"),
             true,
+            ExecutionMode::Full,
+            false,
         )
         .unwrap();
 
@@ -3248,6 +3933,8 @@ mod tests {
             &api,
             &mut child_state,
             Some("40000000-0000-4000-8000-000000000004"),
+            false,
+            ExecutionMode::Full,
             false,
         )
         .unwrap();
@@ -4194,7 +4881,17 @@ mod tests {
             tool_request: Some(request),
             ..Default::default()
         };
-        assert!(submit_tool_call(api.as_ref(), &mut state, Some(REMOTE), true).is_err());
+        assert!(
+            submit_tool_call(
+                api.as_ref(),
+                &mut state,
+                Some(REMOTE),
+                true,
+                ExecutionMode::Full,
+                false
+            )
+            .is_err()
+        );
 
         let (publish_sender, publish_receiver) = mpsc::sync_channel(8);
         let publisher = RemotePublisher {
@@ -5462,7 +6159,7 @@ mod tests {
             None,
             None,
             &mut out,
-            None,
+            InteractiveRuntime::default(),
             SelectedContext {
                 text: String::new(),
                 omissions: Vec::new(),
@@ -5483,7 +6180,7 @@ mod tests {
             None,
             None,
             &mut out,
-            None,
+            InteractiveRuntime::default(),
             SelectedContext {
                 text: String::new(),
                 omissions: Vec::new(),

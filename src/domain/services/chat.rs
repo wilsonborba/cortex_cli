@@ -4,7 +4,7 @@ use crate::{
     dal::remote::sse::SseDecoder,
     domain::models::{
         chat::{ChatFailure, ChatPage, ChatSummary, StreamEvent, valid_id},
-        tools::{OutputActionReceipt, ToolRequest, ToolResult},
+        tools::{OutputActionReceipt, ToolName, ToolRequest, ToolResult},
     },
 };
 use serde_json::Value;
@@ -45,6 +45,18 @@ pub trait ChatApi: Send + Sync {
         file_ids: &[String],
     ) -> Result<Box<dyn Read + Send>, ChatFailure> {
         self.send_with_files(chat, text, file_ids)
+    }
+    fn send_agent_with_files(
+        &self,
+        chat: Option<&str>,
+        text: &str,
+        file_ids: &[String],
+        workspace_context_file_id: Option<&str>,
+    ) -> Result<Box<dyn Read + Send>, ChatFailure> {
+        if workspace_context_file_id.is_some() {
+            return Err(ChatFailure::AgentProtocolUnavailable);
+        }
+        self.send_tools_with_files(chat, text, file_ids)
     }
     fn submit_tool_result(
         &self,
@@ -124,6 +136,14 @@ pub trait ChatApi: Send + Sync {
         output: &str,
         after: u64,
     ) -> Result<Box<dyn Read + Send>, ChatFailure>;
+    fn reconnect_agent(
+        &self,
+        chat: &str,
+        output: &str,
+        after: u64,
+    ) -> Result<Box<dyn Read + Send>, ChatFailure> {
+        self.reconnect(chat, output, after)
+    }
     fn cancel(&self, chat: &str, output: &str) -> Result<(), ChatFailure>;
 }
 
@@ -196,6 +216,12 @@ pub struct ChatState {
     pub complete: bool,
     pub total_ms: Option<u64>,
     pub tool_request: Option<ToolRequest>,
+    pub active_tool: Option<ToolRequest>,
+    pub seen_tool_calls: Vec<(String, String)>,
+    pub accepted_tool_calls: Vec<(String, ToolName)>,
+    pub pending_delegation: Option<ToolRequest>,
+    pub replay_through: Option<u64>,
+    pub awaiting_replay_boundary: bool,
     pub pending_action: Option<PendingOutputAction>,
     pub child_id: Option<String>,
     pub child_call_id: Option<String>,
@@ -212,23 +238,102 @@ pub struct OperationTranscriptEntry {
 
 impl ChatState {
     pub fn apply(&mut self, event: &StreamEvent) -> Result<bool, ChatFailure> {
+        self.apply_event(event, true)
+    }
+
+    fn apply_event(&mut self, event: &StreamEvent, actionable: bool) -> Result<bool, ChatFailure> {
         if event.id.is_some_and(|id| id <= self.last_event) {
             return Ok(false);
         }
-        if let Some(id) = event.id {
-            self.last_event = id;
+        if self.awaiting_replay_boundary && event.name != "replay_boundary" {
+            return Err(ChatFailure::InvalidResponse);
         }
         match event.name.as_str() {
+            "replay_boundary" => {
+                if event.id.is_some()
+                    || event.data["protocol_version"] != 1
+                    || event.data.as_object().map(|o| o.len()) != Some(4)
+                {
+                    return Err(ChatFailure::InvalidResponse);
+                }
+                let through = event.data["replay_through"]
+                    .as_u64()
+                    .ok_or(ChatFailure::InvalidResponse)?;
+                self.identify(&event.data)?;
+                self.awaiting_replay_boundary = false;
+                self.replay_through = (through > self.last_event).then_some(through);
+            }
             "token" => self.answer.push_str(
                 event.data["text"]
                     .as_str()
                     .ok_or(ChatFailure::InvalidResponse)?,
             ),
             "tool_call" => {
-                if self.tool_request.is_some() {
+                let request = ToolRequest::from_event(&event.data)?;
+                if actionable {
+                    let digest = request.action_digest();
+                    if let Some((_, previous)) = self
+                        .seen_tool_calls
+                        .iter()
+                        .find(|(id, _)| id == &request.call_id)
+                    {
+                        if previous != &digest {
+                            return Err(ChatFailure::InvalidResponse);
+                        }
+                        return Ok(self.advance_cursor(event.id));
+                    }
+                    if self.active_tool.is_some()
+                        || self.tool_request.is_some()
+                        || self.pending_action.is_some()
+                        || self.seen_tool_calls.len() >= 1024
+                    {
+                        return Err(ChatFailure::InvalidResponse);
+                    }
+                    self.seen_tool_calls.push((request.call_id.clone(), digest));
+                    self.active_tool = Some(request.clone());
+                    self.tool_request = Some(request);
+                }
+            }
+            "tool_result_accepted" => {
+                let call = event.data["call_id"]
+                    .as_str()
+                    .filter(|id| valid_id(id))
+                    .ok_or(ChatFailure::InvalidResponse)?;
+                let name: ToolName = serde_json::from_value(event.data["name"].clone())
+                    .map_err(|_| ChatFailure::InvalidResponse)?;
+                if event.data["protocol_version"] != 1
+                    || event.data.as_object().map(|o| o.len()) != Some(5)
+                {
                     return Err(ChatFailure::InvalidResponse);
                 }
-                self.tool_request = Some(ToolRequest::from_event(&event.data)?);
+                self.identify(&event.data)?;
+                if actionable {
+                    if let Some((_, previous)) = self
+                        .accepted_tool_calls
+                        .iter()
+                        .find(|(id, _)| id.eq_ignore_ascii_case(call))
+                    {
+                        if *previous != name {
+                            return Err(ChatFailure::InvalidResponse);
+                        }
+                        return Ok(self.advance_cursor(event.id));
+                    }
+                    let active = self
+                        .active_tool
+                        .as_ref()
+                        .ok_or(ChatFailure::InvalidResponse)?;
+                    if !active.call_id.eq_ignore_ascii_case(call) || active.name != name {
+                        return Err(ChatFailure::InvalidResponse);
+                    }
+                    self.accepted_tool_calls
+                        .push((call.to_ascii_lowercase(), name));
+                    self.active_tool = None;
+                    self.tool_request = None;
+                    self.pending_action = None;
+                    self.pending_delegation = None;
+                    self.child_id = None;
+                    self.child_call_id = None;
+                }
             }
             "stage" => {
                 if event.data["stage"] == "accept"
@@ -301,7 +406,23 @@ impl ChatState {
             }
             _ => {}
         }
+        self.advance_cursor(event.id);
         Ok(true)
+    }
+
+    fn advance_cursor(&mut self, id: Option<u64>) -> bool {
+        if let Some(id) = id {
+            self.last_event = id;
+        }
+        let ended = self
+            .replay_through
+            .is_some_and(|through| self.last_event >= through);
+        if ended {
+            self.replay_through = None;
+        }
+        // A duplicate can be the replay frontier. Wake the UI once to dispatch
+        // a still-pending request instead of waiting for an unrelated event.
+        ended
     }
 
     fn identify(&mut self, data: &Value) -> Result<(), ChatFailure> {
@@ -367,14 +488,36 @@ pub fn consume(
 /// A failed POST is never repeated, because it may already have been accepted.
 pub fn follow(
     api: &impl ChatApi,
+    stream: Box<dyn Read + Send>,
+    state: &mut ChatState,
+    sink: impl FnMut(StreamEvent) -> Result<(), ChatFailure>,
+) -> Result<(), ChatFailure> {
+    follow_impl(api, stream, state, sink, true)
+}
+
+/// The streaming worker owns only transport identity/cursor and validation.
+/// Actionable tool state belongs to the interactive reducer, which receives
+/// events through the channel. It must not be duplicated in a worker copy.
+pub fn follow_transport(
+    api: &impl ChatApi,
+    stream: Box<dyn Read + Send>,
+    state: &mut ChatState,
+    sink: impl FnMut(StreamEvent) -> Result<(), ChatFailure>,
+) -> Result<(), ChatFailure> {
+    follow_impl(api, stream, state, sink, false)
+}
+
+fn follow_impl(
+    api: &impl ChatApi,
     mut stream: Box<dyn Read + Send>,
     state: &mut ChatState,
     mut sink: impl FnMut(StreamEvent) -> Result<(), ChatFailure>,
+    actionable: bool,
 ) -> Result<(), ChatFailure> {
     let mut retries = 0;
     loop {
         let result = consume(stream, |event| {
-            if state.apply(&event)? {
+            if state.apply_event(&event, actionable)? {
                 sink(event)?;
             }
             Ok(())
@@ -389,7 +532,11 @@ pub fn follow(
                     return Err(error);
                 };
                 retries += 1;
-                stream = api.reconnect(chat, output, state.last_event)?;
+                stream = if actionable {
+                    api.reconnect(chat, output, state.last_event)?
+                } else {
+                    api.reconnect_agent(chat, output, state.last_event)?
+                };
             }
             result => return result,
         }

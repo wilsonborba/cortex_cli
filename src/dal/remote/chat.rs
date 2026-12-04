@@ -114,12 +114,24 @@ impl CortexClient {
     }
 
     pub fn register_remote_session(&self) -> Result<RemoteSession, ChatFailure> {
+        self.register_execution_session(true)
+    }
+
+    pub fn register_local_session(&self) -> Result<RemoteSession, ChatFailure> {
+        self.register_execution_session(false)
+    }
+
+    fn register_execution_session(
+        &self,
+        phone_control: bool,
+    ) -> Result<RemoteSession, ChatFailure> {
         let request = self
             .client
             .post(format!("{}/remote/sessions", self.base))
             .json(&json!({
                 "device_name": "Cortex CLI",
-                "platform": std::env::consts::OS
+                "platform": std::env::consts::OS,
+                "phone_control": phone_control
             }));
         let response = self
             .authenticated(request, true)
@@ -128,10 +140,30 @@ impl CortexClient {
         let value = Self::json(Self::checked(response)?)?;
         let remote: RemoteSession = serde_json::from_value(value["data"].clone())
             .map_err(|_| ChatFailure::InvalidResponse)?;
-        if !valid_id(&remote.session_id) || !remote.online {
+        if !valid_id(&remote.session_id) || (phone_control && !remote.online) {
             return Err(ChatFailure::InvalidResponse);
         }
+        if !phone_control && remote.phone_control != Some(false) {
+            let _ = self.unregister_remote_session(&remote.session_id);
+            return Err(ChatFailure::AgentProtocolUnavailable);
+        }
         Ok(remote)
+    }
+
+    pub fn heartbeat_session(&self, session: &str) -> Result<(), ChatFailure> {
+        if !valid_id(session) {
+            return Err(ChatFailure::InvalidInput);
+        }
+        let response = self
+            .authenticated(
+                self.client
+                    .post(format!("{}/remote/sessions/{session}/heartbeat", self.base))
+                    .timeout(Duration::from_secs(20)),
+                true,
+            )
+            .send()
+            .map_err(|_| ChatFailure::Connection)?;
+        Self::checked(response).map(|_| ())
     }
 
     pub fn unregister_remote_session(&self, session: &str) -> Result<(), ChatFailure> {
@@ -234,11 +266,18 @@ impl CortexClient {
         text: &str,
         file_ids: &[String],
         tools: bool,
+        workspace_context_file_id: Option<&str>,
     ) -> Result<Box<dyn Read + Send>, ChatFailure> {
         if text.trim().is_empty() {
             return Err(ChatFailure::InvalidInput);
         }
         let mut input = json!({"text":text,"stream":true});
+        if let Some(id) = workspace_context_file_id {
+            if !tools || !valid_id(id) {
+                return Err(ChatFailure::InvalidInput);
+            }
+            input["workspace_context_file_id"] = json!(id);
+        }
         if !file_ids.is_empty() {
             input["file_ids"] = json!(file_ids);
         }
@@ -256,7 +295,7 @@ impl CortexClient {
             .json(&body)
             .header("Accept", "text/event-stream");
         let request = if tools {
-            request.header("x-cortex-tools", "mapped-v1")
+            request.header("x-cortex-tools", "mapped-v2")
         } else {
             request
         };
@@ -265,6 +304,15 @@ impl CortexClient {
             .send()
             .map_err(|_| ChatFailure::Connection)?;
         let response = Self::checked(response)?;
+        if tools
+            && response
+                .headers()
+                .get("x-cortex-tools-accepted")
+                .and_then(|value| value.to_str().ok())
+                != Some("mapped-v2")
+        {
+            return Err(ChatFailure::AgentProtocolUnavailable);
+        }
         let kind = response
             .headers()
             .get("content-type")
@@ -298,6 +346,7 @@ impl ChatApi for CortexClient {
             .authenticated(
                 self.client
                     .post(format!("{}/files", self.base))
+                    .timeout(Duration::from_secs(20))
                     .multipart(form),
                 true,
             )
@@ -324,7 +373,7 @@ impl ChatApi for CortexClient {
         text: &str,
         file_ids: &[String],
     ) -> Result<Box<dyn Read + Send>, ChatFailure> {
-        self.send_request(chat, text, file_ids, false)
+        self.send_request(chat, text, file_ids, false, None)
     }
 
     fn send_tools_with_files(
@@ -333,7 +382,17 @@ impl ChatApi for CortexClient {
         text: &str,
         file_ids: &[String],
     ) -> Result<Box<dyn Read + Send>, ChatFailure> {
-        self.send_request(chat, text, file_ids, true)
+        self.send_request(chat, text, file_ids, true, None)
+    }
+
+    fn send_agent_with_files(
+        &self,
+        chat: Option<&str>,
+        text: &str,
+        file_ids: &[String],
+        workspace_context_file_id: Option<&str>,
+    ) -> Result<Box<dyn Read + Send>, ChatFailure> {
+        self.send_request(chat, text, file_ids, true, workspace_context_file_id)
     }
 
     fn submit_tool_result(
@@ -657,6 +716,48 @@ impl ChatApi for CortexClient {
             .map_err(|_| ChatFailure::Connection)?;
         Self::checked(response).map(|_| ())
     }
+
+    fn reconnect_agent(
+        &self,
+        chat: &str,
+        output: &str,
+        after: u64,
+    ) -> Result<Box<dyn Read + Send>, ChatFailure> {
+        if !valid_id(chat) || !valid_id(output) {
+            return Err(ChatFailure::InvalidInput);
+        }
+        let response = self
+            .authenticated(
+                self.client
+                    .get(format!(
+                        "{}/chats/{chat}/outputs/{output}/events?after={after}",
+                        self.base
+                    ))
+                    .header("x-cortex-tools", "mapped-v2")
+                    .header("Accept", "text/event-stream"),
+                false,
+            )
+            .send()
+            .map_err(|_| ChatFailure::Connection)?;
+        let response = Self::checked(response)?;
+        let kind = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .unwrap_or("")
+            .trim();
+        if kind != "text/event-stream"
+            || response
+                .headers()
+                .get("x-cortex-tools-accepted")
+                .and_then(|v| v.to_str().ok())
+                != Some("mapped-v2")
+        {
+            return Err(ChatFailure::AgentProtocolUnavailable);
+        }
+        Ok(Box::new(response))
+    }
 }
 
 #[cfg(test)]
@@ -667,6 +768,15 @@ mod tests {
     const OUTPUT: &str = "20000000-0000-4000-8000-000000000002";
 
     fn server(status: u16, kind: &str, body: String) -> (CortexClient, thread::JoinHandle<String>) {
+        server_with_protocol(status, kind, body, true)
+    }
+
+    fn server_with_protocol(
+        status: u16,
+        kind: &str,
+        body: String,
+        agent_protocol: bool,
+    ) -> (CortexClient, thread::JoinHandle<String>) {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = listener.local_addr().unwrap();
         let kind = kind.to_owned();
@@ -694,7 +804,12 @@ mod tests {
             let mut payload = vec![0; size];
             stream.read_exact(&mut payload).unwrap();
             raw.extend(payload);
-            write!(stream,"HTTP/1.1 {status} Fixture\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            let negotiated = if agent_protocol {
+                "x-cortex-tools-accepted: mapped-v2\r\n"
+            } else {
+                ""
+            };
+            write!(stream,"HTTP/1.1 {status} Fixture\r\nContent-Type: {kind}\r\n{negotiated}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
             String::from_utf8(raw).unwrap()
         });
         let client = CortexClient::with_base(
@@ -745,7 +860,7 @@ mod tests {
         let request = worker.join().unwrap();
         let (head, body) = request.split_once("\r\n\r\n").unwrap();
         assert!(head.starts_with("POST /apps/cortex/v1/chats HTTP/1.1"));
-        assert!(head.to_lowercase().contains("x-cortex-tools: mapped-v1"));
+        assert!(head.to_lowercase().contains("x-cortex-tools: mapped-v2"));
         let body: Value = serde_json::from_str(body).unwrap();
         assert_eq!(
             body,
@@ -1041,7 +1156,7 @@ mod tests {
         let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(
             body,
-            json!({"device_name":"Cortex CLI","platform":std::env::consts::OS})
+            json!({"device_name":"Cortex CLI","platform":std::env::consts::OS,"phone_control":true})
         );
 
         let (client, worker) = server(
@@ -1053,6 +1168,38 @@ mod tests {
         assert!(worker.join().unwrap().starts_with(&format!(
             "DELETE /apps/cortex/v1/remote/sessions/{CHAT} HTTP/1.1"
         )));
+    }
+
+    #[test]
+    fn agent_request_requires_explicit_backend_negotiation() {
+        let (client, worker) = server_with_protocol(200, "text/event-stream", String::new(), false);
+        assert!(matches!(
+            client.send_tools_with_files(None, "inspect", &[]),
+            Err(ChatFailure::AgentProtocolUnavailable)
+        ));
+        let request = worker.join().unwrap();
+        assert!(request.to_lowercase().contains("x-cortex-tools: mapped-v2"));
+    }
+
+    #[test]
+    fn local_action_registration_requires_confirmed_non_phone_scope() {
+        let response = json!({"data":{
+            "session_id":CHAT,"device_name":"Cortex CLI","platform":"linux",
+            "last_seen_ms":123,"online":false,"phone_control":false
+        }})
+        .to_string();
+        let (client, worker) = server(201, "application/json", response);
+        let session = client.register_local_session().unwrap();
+        assert_eq!(session.phone_control, Some(false));
+        assert!(!session.online);
+        let request = worker.join().unwrap();
+        let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["phone_control"], false);
+        assert!(
+            request
+                .to_lowercase()
+                .contains("x-csrf-token: fixture-csrf")
+        );
     }
 
     #[test]

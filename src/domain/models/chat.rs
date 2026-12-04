@@ -16,11 +16,13 @@ pub enum ChatFailure {
     PartialNoteContextNonInteractive,
     NoteHasNoTypedText,
     RunningOutput,
+    AgentProtocolUnavailable,
 }
 
 impl fmt::Display for ChatFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::AgentProtocolUnavailable => f.write_str("This Cortex backend does not support the required agent protocol. No local tools will run; update the backend before retrying."),
             Self::Connection => f.write_str("Cannot contact Cortex. Check your connection."),
             Self::Unauthorized => {
                 f.write_str("Asodya refused this request. Sign in or check your account access.")

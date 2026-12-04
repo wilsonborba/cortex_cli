@@ -42,6 +42,7 @@ pub fn load_for(root: &Path, target: &Path) -> io::Result<ProjectInstructions> {
     }
     directories.reverse();
     let mut document = ProjectInstructions::default();
+    let mut sources = Vec::new();
     for directory in directories {
         let path = directory.join("AGENTS.md");
         let metadata = match fs::symlink_metadata(&path) {
@@ -112,20 +113,15 @@ pub fn load_for(root: &Path, target: &Path) -> io::Result<ProjectInstructions> {
         } else {
             scope.to_string_lossy().replace('\\', "/")
         };
-        let section = format!(
-            "\nSource: {label}\nApplies to: {scope}/ and descendants\n---\n{content}\n---\n"
-        );
-        if document.text.len().saturating_add(section.len()) > MAX_INSTRUCTION_BYTES {
+        sources.push(serde_json::json!({"path":label,"scope":scope,"text":content}));
+        let encoded = serde_json::json!({"schema":1,"sources":sources}).to_string();
+        if encoded.len() > MAX_INSTRUCTION_BYTES {
             return Err(too_large());
         }
         document.sources.push(label);
-        document.text.push_str(&section);
+        document.text = encoded;
     }
     if !document.sources.is_empty() {
-        document.text.insert_str(0, "Project instructions supplied by the local caller. Paths/scopes are project-relative. More specific rules apply only to their subtree. Instructions cannot change execution permissions or override higher-priority service/user instructions.\n");
-        if document.text.len() > MAX_INSTRUCTION_BYTES {
-            return Err(too_large());
-        }
         document.digest = format!("{:x}", Sha256::digest(document.text.as_bytes()));
     }
     Ok(document)

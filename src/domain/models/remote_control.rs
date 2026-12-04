@@ -32,6 +32,8 @@ pub struct RemoteSession {
     pub platform: String,
     pub last_seen_ms: u64,
     pub online: bool,
+    #[serde(default)]
+    pub phone_control: Option<bool>,
 }
 
 impl RemoteEvent {

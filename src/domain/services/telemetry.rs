@@ -111,6 +111,10 @@ impl Telemetry {
                 crate::domain::models::chat::ChatFailure::RunningOutput => {
                     ("running_output", "Chat already had a running output.")
                 }
+                crate::domain::models::chat::ChatFailure::AgentProtocolUnavailable => (
+                    "agent_protocol_unavailable",
+                    "Backend agent protocol is unavailable.",
+                ),
             };
             self.api.post_error(
                 &self.session,
