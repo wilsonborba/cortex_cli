@@ -352,6 +352,17 @@ impl CapturedOutput {
 
     fn render(&self, name: &str, budget: usize) -> String {
         let stored = self.head.len().saturating_add(self.tail.len());
+        if self.total_bytes == stored as u128 {
+            // Head and tail are contiguous until capture discards bytes. Decode
+            // them together so an internal buffer split cannot cut a scalar.
+            let mut complete = Vec::with_capacity(stored);
+            complete.extend_from_slice(&self.head);
+            complete.extend(self.tail.iter().copied());
+            let complete = String::from_utf8_lossy(&complete);
+            if complete.len() <= budget {
+                return complete.into_owned();
+            }
+        }
         const OMISSION_RESERVE: usize = 128;
         let raw_limit = stored
             .min(self.total_bytes.min(usize::MAX as u128) as usize)
@@ -1033,6 +1044,18 @@ mod tests {
             50_000
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn contiguous_unicode_output_survives_the_internal_buffer_split() {
+        let text = format!("{}🦊TAIL", "x".repeat(8191));
+        for split in [8191, 8192, 8193, 8194, 8195, text.len()] {
+            let mut capture = super::CapturedOutput::new(super::COMMAND_CAPTURE_BYTES);
+            capture.push(&text.as_bytes()[..split]);
+            capture.push(&text.as_bytes()[split..]);
+            let rendered = capture.render("stdout", super::COMMAND_STREAM_RESULT_BYTES);
+            assert_eq!(rendered, text, "read chunk split at {split}");
+        }
     }
 
     #[test]
