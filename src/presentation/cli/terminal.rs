@@ -8,9 +8,10 @@ use crossterm::{
         PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute, queue,
-    style::{Color, ResetColor, SetForegroundColor},
+    style::{Attribute, Color, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor},
     terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode},
 };
+use std::env;
 use std::{
     io::{self, Write},
     time::Duration,
@@ -80,7 +81,7 @@ impl Editor {
     pub fn left(&mut self) {
         self.cursor = self.text[..self.cursor]
             .grapheme_indices(true)
-            .last()
+            .next_back()
             .map(|(i, _)| i)
             .unwrap_or(0);
         self.preferred_column = None;
@@ -311,6 +312,233 @@ fn visual_positions(text: &str, width: usize) -> Vec<(usize, usize, usize)> {
     positions
 }
 
+#[derive(Clone, Copy)]
+struct ThemeColors {
+    prompt: Color,
+    chrome: Color,
+    placeholder: Color,
+    path: Color,
+    success: Color,
+    pending: Color,
+    failure: Color,
+    composer: Color,
+    user_turn: Color,
+    added: Color,
+    removed: Color,
+}
+
+fn terminal_theme() -> Option<ThemeColors> {
+    let background = env::var("COLORFGBG")
+        .ok()?
+        .rsplit(';')
+        .next()?
+        .parse::<u8>()
+        .ok()?;
+    let dark = background == 0;
+    let light = matches!(background, 7 | 15);
+    if !dark && !light {
+        return None;
+    }
+    Some(if dark {
+        ThemeColors {
+            prompt: Color::Rgb {
+                r: 148,
+                g: 148,
+                b: 158,
+            },
+            chrome: Color::Rgb {
+                r: 129,
+                g: 129,
+                b: 140,
+            },
+            placeholder: Color::Rgb {
+                r: 143,
+                g: 143,
+                b: 153,
+            },
+            path: Color::Rgb {
+                r: 137,
+                g: 180,
+                b: 250,
+            },
+            success: Color::Rgb {
+                r: 180,
+                g: 189,
+                b: 104,
+            },
+            pending: Color::Rgb {
+                r: 217,
+                g: 189,
+                b: 122,
+            },
+            failure: Color::Rgb {
+                r: 231,
+                g: 150,
+                b: 145,
+            },
+            composer: Color::Rgb {
+                r: 44,
+                g: 44,
+                b: 55,
+            },
+            user_turn: Color::Rgb {
+                r: 54,
+                g: 54,
+                b: 64,
+            },
+            added: Color::Rgb {
+                r: 34,
+                g: 58,
+                b: 43,
+            },
+            removed: Color::Rgb {
+                r: 74,
+                g: 34,
+                b: 29,
+            },
+        }
+    } else {
+        ThemeColors {
+            prompt: Color::Rgb {
+                r: 91,
+                g: 91,
+                b: 105,
+            },
+            chrome: Color::Rgb {
+                r: 96,
+                g: 99,
+                b: 112,
+            },
+            placeholder: Color::Rgb {
+                r: 105,
+                g: 108,
+                b: 120,
+            },
+            path: Color::Rgb {
+                r: 40,
+                g: 94,
+                b: 134,
+            },
+            success: Color::Rgb {
+                r: 98,
+                g: 111,
+                b: 34,
+            },
+            pending: Color::Rgb {
+                r: 121,
+                g: 85,
+                b: 14,
+            },
+            failure: Color::Rgb {
+                r: 153,
+                g: 63,
+                b: 69,
+            },
+            composer: Color::Rgb {
+                r: 233,
+                g: 233,
+                b: 239,
+            },
+            user_turn: Color::Rgb {
+                r: 232,
+                g: 232,
+                b: 237,
+            },
+            added: Color::Rgb {
+                r: 216,
+                g: 236,
+                b: 220,
+            },
+            removed: Color::Rgb {
+                r: 245,
+                g: 221,
+                b: 221,
+            },
+        }
+    })
+}
+
+fn semantic_color(
+    theme: Option<ThemeColors>,
+    color: fn(ThemeColors) -> Color,
+    fallback: Color,
+) -> Color {
+    theme.map(color).unwrap_or(fallback)
+}
+
+fn wrapped_indented(text: &str, cells: usize) -> Vec<String> {
+    let indent_len = text.chars().take_while(|c| *c == ' ').count();
+    let indent = &text[..indent_len];
+    let width = cells.saturating_sub(indent_len).max(1);
+    wrapped(&text[indent_len..], width)
+        .into_iter()
+        .map(|line| format!("{indent}{line}"))
+        .collect()
+}
+
+fn operation_outcome(entry: &crate::domain::services::chat::OperationTranscriptEntry) -> String {
+    let first = entry
+        .output
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .map(str::trim)
+        .unwrap_or("No output");
+    match entry.kind.as_str() {
+        "Read" => {
+            if first == "No lines in the requested range." {
+                return "No lines in the requested range".to_owned();
+            }
+            let count = entry
+                .output
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .count();
+            let unit = if count == 1 { "line" } else { "lines" };
+            format!("{count} {unit}")
+        }
+        "Search" => {
+            if first == "No matches found." {
+                return first.to_owned();
+            }
+            let count = entry
+                .output
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .count();
+            let unit = if count == 1 { "match" } else { "matches" };
+            format!("{count} {unit} · {}", clipped(first, 48))
+        }
+        "Command" => {
+            let exit = entry
+                .output
+                .strip_prefix("exit code: ")
+                .and_then(|rest| rest.lines().next())
+                .unwrap_or("unknown");
+            let stdout = entry
+                .output
+                .split_once("stdout:\n")
+                .map(|(_, rest)| rest.split_once("\nstderr:\n").map_or(rest, |x| x.0))
+                .unwrap_or("")
+                .lines()
+                .find(|line| !line.trim().is_empty());
+            let stderr = entry
+                .output
+                .split_once("stderr:\n")
+                .and_then(|(_, rest)| rest.lines().find(|line| !line.trim().is_empty()));
+            let mut outcome = format!("exit {exit}");
+            if let Some(line) = stdout {
+                outcome.push_str(&format!(" · stdout: {}", clipped(line, 48)));
+            }
+            if let Some(line) = stderr {
+                outcome.push_str(&format!(" · stderr: {}", clipped(line, 40)));
+            }
+            outcome
+        }
+        "File change" => format!("{} · {}", entry.status, clipped(first, 48)),
+        _ => format!("{} · {}", entry.status, clipped(first, 48)),
+    }
+}
+
 pub fn activity_lines(
     state: &ChatState,
     expanded: bool,
@@ -318,21 +546,18 @@ pub fn activity_lines(
     height: usize,
 ) -> Vec<String> {
     let mut lines = if state.complete {
-        let mut line = "Complete".to_owned();
+        let mut line = "  • Complete".to_owned();
         if let Some(total_ms) = state.total_ms {
             line.push_str(&format!(" · {:.1}s", total_ms as f64 / 1000.0));
         }
         vec![line]
     } else if let Some(time) = elapsed {
-        let mut line = format!(
-            "Working · {} · {:.1}s",
-            if state.stage.is_empty() {
-                "processing"
-            } else {
-                &state.stage
-            },
-            time.as_secs_f64()
-        );
+        let task = match state.stage.as_str() {
+            "answer" => "Answering",
+            "gather" => "Gathering",
+            _ => "Working",
+        };
+        let mut line = format!("  • {task} · {:.1}s", time.as_secs_f64());
         if let Some(expected) = state.expected_ms.filter(|n| *n > 0) {
             line.push_str(&format!(
                 "  recent average {:.1}s",
@@ -346,20 +571,45 @@ pub fn activity_lines(
     let count = height
         .saturating_sub(if lines.is_empty() { 4 } else { 5 })
         .min(8);
+    let operation_rows = state
+        .operations
+        .iter()
+        .rev()
+        .take(count.min(4))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .flat_map(|entry| operation_rows(entry, expanded))
+        .collect::<Vec<_>>();
+    lines.extend(operation_rows);
+    let visible_activity = state
+        .activity
+        .iter()
+        .filter(|entry| {
+            if state.operations.is_empty() {
+                return true;
+            }
+            if ["accept: ", "gather: ", "answer: "]
+                .iter()
+                .any(|prefix| entry.starts_with(prefix))
+            {
+                return false;
+            }
+            if entry.contains("(file.read.page)")
+                && state.operations.iter().any(|op| op.kind == "Read")
+            {
+                return false;
+            }
+            if entry.contains("(grep.search)")
+                && state.operations.iter().any(|op| op.kind == "Search")
+            {
+                return false;
+            }
+            true
+        })
+        .collect::<Vec<_>>();
     lines.extend(
-        state
-            .operations
-            .iter()
-            .rev()
-            .take(count.min(4))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .flat_map(|entry| operation_rows(entry, expanded)),
-    );
-    lines.extend(
-        state
-            .activity
+        visible_activity
             .iter()
             .rev()
             .take(count.saturating_sub(state.operations.len().min(4)))
@@ -376,12 +626,12 @@ pub fn activity_lines(
                 "Ctrl+C disconnect"
             };
             format!(
-                "Ctrl+O {}   {control}",
+                "    Ctrl+O {}   {control}",
                 if expanded { "hide details" } else { "details" }
             )
         } else {
             format!(
-                "Ctrl+O {}",
+                "    Ctrl+O {}",
                 if expanded { "hide details" } else { "details" }
             )
         });
@@ -446,41 +696,250 @@ fn operation_rows(
     entry: &crate::domain::services::chat::OperationTranscriptEntry,
     expanded: bool,
 ) -> Vec<String> {
-    let elapsed = (entry.elapsed_ms > 0)
-        .then(|| format!(" · {:.1}s", entry.elapsed_ms as f64 / 1000.0))
-        .unwrap_or_default();
-    let preview = entry
-        .output
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .map(|line| clipped(line, 46))
-        .unwrap_or_else(|| "No output".to_owned());
-    let mut rows = vec![format!(
-        "  {} {} · {}{} · {}",
-        clean(&entry.kind),
-        clean(&entry.target),
-        clean(&entry.status),
-        elapsed,
-        preview
-    )];
+    let elapsed = if entry.elapsed_ms > 0 {
+        format!(" · {:.1}s", entry.elapsed_ms as f64 / 1000.0)
+    } else {
+        String::new()
+    };
+    let verb = operation_verb(entry);
+    let mut rows = vec![format!("  • {verb} {}{elapsed}", clean(&entry.target))];
+    rows.push(format!("    └ {}", operation_outcome(entry)));
     if expanded {
         const MAX_LINES: usize = 80;
         let output = entry.output.lines().collect::<Vec<_>>();
         if output.is_empty() {
-            rows.push("    No output".to_owned());
+            rows.push("      No output".to_owned());
         } else {
             rows.extend(
                 output
                     .iter()
                     .take(MAX_LINES)
-                    .map(|line| format!("    {}", clean(line))),
+                    .map(|line| format!("      {}", clean(line))),
             );
             if output.len() > MAX_LINES {
-                rows.push("    … output truncated".to_owned());
+                rows.push("      … output truncated".to_owned());
             }
         }
     }
     rows
+}
+
+fn operation_verb(entry: &crate::domain::services::chat::OperationTranscriptEntry) -> String {
+    match (entry.kind.as_str(), entry.status.as_str()) {
+        ("File change", "Applied") => "Updated".to_owned(),
+        ("File change", _) => "Proposed".to_owned(),
+        ("Command", _) => "Ran".to_owned(),
+        ("Search", _) => "Searched".to_owned(),
+        ("Read", _) => "Read".to_owned(),
+        _ => clean(&entry.kind),
+    }
+}
+
+fn operation_header(entry: &crate::domain::services::chat::OperationTranscriptEntry) -> String {
+    let elapsed = if entry.elapsed_ms > 0 {
+        format!(" · {:.1}s", entry.elapsed_ms as f64 / 1000.0)
+    } else {
+        String::new()
+    };
+    format!(
+        "  • {} {}{elapsed}",
+        operation_verb(entry),
+        clean(&entry.target)
+    )
+}
+
+fn render_activity_line(
+    out: &mut impl Write,
+    line: &str,
+    state: &ChatState,
+    theme: Option<ThemeColors>,
+    colour: bool,
+) -> io::Result<()> {
+    let fg = |pick: fn(ThemeColors) -> Color, fallback: Color| {
+        if colour {
+            Some(semantic_color(theme, pick, fallback))
+        } else {
+            None
+        }
+    };
+    if let Some(entry) = state
+        .operations
+        .iter()
+        .find(|entry| operation_header(entry) == line)
+    {
+        let marker_color = match entry.status.as_str() {
+            "Denied" | "Not executed" | "Outcome unknown" => fg(|theme| theme.failure, Color::Red),
+            "pending" | "running" => fg(|theme| theme.pending, Color::Yellow),
+            _ => None,
+        };
+        write!(out, "  ")?;
+        if let Some(color) = marker_color {
+            queue!(out, SetForegroundColor(color))?;
+        }
+        write!(out, "•")?;
+        if colour {
+            queue!(out, ResetColor)?;
+            queue!(out, SetAttribute(Attribute::Bold))?;
+        }
+        write!(out, " {}", operation_verb(entry))?;
+        if colour {
+            queue!(out, SetAttribute(Attribute::Reset))?;
+        }
+        let target = clean(&entry.target);
+        if let Some(color) = fg(|theme| theme.path, Color::Cyan) {
+            queue!(out, SetForegroundColor(color))?;
+        }
+        write!(out, " {target}")?;
+        if colour {
+            queue!(out, ResetColor)?;
+        }
+        if entry.elapsed_ms > 0 {
+            if let Some(color) = fg(|theme| theme.chrome, Color::Reset) {
+                queue!(out, SetForegroundColor(color))?;
+            }
+            write!(out, " · {:.1}s", entry.elapsed_ms as f64 / 1000.0)?;
+            if colour {
+                queue!(out, ResetColor)?;
+            }
+        }
+        return Ok(());
+    }
+    if line.starts_with("    └ ") {
+        if let Some(color) = fg(|theme| theme.chrome, Color::Reset) {
+            queue!(out, SetForegroundColor(color))?;
+        }
+        write!(out, "    └ ")?;
+        if colour {
+            queue!(out, ResetColor)?;
+        }
+        let outcome = line.strip_prefix("    └ ").unwrap_or(line);
+        let failed_exit = outcome
+            .strip_prefix("exit ")
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|code| code.parse::<i32>().ok())
+            .is_some_and(|code| code != 0);
+        let color = if outcome.starts_with("No matches") || outcome.starts_with("No lines") {
+            fg(|theme| theme.chrome, Color::Reset)
+        } else if outcome.contains("Denied")
+            || outcome.contains("Not executed")
+            || outcome.contains("unknown")
+            || failed_exit
+        {
+            fg(|theme| theme.failure, Color::Red)
+        } else {
+            fg(|theme| theme.success, Color::Green)
+        };
+        if let Some(color) = color {
+            queue!(out, SetForegroundColor(color))?;
+        }
+        write!(out, "{outcome}")?;
+        if colour {
+            queue!(out, ResetColor)?;
+        }
+        return Ok(());
+    }
+    if line.starts_with("      + ") || line.starts_with("      - ") {
+        let added = line.starts_with("      + ");
+        if let Some(theme) = theme.filter(|_| colour) {
+            queue!(
+                out,
+                SetBackgroundColor(if added { theme.added } else { theme.removed })
+            )?;
+            queue!(
+                out,
+                SetForegroundColor(if added { theme.success } else { theme.failure })
+            )?;
+        } else if colour {
+            queue!(
+                out,
+                SetForegroundColor(if added { Color::Green } else { Color::Red })
+            )?;
+        }
+        write!(out, "{line}")?;
+        if colour {
+            queue!(out, ResetColor)?;
+        }
+        return Ok(());
+    }
+    if line.starts_with("  • Answering") || line.starts_with("  • Working") {
+        if let Some(color) = fg(|theme| theme.pending, Color::Yellow) {
+            queue!(out, SetForegroundColor(color))?;
+        }
+        write!(out, "  •")?;
+        if colour {
+            queue!(out, ResetColor)?;
+        }
+        if colour {
+            queue!(out, SetAttribute(Attribute::Bold))?;
+        }
+        write!(out, "{}", line.strip_prefix("  •").unwrap_or(line))?;
+        if colour {
+            queue!(out, SetAttribute(Attribute::Reset))?;
+        }
+        return Ok(());
+    }
+    if line.starts_with("  • Complete") {
+        if let Some(color) = fg(|theme| theme.success, Color::Green) {
+            queue!(out, SetForegroundColor(color))?;
+        }
+        write!(out, "  •")?;
+        if colour {
+            queue!(out, ResetColor)?;
+            queue!(out, SetAttribute(Attribute::Bold))?;
+        }
+        write!(out, "{}", line.strip_prefix("  •").unwrap_or(line))?;
+        if colour {
+            queue!(out, SetAttribute(Attribute::Reset))?;
+        }
+        return Ok(());
+    }
+    if line.trim_start().starts_with("Ctrl+")
+        || line.trim_start().starts_with("Enter send")
+        || line.trim_start().starts_with("Hold Space")
+    {
+        let mut is_key = true;
+        for (index, token) in line.split_inclusive(' ').enumerate() {
+            let word = token.trim();
+            if word.is_empty() {
+                write!(out, "{token}")?;
+                continue;
+            }
+            is_key = matches!(
+                word,
+                "Ctrl+O"
+                    | "Ctrl+C"
+                    | "Ctrl+D"
+                    | "Enter"
+                    | "Ctrl+J"
+                    | "Alt+Enter"
+                    | "Hold"
+                    | "Space"
+            );
+            if is_key && colour {
+                queue!(out, SetAttribute(Attribute::Bold))?;
+            } else if let Some(color) = fg(|theme| theme.chrome, Color::Reset) {
+                queue!(out, SetForegroundColor(color))?;
+            }
+            write!(out, "{token}")?;
+            if colour {
+                queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
+            }
+            let _ = index;
+        }
+        let _ = is_key;
+        return Ok(());
+    }
+    if line.starts_with("  ─") {
+        if colour {
+            queue!(out, SetAttribute(Attribute::Dim))?;
+        }
+        write!(out, "{line}")?;
+        if colour {
+            queue!(out, SetAttribute(Attribute::Reset))?;
+        }
+        return Ok(());
+    }
+    write!(out, "{line}")
 }
 
 fn activity_rows(text: &str) -> Vec<String> {
@@ -496,6 +955,9 @@ pub struct Surface {
     panel_cursor_column: u16,
     panel_line_widths: Vec<usize>,
     panel_composer_start: Option<usize>,
+    message_indent: String,
+    has_transcript_block: bool,
+    message_band: bool,
     colour: bool,
 }
 impl Surface {
@@ -509,6 +971,9 @@ impl Surface {
             panel_cursor_column: 0,
             panel_line_widths: Vec::new(),
             panel_composer_start: None,
+            message_indent: String::new(),
+            has_transcript_block: false,
+            message_band: false,
             colour,
         }
     }
@@ -535,27 +1000,188 @@ impl Surface {
     }
     pub fn text(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
         self.clear(out)?;
-        for c in text.chars() {
+        for (offset, c) in text.char_indices() {
             if c == '\t' {
-                self.text(out, &" ".repeat(8 - self.line.width() % 8))?;
+                let spaces = 8 - self.line.width() % 8;
+                for _ in 0..spaces {
+                    if self.line.is_empty() && !self.message_indent.is_empty() {
+                        write!(out, "{}", self.message_indent)?;
+                        self.line.clone_from(&self.message_indent);
+                    }
+                    write!(out, " ")?;
+                    self.line.push(' ');
+                }
                 continue;
             }
             if c == '\n' {
-                write!(out, "\r\n")?;
-                self.line.clear();
+                if self.message_band
+                    && let Some(theme) = terminal_theme()
+                {
+                    if offset + c.len_utf8() == text.len() {
+                        write!(out, "\r\n")?;
+                        self.line.clear();
+                    } else {
+                        self.begin_user_band_row(out, theme, true)?;
+                        self.line.clone_from(&self.message_indent);
+                    }
+                } else {
+                    write!(out, "\r\n")?;
+                    self.line.clear();
+                }
                 continue;
+            }
+            if self.line.is_empty() && !self.message_indent.is_empty() {
+                write!(out, "{}", self.message_indent)?;
+                self.line.clone_from(&self.message_indent);
             }
             let mut next = self.line.clone();
             next.push(c);
             if next.width() >= self.columns {
-                write!(out, "\r\n")?;
-                self.line.clear();
+                if self.message_band
+                    && let Some(theme) = terminal_theme()
+                {
+                    self.begin_user_band_row(out, theme, true)?;
+                    self.line.clone_from(&self.message_indent);
+                } else {
+                    write!(out, "\r\n{}", self.message_indent)?;
+                    self.line.clone_from(&self.message_indent);
+                }
                 next = c.to_string();
+                if !self.message_indent.is_empty() {
+                    next.insert_str(0, &self.message_indent);
+                }
             }
             write!(out, "{c}")?;
             self.line = next;
         }
+        if self.message_band && text.ends_with('\n') {
+            self.message_indent.clear();
+            queue!(out, ResetColor)?;
+            self.message_band = false;
+        }
         out.flush()
+    }
+
+    pub fn begin_user_turn(&mut self, out: &mut impl Write) -> io::Result<()> {
+        self.begin_turn(out, "›", true, false)
+    }
+
+    /// Print the durable start of a real local operation before it runs.
+    pub fn operation_start(
+        &mut self,
+        out: &mut impl Write,
+        verb: &str,
+        target: &str,
+    ) -> io::Result<()> {
+        if self.message_band {
+            queue!(out, ResetColor)?;
+            self.message_band = false;
+        }
+        self.clear(out)?;
+        write!(out, "\r\n  ")?;
+        if self.colour {
+            queue!(out, SetAttribute(Attribute::Bold))?;
+        }
+        write!(out, "• {verb}")?;
+        if self.colour {
+            queue!(out, SetAttribute(Attribute::Reset))?;
+            if let Some(theme) = terminal_theme() {
+                queue!(out, SetForegroundColor(theme.path))?;
+            } else {
+                queue!(out, SetForegroundColor(Color::Cyan))?;
+            }
+        }
+        write!(out, " {}", clean(target))?;
+        if self.colour {
+            queue!(out, ResetColor)?;
+        }
+        self.message_indent.clear();
+        self.line.clear();
+        self.has_transcript_block = true;
+        out.flush()
+    }
+
+    pub fn begin_assistant_turn(&mut self, out: &mut impl Write) -> io::Result<()> {
+        self.begin_turn(out, "•", false, false)
+    }
+
+    pub fn begin_phone_turn(&mut self, out: &mut impl Write) -> io::Result<()> {
+        self.begin_turn(out, "• Phone", false, true)
+    }
+
+    pub fn begin_child_turn(&mut self, out: &mut impl Write) -> io::Result<()> {
+        self.begin_turn(out, "• Child", false, true)
+    }
+
+    fn begin_turn(
+        &mut self,
+        out: &mut impl Write,
+        marker: &str,
+        user_band: bool,
+        labelled: bool,
+    ) -> io::Result<()> {
+        if self.message_band {
+            queue!(out, ResetColor)?;
+            self.message_band = false;
+        }
+        self.clear(out)?;
+        if self.has_transcript_block {
+            write!(out, "\r\n\r\n")?;
+        } else {
+            write!(out, "\r\n")?;
+        }
+        let theme = if self.colour { terminal_theme() } else { None };
+        if user_band && let Some(theme) = theme {
+            self.begin_user_band_row(out, theme, false)?;
+            self.message_band = true;
+        } else {
+            write!(out, "  ")?;
+        }
+        if marker == "›" && self.colour {
+            if let Some(theme) = theme {
+                queue!(out, SetForegroundColor(theme.prompt))?;
+            }
+        } else if self.colour && marker.starts_with('•') {
+            queue!(out, SetAttribute(Attribute::Bold))?;
+        }
+        write!(out, "{marker}")?;
+        if self.colour {
+            queue!(
+                out,
+                SetForegroundColor(Color::Reset),
+                SetAttribute(Attribute::Reset)
+            )?;
+            if user_band && let Some(theme) = theme {
+                queue!(out, SetBackgroundColor(theme.user_turn))?;
+            }
+        }
+        self.message_indent = "    ".to_owned();
+        if labelled {
+            write!(out, "\r\n    ")?;
+            self.line = "    ".to_owned();
+        } else {
+            write!(out, " ")?;
+            self.line = format!("{marker} ");
+            self.line.insert_str(0, "  ");
+        }
+        self.has_transcript_block = true;
+        out.flush()
+    }
+
+    fn begin_user_band_row(
+        &self,
+        out: &mut impl Write,
+        theme: ThemeColors,
+        new_line: bool,
+    ) -> io::Result<()> {
+        if new_line {
+            write!(out, "\r\n")?;
+        }
+        write!(out, "  ")?;
+        queue!(out, SetBackgroundColor(theme.user_turn))?;
+        write!(out, "{}", " ".repeat(self.columns.saturating_sub(4)))?;
+        queue!(out, MoveToColumn(2), SetBackgroundColor(theme.user_turn))?;
+        Ok(())
     }
     pub fn paint(
         &mut self,
@@ -567,14 +1193,14 @@ impl Surface {
         voice_status: Option<&str>,
     ) -> io::Result<()> {
         self.clear(out)?;
+        let theme = if self.colour { terminal_theme() } else { None };
         let mut lines = activity_lines(state, expanded, elapsed, self.height);
         if expanded && lines.len() > 2 {
             let mut details = lines[1..lines.len() - 1]
                 .iter()
-                .flat_map(|line| wrapped(line.strip_prefix("  ").unwrap_or(line), self.columns - 3))
-                .map(|line| format!("  {line}"))
+                .flat_map(|line| wrapped_indented(line, self.columns.saturating_sub(1)))
                 .collect::<Vec<_>>();
-            let maximum = self.height.saturating_sub(5).min(12);
+            let maximum = self.height.saturating_sub(5).min(100);
             if details.len() > maximum {
                 details.drain(..details.len() - maximum);
             }
@@ -585,75 +1211,154 @@ impl Surface {
             lines.push(footer);
         }
         let mut cursor: Option<(u16, u16)> = None;
+        let mut composer_band: Option<std::ops::Range<usize>> = None;
         if let Some(status) = voice_status {
-            lines.push(status.to_owned());
+            lines.push(format!("  {status}"));
         }
         if let Some(editor) = editor {
-            self.panel_composer_start = Some(lines.len());
-            let rule_width = self.columns.saturating_sub(4).min(96).max(1);
-            lines.push(format!("  {}", "─".repeat(rule_width)));
-            let max_rows = if self.height >= 18 {
-                6
-            } else if self.height >= 12 {
-                3
+            self.panel_composer_start = None;
+            let tinted = theme.is_some();
+            let spacious_empty = editor.text.is_empty() && self.height >= 18 && tinted;
+            if tinted {
+                let start = lines.len();
+                if spacious_empty {
+                    lines.push("  ".to_owned());
+                }
+                let max_rows = if self.height >= 18 {
+                    6
+                } else if self.height >= 12 {
+                    3
+                } else {
+                    1
+                };
+                let (draft, column, row) = if editor.text.is_empty() {
+                    ("› Message Cortex".to_owned(), 4, 0)
+                } else {
+                    editor_view(editor, self.columns, max_rows)
+                };
+                let draft_lines = draft.lines().collect::<Vec<_>>();
+                lines.extend(draft_lines.iter().map(|line| format!("  {line}")));
+                if spacious_empty {
+                    lines.push("  ".to_owned());
+                }
+                composer_band = Some(start..lines.len());
+                cursor = Some((column, row + start as u16 + u16::from(spacious_empty)));
             } else {
-                1
-            };
-            let (draft, column, row) = if editor.text.is_empty() {
-                ("› Message Cortex".to_owned(), 4, 0)
+                let rule_width = self.columns.saturating_sub(4).max(1);
+                lines.push(format!("  {}", "─".repeat(rule_width)));
+                let max_rows = if self.height >= 18 {
+                    6
+                } else if self.height >= 12 {
+                    3
+                } else {
+                    1
+                };
+                let (draft, column, row) = if editor.text.is_empty() {
+                    ("› Message Cortex".to_owned(), 4, 0)
+                } else {
+                    editor_view(editor, self.columns, max_rows)
+                };
+                let draft_lines = draft.lines().collect::<Vec<_>>();
+                let draft_start = lines.len();
+                lines.extend(draft_lines.iter().map(|line| format!("  {line}")));
+                cursor = Some((column, row + draft_start as u16));
+                lines.push(format!("  {}", "─".repeat(rule_width)));
+            }
+            let hint = if editor.text.contains('\n') || self.columns < 64 {
+                "    Enter send   Ctrl+J newline"
             } else {
-                editor_view(editor, self.columns, max_rows)
-            };
-            let draft_lines = draft.lines().collect::<Vec<_>>();
-            lines.extend(draft_lines.iter().map(|line| format!("  {line}")));
-            cursor = Some((column, row + lines.len() as u16 - draft_lines.len() as u16));
-            lines.push(format!("  {}", "─".repeat(rule_width)));
-            let hint = if editor.text.contains('\n') {
-                "  Enter send   Ctrl+J newline"
-            } else if self.columns < 64 {
-                "  Enter send   Ctrl+J newline"
-            } else {
-                "  Enter send   Ctrl+J newline   Hold Space dictate"
+                "    Enter send   Ctrl+J newline   Hold Space dictate"
             };
             lines.push(hint.to_owned());
         }
-        let cursor_panel_row = cursor.map(|(_, row)| row);
-        for line in &lines {
-            if self.colour && line.starts_with("  › ") {
-                write!(out, "\r\n  ")?;
-                queue!(out, SetForegroundColor(Color::Magenta))?;
-                write!(out, "›")?;
-                queue!(out, ResetColor)?;
-                write!(
-                    out,
-                    "{}",
-                    clipped(&line[5..], self.columns.saturating_sub(6))
-                )?;
+        let cursor_logical_row = cursor.map(|(_, row)| usize::from(row));
+        let mut physical_widths = Vec::new();
+        let mut rendered_rows = Vec::with_capacity(lines.len());
+        let logical_composer_start = self.panel_composer_start;
+        let mut physical_composer_start = None;
+        for (index, line) in lines.iter().enumerate() {
+            if Some(index) == logical_composer_start {
+                physical_composer_start = Some(physical_widths.len());
+            }
+            let banded = composer_band
+                .as_ref()
+                .is_some_and(|range| range.contains(&index))
+                && theme.is_some();
+            let chunks = if banded {
+                vec![line.clone()]
             } else {
-                write!(out, "\r\n{}", clipped(line, self.columns - 1))?;
+                let chunks = wrapped_indented(line, self.columns.saturating_sub(1));
+                if chunks.is_empty() {
+                    vec![String::new()]
+                } else {
+                    chunks
+                }
+            };
+            rendered_rows.push(chunks.len());
+            for chunk in chunks {
+                if banded {
+                    self.paint_composer_line(out, &chunk, theme.unwrap())?;
+                    physical_widths.push(self.columns.saturating_sub(1));
+                } else {
+                    write!(out, "\r\n")?;
+                    render_activity_line(out, &chunk, state, theme, self.colour)?;
+                    physical_widths.push(chunk.width());
+                }
             }
         }
+        let cursor_physical_row =
+            cursor_logical_row.map(|row| rendered_rows.iter().take(row).sum::<usize>());
         if let Some((column, _row)) = cursor
-            && let Some(last_row) = cursor_panel_row
+            && let Some(last_row) = cursor_physical_row
         {
-            let below = lines.len().saturating_sub(1 + usize::from(last_row));
+            let below = physical_widths.len().saturating_sub(1 + last_row);
             if below > 0 {
                 queue!(out, MoveUp(below as u16))?;
             }
             queue!(out, MoveToColumn(column))?;
-            self.panel_cursor_row = last_row;
+            self.panel_cursor_row = last_row as u16;
             self.panel_cursor_column = column;
         }
-        self.panel_rows = lines.len() as u16;
+        self.panel_rows = physical_widths.len() as u16;
+        self.panel_composer_start = physical_composer_start;
         if cursor.is_none() {
             self.panel_cursor_row = self.panel_rows.saturating_sub(1);
             self.panel_cursor_column = 0;
         }
-        self.panel_line_widths = lines
-            .iter()
-            .map(|line| clipped(line, self.columns.saturating_sub(1)).width())
-            .collect();
+        self.panel_line_widths = physical_widths;
         out.flush()
+    }
+
+    fn paint_composer_line(
+        &self,
+        out: &mut impl Write,
+        line: &str,
+        theme: ThemeColors,
+    ) -> io::Result<()> {
+        let width = self.columns.saturating_sub(5);
+        let body = line.strip_prefix("  ").unwrap_or(line);
+        let body = clipped(body, width);
+        write!(out, "\r\n  ")?;
+        queue!(out, SetBackgroundColor(theme.composer))?;
+        if body == "› Message Cortex" {
+            queue!(out, SetForegroundColor(theme.prompt))?;
+            write!(out, "› ")?;
+            queue!(out, SetForegroundColor(theme.placeholder))?;
+            write!(out, "Message Cortex")?;
+        } else if let Some(draft) = body.strip_prefix("› ") {
+            queue!(out, SetForegroundColor(theme.prompt))?;
+            write!(out, "› ")?;
+            queue!(out, SetForegroundColor(Color::Reset))?;
+            write!(out, "{draft}")?;
+        } else {
+            queue!(out, SetForegroundColor(Color::Reset))?;
+            write!(out, "{body}")?;
+        }
+        let remaining = width.saturating_sub(body.width());
+        write!(out, "{}", " ".repeat(remaining))?;
+        queue!(out, ResetColor)?;
+        write!(out, "  ")?;
+        Ok(())
     }
     pub fn resize(&mut self, out: &mut impl Write, columns: u16, height: u16) -> io::Result<()> {
         let new_columns = usize::from(columns).max(8);
@@ -685,8 +1390,24 @@ impl Surface {
 }
 
 pub fn logo(out: &mut impl Write, colour: bool) -> io::Result<()> {
+    logo_with_metadata(out, colour, None)
+}
+
+pub fn logo_with_metadata(
+    out: &mut impl Write,
+    colour: bool,
+    permissions: Option<&str>,
+) -> io::Result<()> {
     let (columns, rows) = crossterm::terminal::size().unwrap_or((80, 24));
-    crate::presentation::cli::brand::welcome(out, columns, rows, colour)
+    crate::presentation::cli::brand::welcome_with_metadata(
+        out,
+        columns,
+        rows,
+        colour,
+        permissions,
+    )?;
+    queue!(out, MoveUp(1), MoveToColumn(0))?;
+    out.flush()
 }
 
 #[cfg(test)]
@@ -744,11 +1465,38 @@ mod editor_tests {
             ..Default::default()
         };
         let collapsed = activity_lines(&state, false, Some(Duration::from_secs(2)), 24).join("\n");
-        assert!(collapsed.contains("Read example.txt · Returned · 1.2s · 1: first line"));
+        assert!(collapsed.contains("• Read example.txt · 1.2s"));
+        assert!(collapsed.contains("└ 2 lines"));
         assert!(!collapsed.contains("2: second line"));
         let expanded = activity_lines(&state, true, Some(Duration::from_secs(2)), 24).join("\n");
-        assert!(expanded.contains("Read example.txt · Returned · 1.2s · 1: first line"));
+        assert!(expanded.contains("• Read example.txt · 1.2s"));
+        assert!(expanded.contains("└ 2 lines"));
         assert!(expanded.contains("1: first line"));
         assert!(expanded.contains("2: second line"));
+    }
+
+    #[test]
+    fn explicit_turn_markers_keep_user_text_literal_and_stream_chunking_stable() {
+        let mut user = Surface::new(42, 16, false);
+        let mut user_output = Vec::new();
+        user.begin_user_turn(&mut user_output).unwrap();
+        user.text(&mut user_output, "\nCortex\n is literal user content\n")
+            .unwrap();
+        let user_output = String::from_utf8(user_output).unwrap();
+        assert!(user_output.contains("  ›"));
+        assert!(user_output.contains("Cortex"));
+        assert_eq!(user_output.matches("  •").count(), 0);
+
+        let mut whole = Surface::new(42, 16, false);
+        let mut whole_output = Vec::new();
+        whole.begin_assistant_turn(&mut whole_output).unwrap();
+        whole.text(&mut whole_output, "one\nsecond").unwrap();
+
+        let mut streamed = Surface::new(42, 16, false);
+        let mut streamed_output = Vec::new();
+        streamed.begin_assistant_turn(&mut streamed_output).unwrap();
+        streamed.text(&mut streamed_output, "one\n").unwrap();
+        streamed.text(&mut streamed_output, "second").unwrap();
+        assert_eq!(streamed_output, whole_output);
     }
 }

@@ -12,7 +12,9 @@
 //! path. Pixel protocols need emulator-specific verification before adoption.
 
 use crate::core::settings;
+use crate::core::terminal_text::clean;
 use std::io::{self, Write};
+use unicode_width::UnicodeWidthStr;
 
 const TRUECOLOR: &str = include_str!("../../../assets/asodya-logo-32x16-truecolor.ansi");
 const INDEXED: &str = include_str!("../../../assets/asodya-logo-32x16-256.ansi");
@@ -44,6 +46,16 @@ fn logo_mode(columns: u16, height: u16, colour: bool, term: &str, colorterm: &st
 /// The caller supplies the existing color preference, including NO_COLOR. No
 /// graphics-protocol query consumes keys from the controller's event reader.
 pub fn welcome(out: &mut impl Write, columns: u16, height: u16, colour: bool) -> io::Result<()> {
+    welcome_with_metadata(out, columns, height, colour, None)
+}
+
+pub fn welcome_with_metadata(
+    out: &mut impl Write,
+    columns: u16,
+    height: u16,
+    colour: bool,
+    permissions: Option<&str>,
+) -> io::Result<()> {
     let mode = logo_mode(
         columns,
         height,
@@ -51,10 +63,16 @@ pub fn welcome(out: &mut impl Write, columns: u16, height: u16, colour: bool) ->
         &std::env::var("TERM").unwrap_or_default(),
         &std::env::var("COLORTERM").unwrap_or_default(),
     );
-    render(out, columns, height, mode)
+    render(out, columns, height, mode, permissions)
 }
 
-fn render(out: &mut impl Write, columns: u16, height: u16, mode: LogoMode) -> io::Result<()> {
+fn render(
+    out: &mut impl Write,
+    columns: u16,
+    height: u16,
+    mode: LogoMode,
+    permissions: Option<&str>,
+) -> io::Result<()> {
     match mode {
         LogoMode::Text => {
             let name = format!("{} {}", settings::APP_NAME, settings::VERSION);
@@ -76,8 +94,20 @@ fn render(out: &mut impl Write, columns: u16, height: u16, mode: LogoMode) -> io
                 write!(out, "\r  {pixels}\x1b[0m")?;
                 if row == middle {
                     write!(out, "  \x1b[1m{}\x1b[0m", settings::APP_NAME)?;
+                    write!(out, " \x1b[2mv{}\x1b[0m", settings::VERSION)?;
                 } else if row == middle + 1 {
-                    write!(out, "  v{}", settings::VERSION)?;
+                    write!(out, "  ")?;
+                    write_metadata(out, columns, 2 + pixels.width() + 2, &current_directory())?;
+                } else if row == middle + 2
+                    && let Some(permissions) = permissions
+                {
+                    write!(out, "  ")?;
+                    write_metadata(
+                        out,
+                        columns,
+                        2 + pixels.width() + 2,
+                        &format!("Permissions  {permissions}"),
+                    )?;
                 }
                 write!(out, "\r\n")?;
             }
@@ -85,6 +115,51 @@ fn render(out: &mut impl Write, columns: u16, height: u16, mode: LogoMode) -> io
         }
     }
     out.flush()
+}
+
+fn write_metadata(
+    out: &mut impl Write,
+    columns: u16,
+    start_column: usize,
+    value: &str,
+) -> io::Result<()> {
+    let available = usize::from(columns).saturating_sub(start_column + 1);
+    let value = clipped_cells(&clean(value), available);
+    if !value.is_empty() {
+        write!(out, "\x1b[2m{value}\x1b[0m")?;
+    }
+    Ok(())
+}
+
+fn clipped_cells(text: &str, cells: usize) -> String {
+    let mut output = String::new();
+    for character in text.chars() {
+        let mut next = output.clone();
+        next.push(character);
+        if next.width() > cells {
+            break;
+        }
+        output = next;
+    }
+    output
+}
+
+fn current_directory() -> String {
+    let Ok(directory) = std::env::current_dir() else {
+        return String::new();
+    };
+    let path = directory.to_string_lossy();
+    if let Ok(home) = std::env::var("HOME") {
+        if path == home {
+            return "~".to_owned();
+        }
+        if let Some(suffix) = path.strip_prefix(&home)
+            && (suffix.starts_with('/') || suffix.is_empty())
+        {
+            return format!("~{suffix}");
+        }
+    }
+    path.into_owned()
 }
 
 #[cfg(test)]
@@ -164,7 +239,7 @@ mod tests {
     fn rendered_identity_is_compact_and_plain_mode_has_no_escape_sequences() {
         for mode in [LogoMode::Text, LogoMode::Truecolor, LogoMode::Indexed] {
             let mut output = Vec::new();
-            render(&mut output, 80, 24, mode).unwrap();
+            render(&mut output, 80, 24, mode, None).unwrap();
             let text = String::from_utf8(output).unwrap();
             assert_eq!(text.matches(settings::APP_NAME).count(), 1);
             assert!(strip_sgr(&text).lines().all(|line| line.width() < 80));
@@ -175,14 +250,14 @@ mod tests {
             }
         }
         let mut output = Vec::new();
-        render(&mut output, 4, 8, LogoMode::Text).unwrap();
+        render(&mut output, 4, 8, LogoMode::Text, None).unwrap();
         assert!(
             strip_sgr(&String::from_utf8(output).unwrap())
                 .lines()
                 .all(|line| line.width() < 4)
         );
         let mut output = Vec::new();
-        render(&mut output, 120, 40, LogoMode::Truecolor).unwrap();
+        render(&mut output, 120, 40, LogoMode::Truecolor, None).unwrap();
         assert_eq!(String::from_utf8(output).unwrap().lines().count(), 21);
     }
 }

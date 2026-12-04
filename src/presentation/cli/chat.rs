@@ -2662,8 +2662,7 @@ fn interactive<G: ChatApi + 'static>(
     let _raw = RawTerminal::enter(out)?;
     let reports_key_releases = _raw.reports_key_releases();
     let colour = std::env::var_os("NO_COLOR").is_none();
-    terminal::logo(out, colour)?;
-    writeln!(out, "Permissions: {}", mode.label())?;
+    terminal::logo_with_metadata(out, colour, Some(mode.label()))?;
     if mode == ExecutionMode::Full {
         writeln!(
             out,
@@ -2680,13 +2679,15 @@ fn interactive<G: ChatApi + 'static>(
         .flatten();
     if let Some(page) = history {
         for input in page.inputs.iter().rev() {
-            surface.text(out, &format!("\nYou\n{}\n", clean(&input.text)))?;
+            surface.begin_user_turn(out)?;
+            surface.text(out, &format!("{}\n", clean(&input.text)))?;
             for output in page
                 .outputs
                 .iter()
                 .filter(|o| o.input_id == input.input_id && o.status != "running")
             {
-                surface.text(out, &format!("\nCortex\n{}\n", clean(&output.text)))?;
+                surface.begin_assistant_turn(out)?;
+                surface.text(out, &format!("{}\n", clean(&output.text)))?;
             }
         }
     }
@@ -2845,7 +2846,7 @@ fn interactive<G: ChatApi + 'static>(
                     {
                         if event.name == "token" {
                             if !child_answer_started {
-                                surface.text(out, "\nChild\n")?;
+                                surface.begin_child_turn(out)?;
                                 child_answer_started = true;
                             }
                             surface.text(out, &clean(event.data["text"].as_str().unwrap_or("")))?;
@@ -2854,10 +2855,7 @@ fn interactive<G: ChatApi + 'static>(
                             && child_state.tool_request.is_some()
                             && child_state.replay_through.is_none()
                         {
-                            if !child_answer_started {
-                                surface.text(out, "\nChild\n")?;
-                                child_answer_started = true;
-                            }
+                            child_answer_started = false;
                             let action_session = action_session_for(
                                 remote.as_ref(),
                                 &mut local_actions,
@@ -3069,7 +3067,7 @@ fn interactive<G: ChatApi + 'static>(
                             }
                             if event.name == "token" {
                                 if !assistant_started {
-                                    surface.text(out, "\nCortex\n")?;
+                                    surface.begin_assistant_turn(out)?;
                                     assistant_started = true;
                                 }
                                 surface.text(
@@ -3081,10 +3079,7 @@ fn interactive<G: ChatApi + 'static>(
                                 && state.tool_request.is_some()
                                 && state.replay_through.is_none()
                             {
-                                if !assistant_started {
-                                    surface.text(out, "\nCortex\n")?;
-                                    assistant_started = true;
-                                }
+                                assistant_started = false;
                                 let dispatched_request = state.tool_request.clone();
                                 let action_session = action_session_for(
                                     remote.as_ref(),
@@ -3280,7 +3275,8 @@ fn interactive<G: ChatApi + 'static>(
             && Instant::now() >= remote_commands.retry_at
             && let Some((prompt, file_ids)) = remote_commands.prompts.pop_front()
         {
-            surface.text(out, &format!("\nPhone\n{}\n", clean(&prompt)))?;
+            surface.begin_phone_turn(out)?;
+            surface.text(out, &format!("{}\n", clean(&prompt)))?;
             state = ChatState {
                 chat_id: chat.clone(),
                 ..Default::default()
@@ -3606,7 +3602,8 @@ fn interactive<G: ChatApi + 'static>(
                         };
                         editor.take();
                         pending_context_files = None;
-                        surface.text(out, &format!("\nYou\n{}\n", clean(&text)))?;
+                        surface.begin_user_turn(out)?;
+                        surface.text(out, &format!("{}\n", clean(&text)))?;
                         assistant_started = false;
                         state = ChatState {
                             chat_id: chat.clone(),
