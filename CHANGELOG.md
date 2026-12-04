@@ -1,10 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.0
 
 ### Documentation
-- Document public installer command
-- Clarify installer platform readiness
 - Document owner Mac verification without hosted CI
 - Clarify public macOS build instructions
 - Merge bootstrap review corrections
@@ -16,6 +14,9 @@
 - Record reviewed subagent workflow
 - Update selected-note omissions changelog
 - Record reviewed selected note context (#7)
+- Document public installer command
+- Clarify installer platform readiness
+- Record reviewed package and installer changes
 
 
 ### Features
@@ -42,7 +43,6 @@
 
 
 ### Fixes
-- Normalize release archive ownership
 - Discard invalid successful handoffs before session storage
 - Keep narrow terminal activity details readable
 - Correlate streamed results with the selected conversation
@@ -65,6 +65,7 @@
 - Bind turn events to confirmed child turns
 - Disclose omitted selected-note blocks
 - Emit terminal when turn stream never starts
+- Normalize release archive ownership
 
 
 ### Maintenance
@@ -73,6 +74,9 @@
 - Merge Cortex CLI bootstrap
 - Refresh sign-in formatting and changelog
 - Update selected notes changelog
+- Record remote turn lifecycle review
+- Integrate native CLI release artifacts (#8)
+- Integrate reviewed CLI v0.1.0
 
 
 ### Tests
@@ -84,6 +88,13 @@
 - Verify first remote approval decision wins
 - Cover local cancellation and transcript privacy
 - Cover parent error with live child tracker
+
+
+### ci
+- Package native release artifacts on version tags
+- Assemble verified cross-platform release candidate
+- Build candidate artifacts on feature branch pushes
+- Gate release packaging on installer fixtures
 
 
 ### merge
