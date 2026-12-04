@@ -170,6 +170,9 @@ fn execute_approved_action_at_deadline(
     root: &Path,
     deadline: Instant,
 ) -> Result<String, ToolError> {
+    if Instant::now() >= deadline {
+        return Err(ToolError::ActionTimedOut);
+    }
     match (request.name, preimage) {
         (ToolName::ReplaceFileContent, ActionPreimage::File { path, digest }) => {
             let args: ReplaceActionArgs = serde_json::from_value(request.arguments.clone())
@@ -205,6 +208,9 @@ fn execute_approved_action_at_deadline(
             }
             if cancelled.load(Ordering::Acquire) {
                 return Err(ToolError::ActionCancelled);
+            }
+            if Instant::now() >= deadline {
+                return Err(ToolError::ActionTimedOut);
             }
             file.seek(SeekFrom::Start(0))
                 .map_err(|_| ToolError::ActionOutcomeUnknown)?;
@@ -843,6 +849,37 @@ mod tests {
         sync::atomic::AtomicBool,
         time::{Instant, SystemTime, UNIX_EPOCH},
     };
+
+    #[test]
+    fn expired_server_deadline_prevents_file_truncation() {
+        let root =
+            std::env::temp_dir().join(format!("cortex-file-deadline-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("target.txt"), "original contents").unwrap();
+        let request = ToolRequest::from_event(&json!({
+            "call_id":"30000000-0000-4000-8000-000000000003",
+            "name":"replace_file_content",
+            "arguments":{"path":"target.txt","find":"original","replace":"changed"}
+        }))
+        .unwrap();
+        let preimage = prepare_action_at(&request, &root).unwrap();
+        let deadline = Instant::now() - std::time::Duration::from_millis(1);
+        assert_eq!(
+            execute_approved_action_at_deadline(
+                &request,
+                &preimage,
+                &AtomicBool::new(false),
+                &root,
+                deadline,
+            ),
+            Err(ToolError::ActionTimedOut)
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("target.txt")).unwrap(),
+            "original contents"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn expired_server_deadline_prevents_command_spawn() {

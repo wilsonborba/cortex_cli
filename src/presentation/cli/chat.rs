@@ -1782,9 +1782,13 @@ fn defer_for_new_target_instructions(
     request: &crate::domain::models::tools::ToolRequest,
     cwd: &std::path::Path,
 ) -> Result<bool, ChatFailure> {
-    let Some(root) = state.workspace_root.as_deref() else {
+    if !state.workspace_context_required {
         return Ok(false);
-    };
+    }
+    let root = state
+        .workspace_root
+        .as_deref()
+        .ok_or(ChatFailure::InvalidInput)?;
     let execution_root = cwd.canonicalize().map_err(|_| ChatFailure::InvalidInput)?;
     if !execution_root.starts_with(root) {
         return Err(ChatFailure::InvalidInput);
@@ -1839,10 +1843,11 @@ fn defer_for_new_target_instructions(
     }
     let instructions = crate::domain::services::workspace::load_for_targets(root, &targets)
         .map_err(|_| ChatFailure::InvalidInput)?;
-    if instructions.digest == state.workspace_instructions.digest {
+    if instructions.digest == state.workspace_instructions.digest && state.workspace_context_known {
         return Ok(false);
     }
     if instructions.text.is_empty() {
+        state.workspace_context_known = true;
         return Ok(false);
     }
     let uploaded = api.upload_temporary_text("project-instructions.json", &instructions.text)?;
@@ -1864,6 +1869,7 @@ fn defer_for_new_target_instructions(
     }
     state.workspace_context_file_id = Some(uploaded);
     state.workspace_instructions = instructions;
+    state.workspace_context_known = true;
     Ok(true)
 }
 
@@ -3027,6 +3033,25 @@ fn interactive<G: ChatApi + 'static>(
         awaiting_replay_boundary: running.is_some(),
         ..Default::default()
     };
+    if running.is_some() {
+        state.workspace_context_required = true;
+        match prepare_workspace_context_for_turn(api.as_ref()) {
+            Ok(prepared) => {
+                state.workspace_root = Some(prepared.root);
+                state.workspace_instructions = prepared.instructions;
+                state.workspace_context_file_id = prepared.file_id;
+                // A restarted CLI cannot infer what the backend already accepted.
+                // The first live scoped call must bind the current local snapshot.
+                state.workspace_context_known = false;
+            }
+            Err(error) => {
+                surface.text(
+                    out,
+                    &format!("\nProject instructions could not be prepared; tool actions stay paused: {error}\n"),
+                )?;
+            }
+        }
+    }
     let mut active_remote_turn = remote_publisher
         .as_ref()
         .map(|_| RemoteTurnContext::new(running.as_deref()));
@@ -3177,6 +3202,8 @@ fn interactive<G: ChatApi + 'static>(
                         workspace_root: state.workspace_root.clone(),
                         workspace_instructions: state.workspace_instructions.clone(),
                         workspace_context_file_id: state.workspace_context_file_id.clone(),
+                        workspace_context_required: state.workspace_context_required,
+                        workspace_context_known: state.workspace_context_known,
                         ..Default::default()
                     });
                 }
@@ -3693,6 +3720,8 @@ fn interactive<G: ChatApi + 'static>(
             state.workspace_root = Some(prepared_context.root.clone());
             state.workspace_instructions = prepared_context.instructions.clone();
             state.workspace_context_file_id = prepared_context.file_id.clone();
+            state.workspace_context_required = true;
+            state.workspace_context_known = true;
             receiver = Some(begin_agent_turn(
                 api.clone(),
                 chat.clone(),
@@ -4009,6 +4038,8 @@ fn interactive<G: ChatApi + 'static>(
                             workspace_root: Some(prepared_context.root.clone()),
                             workspace_instructions: prepared_context.instructions.clone(),
                             workspace_context_file_id: prepared_context.file_id.clone(),
+                            workspace_context_required: true,
+                            workspace_context_known: true,
                             ..Default::default()
                         };
                         cleaner = TerminalText::default();
@@ -4246,6 +4277,8 @@ mod tests {
             workspace_root: Some(root.clone()),
             workspace_instructions: crate::domain::services::workspace::load_for(&root, &root)
                 .unwrap(),
+            workspace_context_required: true,
+            workspace_context_known: true,
             ..Default::default()
         };
         assert!(defer_for_new_target_instructions(&api, &mut state, &request, &root).unwrap());
@@ -4293,6 +4326,142 @@ mod tests {
             retained_sources,
             ["src/nested/AGENTS.md", "tests/AGENTS.md"]
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn context_acceptance_retires_old_call_before_fresh_call() {
+        let root = std::env::temp_dir().join(format!(
+            "cortex-context-resume-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("src/nested")).unwrap();
+        std::fs::write(root.join("src/nested/AGENTS.md"), "Read nested guidance.").unwrap();
+        std::fs::write(root.join("src/nested/file.rs"), "fixture").unwrap();
+        let api = PolicyFixture::default();
+        let mut state = ChatState {
+            chat_id: Some("10000000-0000-4000-8000-000000000001".into()),
+            output_id: Some("20000000-0000-4000-8000-000000000002".into()),
+            workspace_root: Some(root.clone()),
+            workspace_instructions: crate::domain::services::workspace::load_for(&root, &root)
+                .unwrap(),
+            workspace_context_required: true,
+            workspace_context_known: true,
+            ..Default::default()
+        };
+        let first = StreamEvent {
+            id: Some(1),
+            name: "tool_call".into(),
+            message: "Tool requested".into(),
+            data: json!({
+                "call_id":"30000000-0000-4000-8000-000000000003",
+                "name":"view_file",
+                "arguments":{"path":"src/nested/file.rs"}
+            }),
+        };
+        assert!(state.apply(&first).unwrap());
+        let request = state.tool_request.take().unwrap();
+        assert!(defer_for_new_target_instructions(&api, &mut state, &request, &root).unwrap());
+        assert!(api.results.lock().unwrap().is_empty());
+        let accepted = StreamEvent {
+            id: Some(2),
+            name: "tool_context_accepted".into(),
+            message: "Workspace context accepted; tool deferred".into(),
+            data: json!({
+                "protocol_version":1,
+                "session_id":"10000000-0000-4000-8000-000000000001",
+                "output_id":"20000000-0000-4000-8000-000000000002",
+                "call_id":request.call_id,
+                "name":"view_file",
+                "action_digest":request.action_digest(),
+                "context_digest":"a".repeat(64)
+            }),
+        };
+        assert!(state.apply(&accepted).unwrap());
+        assert!(state.active_tool.is_none());
+        assert!(state.tool_request.is_none());
+        assert_eq!(state.accepted_context_calls.len(), 1);
+        let fresh = StreamEvent {
+            id: Some(3),
+            name: "tool_call".into(),
+            message: "Tool requested".into(),
+            data: json!({
+                "call_id":"30000000-0000-4000-8000-000000000031",
+                "name":"view_file",
+                "arguments":{"path":"src/nested/file.rs"}
+            }),
+        };
+        assert!(state.apply(&fresh).unwrap());
+        assert_eq!(
+            state
+                .tool_request
+                .as_ref()
+                .map(|request| request.call_id.as_str()),
+            Some("30000000-0000-4000-8000-000000000031")
+        );
+        assert_eq!(api.context_requests.lock().unwrap().len(), 1);
+        assert!(api.results.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cold_resume_binds_current_workspace_before_same_scope_tool_result() {
+        let root = std::env::temp_dir().join(format!(
+            "cortex-context-cold-resume-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "Current root guidance.").unwrap();
+        std::fs::write(root.join("file.rs"), "fixture").unwrap();
+        let api = PolicyFixture::default();
+        let mut state = ChatState {
+            chat_id: Some("10000000-0000-4000-8000-000000000001".into()),
+            output_id: Some("20000000-0000-4000-8000-000000000002".into()),
+            awaiting_replay_boundary: true,
+            workspace_root: Some(root.clone()),
+            workspace_instructions: crate::domain::services::workspace::load_for(&root, &root)
+                .unwrap(),
+            workspace_context_required: true,
+            workspace_context_known: false,
+            ..Default::default()
+        };
+        let boundary = StreamEvent {
+            id: None,
+            name: "replay_boundary".into(),
+            message: "Replay boundary".into(),
+            data: json!({
+                "protocol_version":1,
+                "session_id":"10000000-0000-4000-8000-000000000001",
+                "output_id":"20000000-0000-4000-8000-000000000002",
+                "replay_through":0
+            }),
+        };
+        assert!(state.apply(&boundary).unwrap());
+        let fresh = StreamEvent {
+            id: Some(1),
+            name: "tool_call".into(),
+            message: "Tool requested".into(),
+            data: json!({
+                "call_id":"30000000-0000-4000-8000-000000000003",
+                "name":"view_file",
+                "arguments":{"path":"file.rs"}
+            }),
+        };
+        assert!(state.apply(&fresh).unwrap());
+        let request = state.tool_request.take().unwrap();
+        assert!(defer_for_new_target_instructions(&api, &mut state, &request, &root).unwrap());
+        assert!(state.workspace_context_known);
+        assert!(api.results.lock().unwrap().is_empty());
+        assert_eq!(api.context_requests.lock().unwrap().len(), 1);
         std::fs::remove_dir_all(root).unwrap();
     }
 

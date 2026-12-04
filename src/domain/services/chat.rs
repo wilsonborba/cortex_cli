@@ -301,6 +301,9 @@ pub struct ChatState {
     pub workspace_root: Option<std::path::PathBuf>,
     pub workspace_instructions: crate::domain::models::workspace::ProjectInstructions,
     pub workspace_context_file_id: Option<String>,
+    pub workspace_context_required: bool,
+    pub workspace_context_known: bool,
+    pub accepted_context_calls: Vec<(String, ToolName, String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -310,6 +313,13 @@ pub struct OperationTranscriptEntry {
     pub status: String,
     pub elapsed_ms: u64,
     pub output: String,
+}
+
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 impl ChatState {
@@ -421,6 +431,66 @@ impl ChatState {
                     self.pending_delegation = None;
                     self.child_id = None;
                     self.child_call_id = None;
+                }
+            }
+            "tool_context_accepted" => {
+                let call = event.data["call_id"]
+                    .as_str()
+                    .filter(|id| valid_id(id))
+                    .ok_or(ChatFailure::InvalidResponse)?
+                    .to_ascii_lowercase();
+                let name: ToolName = serde_json::from_value(event.data["name"].clone())
+                    .map_err(|_| ChatFailure::InvalidResponse)?;
+                let action_digest = event.data["action_digest"]
+                    .as_str()
+                    .filter(|digest| valid_sha256(digest))
+                    .ok_or(ChatFailure::InvalidResponse)?;
+                let context_digest = event.data["context_digest"]
+                    .as_str()
+                    .filter(|digest| valid_sha256(digest))
+                    .ok_or(ChatFailure::InvalidResponse)?;
+                if event.data["protocol_version"] != 1
+                    || event.data.as_object().map(|o| o.len()) != Some(7)
+                {
+                    return Err(ChatFailure::InvalidResponse);
+                }
+                self.identify(&event.data)?;
+                if actionable {
+                    if let Some((_, previous_name, previous_action, previous_context)) = self
+                        .accepted_context_calls
+                        .iter()
+                        .find(|(id, _, _, _)| id == &call)
+                    {
+                        if *previous_name != name
+                            || previous_action != action_digest
+                            || previous_context != context_digest
+                        {
+                            return Err(ChatFailure::InvalidResponse);
+                        }
+                        return Ok(self.advance_cursor(event.id));
+                    }
+                    let active = self
+                        .active_tool
+                        .as_ref()
+                        .ok_or(ChatFailure::InvalidResponse)?;
+                    if active.call_id != call
+                        || active.name != name
+                        || active.action_digest() != action_digest
+                        || self.pending_action.is_some()
+                        || self.accepted_context_calls.len() >= 1024
+                    {
+                        return Err(ChatFailure::InvalidResponse);
+                    }
+                    self.accepted_context_calls.push((
+                        call,
+                        name,
+                        action_digest.to_owned(),
+                        context_digest.to_owned(),
+                    ));
+                    self.active_tool = None;
+                    self.execution_waiting = false;
+                    self.tool_request = None;
+                    self.push_activity("Workspace context refreshed; tool call deferred".into());
                 }
             }
             "stage" => {
