@@ -1,5 +1,6 @@
 //! Command syntax only. Never echo unknown arguments, which can contain secrets.
 
+use crate::domain::models::execution::ExecutionMode;
 use crate::domain::models::provider::Provider;
 use std::ffi::OsString;
 
@@ -30,6 +31,7 @@ pub struct ChatOptions {
     pub note_ids: Vec<String>,
     pub provider: Option<Provider>,
     pub model: Option<String>,
+    pub execution_mode: ExecutionMode,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -62,9 +64,29 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, ParseE
         }
     }
     let mut options = ChatOptions::default();
+    let mut execution_mode_given = false;
     let mut args = values.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--dangerously-skip-permissions" => {
+                if execution_mode_given {
+                    return Err(ParseError);
+                }
+                execution_mode_given = true;
+                options.execution_mode = ExecutionMode::Full;
+            }
+            "--permissions" => {
+                if execution_mode_given {
+                    return Err(ParseError);
+                }
+                execution_mode_given = true;
+                options.execution_mode = match args.next().map(String::as_str) {
+                    Some("read-only") => ExecutionMode::ReadOnly,
+                    Some("ask") => ExecutionMode::Supervised,
+                    Some("project") => ExecutionMode::Project,
+                    _ => return Err(ParseError),
+                };
+            }
             "--print" | "-p" => {
                 if options.prompt.is_some() {
                     return Err(ParseError);
@@ -129,7 +151,12 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, ParseE
             _ => return Err(ParseError),
         }
     }
-    if options.provider.is_some() && !options.note_ids.is_empty() {
+    if execution_mode_given && options.prompt.is_some() {
+        // Print mode intentionally has no local tool executor. Do not accept a
+        // policy which that path cannot enforce or act upon.
+        return Err(ParseError);
+    }
+    if options.provider.is_some() && (!options.note_ids.is_empty() || execution_mode_given) {
         return Err(ParseError);
     }
     if (options.remote_control && options.prompt.is_some())
@@ -154,5 +181,63 @@ fn parse_provider(values: &[String]) -> Result<Command, ParseError> {
         ))),
         [action] if action == "list" => Ok(Command::Provider(ProviderCommand::List)),
         _ => Err(ParseError),
+    }
+}
+
+#[cfg(test)]
+mod execution_policy_tests {
+    use super::*;
+
+    fn parsed(values: &[&str]) -> Result<Command, ParseError> {
+        parse(values.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn execution_authority_is_an_explicit_exclusive_launch_choice() {
+        for (args, expected) in [
+            (vec![], ExecutionMode::Supervised),
+            (vec!["--permissions", "read-only"], ExecutionMode::ReadOnly),
+            (vec!["--permissions", "ask"], ExecutionMode::Supervised),
+            (vec!["--permissions", "project"], ExecutionMode::Project),
+            (vec!["--dangerously-skip-permissions"], ExecutionMode::Full),
+        ] {
+            let Command::Chat(options) = parsed(&args).unwrap() else {
+                panic!("Execution policy belongs to the Cortex chat session");
+            };
+            assert_eq!(options.execution_mode, expected);
+        }
+        for args in [
+            vec![
+                "--dangerously-skip-permissions",
+                "--permissions",
+                "read-only",
+            ],
+            vec!["--permissions", "ask", "--dangerously-skip-permissions"],
+            vec![
+                "--dangerously-skip-permissions",
+                "--dangerously-skip-permissions",
+            ],
+            vec!["--permissions", "project", "--permissions", "ask"],
+            vec!["--permissions"],
+            vec!["--permissions", "full"],
+            vec!["-p", "sample", "--permissions", "read-only"],
+            vec!["-p", "sample", "--permissions", "project"],
+            vec!["-p", "sample", "--dangerously-skip-permissions"],
+        ] {
+            assert!(parsed(&args).is_err());
+        }
+    }
+
+    #[test]
+    fn provider_print_compatibility_does_not_inherit_local_execution_authority() {
+        let args = ["-p", "sample", "--provider", "openai", "--model", "sample"];
+        assert!(parsed(&args).is_ok());
+        let mut with_policy = args.to_vec();
+        with_policy.push("--dangerously-skip-permissions");
+        assert!(parsed(&with_policy).is_err());
+        let error = parsed(&["--permissions", "private-unrecognized-value"])
+            .err()
+            .unwrap();
+        assert!(!error.message().contains("private-unrecognized-value"));
     }
 }
