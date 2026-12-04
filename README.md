@@ -49,16 +49,26 @@ scripts/package-release.sh --version 0.1.0 --target x86_64-unknown-linux-gnu \
 
 Run once per target in the same staging directory after reviewing the output.
 The package script writes a one-file archive and appends its SHA-256 entry to
-`SHA256SUMS`; release upload and tagging remain owner-controlled.
+`SHA256SUMS`; release upload and tagging remain owner-controlled. A stable
+version tag matching `Cargo.toml` runs the native build matrix. A manual
+workflow run builds the selected ref using its `Cargo.toml` version, so candidate
+assets can be checked before making a release tag. After all four native builds
+pass, the workflow uploads a `cortex-release-v<version>` artifact containing the
+four versioned archives and one complete `SHA256SUMS` file. Per-target build
+artifacts are also retained for 14 days. The workflow does not publish a GitHub
+Release.
 
 The installer is usable only after an owner-authorized release publishes the
 matching archive and `SHA256SUMS` file. It does not edit shell configuration or
-sign in to Asodya. Linux may need the system D-Bus runtime for Secret Service.
+sign in to Asodya. Linux release binaries use the system D-Bus and ALSA runtime
+libraries. A Secret Service session with an unlocked keyring is needed to keep
+credentials between runs; microphone capture uses the system ALSA audio device.
 
 Linux builds also need the D-Bus and ALSA development packages plus `pkg-config`.
 Debian and Ubuntu provide these as `libdbus-1-dev`, `libasound2-dev` and
-`pkg-config`. macOS uses the OS Keychain and CoreAudio. The HTTP and app-context
-adapters use Rust cryptography.
+`pkg-config`. macOS uses the system Keychain for credentials and CoreAudio for
+microphone capture. Voice transcription downloads a local model on first use.
+The HTTP and app-context adapters use Rust cryptography.
 
 ## Sign in
 
