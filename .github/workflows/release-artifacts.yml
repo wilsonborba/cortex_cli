@@ -4,13 +4,46 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  resolve-version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          package_version="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)"
+          if [[ ! "$package_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Cargo.toml must declare a stable X.Y.Z package version." >&2
+            exit 1
+          fi
+          if [[ "$EVENT_NAME" == push ]]; then
+            if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Expected a stable vX.Y.Z tag, got: $RELEASE_TAG" >&2
+              exit 1
+            fi
+            tag_version="${RELEASE_TAG#v}"
+            if [[ "$tag_version" != "$package_version" ]]; then
+              echo "Tag version $tag_version does not match Cargo.toml $package_version" >&2
+              exit 1
+            fi
+          fi
+          echo "version=$package_version" >> "$GITHUB_OUTPUT"
+
   build:
     name: ${{ matrix.target }}
+    needs: resolve-version
     strategy:
       fail-fast: false
       matrix:
@@ -26,22 +59,6 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
-
-      - name: Check stable version tag
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Expected a stable vX.Y.Z tag, got: $RELEASE_TAG" >&2
-            exit 1
-          fi
-          version="${RELEASE_TAG#v}"
-          package_version="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)"
-          if [[ "$version" != "$package_version" ]]; then
-            echo "Tag version $version does not match Cargo.toml $package_version" >&2
-            exit 1
-          fi
-          echo "VERSION=$version" >> "$GITHUB_ENV"
 
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
@@ -65,7 +82,7 @@ jobs:
           staging="$RUNNER_TEMP/cortex-release"
           mkdir -p "$staging"
           scripts/package-release.sh \
-            --version "$VERSION" \
+            --version '${{ needs.resolve-version.outputs.version }}' \
             --target "$RELEASE_TARGET" \
             --binary target/release/cortex \
             --output-dir "$staging"
@@ -74,6 +91,54 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: cortex-${{ matrix.target }}
+          path: ${{ runner.temp }}/cortex-release/*
+          if-no-files-found: error
+          retention-days: 14
+
+  assemble-release:
+    needs: [resolve-version, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all native artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cortex-*
+          path: ${{ runner.temp }}/cortex-release-input
+          merge-multiple: false
+
+      - name: Assemble and verify complete release bundle
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          input="$RUNNER_TEMP/cortex-release-input"
+          output="$RUNNER_TEMP/cortex-release"
+          mkdir -p "$output"
+          : > "$output/SHA256SUMS"
+          for target in \
+            x86_64-unknown-linux-gnu \
+            aarch64-unknown-linux-gnu \
+            x86_64-apple-darwin \
+            aarch64-apple-darwin; do
+            artifact="$input/cortex-$target"
+            archive="cortex-v${VERSION}-${target}.tar.gz"
+            checksums="$artifact/SHA256SUMS"
+            [[ -f "$artifact/$archive" && -f "$checksums" ]]
+            mapfile -t entries < "$checksums"
+            [[ "${#entries[@]}" -eq 1 ]]
+            read -r digest name extra <<< "${entries[0]}"
+            [[ "$digest" =~ ^[[:xdigit:]]{64}$ ]]
+            [[ "$name" == "$archive" && -z "${extra:-}" ]]
+            cp "$artifact/$archive" "$output/$archive"
+            printf '%s  %s\n' "$digest" "$name" >> "$output/SHA256SUMS"
+          done
+          [[ "$(wc -l < "$output/SHA256SUMS")" -eq 4 ]]
+          (cd "$output" && sha256sum --check SHA256SUMS)
+
+      - name: Upload complete release candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: cortex-release-v${{ needs.resolve-version.outputs.version }}
           path: ${{ runner.temp }}/cortex-release/*
           if-no-files-found: error
           retention-days: 14
