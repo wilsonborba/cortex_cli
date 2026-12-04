@@ -1,7 +1,7 @@
 use std::{
     collections::VecDeque,
     fs,
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::atomic::{AtomicBool, Ordering},
@@ -159,15 +159,26 @@ fn execute_approved_action_at(
             if cancelled.load(Ordering::Acquire) || resolve(root, &args.path)? != *path {
                 return Err(ToolError::ActionCancelled);
             }
-            let current = read_regular_file_to_string(path, 1024 * 1024)?;
-            if digest_bytes(current.as_bytes()) != *digest {
+            let mut file = open_regular_file(path, true)?;
+            let metadata = file.metadata().map_err(|_| ToolError::ReadFailed)?;
+            if metadata.len() > 1024 * 1024 {
+                return Err(ToolError::ResultTooLarge);
+            }
+            let mut current = String::with_capacity(metadata.len() as usize);
+            (&mut file)
+                .take(1024 * 1024 + 1)
+                .read_to_string(&mut current)
+                .map_err(|_| ToolError::ReadFailed)?;
+            if current.len() > 1024 * 1024 || digest_bytes(current.as_bytes()) != *digest {
                 return Err(ToolError::ReadFailed);
             }
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(path)
-                .map_err(|_| ToolError::ReadFailed)?;
+            if cancelled.load(Ordering::Acquire) {
+                return Err(ToolError::ActionCancelled);
+            }
+            file.seek(SeekFrom::Start(0))
+                .map_err(|_| ToolError::ActionOutcomeUnknown)?;
+            file.set_len(0)
+                .map_err(|_| ToolError::ActionOutcomeUnknown)?;
             file.write_all(changed.as_bytes())
                 .map_err(|_| ToolError::ActionOutcomeUnknown)?;
             Ok("File change applied.".into())
@@ -307,9 +318,9 @@ impl CapturedOutput {
     fn new(limit: usize) -> Self {
         Self {
             head: Vec::with_capacity(limit / 2),
-            tail: VecDeque::with_capacity(limit - limit / 2),
+            tail: VecDeque::with_capacity(limit - limit / 2 + 3),
             head_limit: limit / 2,
-            tail_limit: limit - limit / 2,
+            tail_limit: limit - limit / 2 + 3,
             total_bytes: 0,
         }
     }
@@ -360,7 +371,10 @@ impl CapturedOutput {
     }
 
     fn render_selection(&self, name: &str, raw_limit: usize) -> String {
-        let (head, tail) = self.selected_parts(raw_limit);
+        let (head, context, tail) = self.selected_parts(raw_limit);
+        let head_has_following_bytes =
+            self.head.len() > head.len() || self.total_bytes > self.head.len() as u128;
+        let (head, tail) = trim_partial_utf8_edges(head, &context, &tail, head_has_following_bytes);
         let shown_bytes = head.len().saturating_add(tail.len());
         let omitted = self.total_bytes.saturating_sub(shown_bytes as u128);
         let mut output = String::new();
@@ -377,23 +391,106 @@ impl CapturedOutput {
         output
     }
 
-    fn selected_parts(&self, raw_limit: usize) -> (&[u8], Vec<u8>) {
+    fn selected_parts(&self, raw_limit: usize) -> (&[u8], Vec<u8>, Vec<u8>) {
         let stored = self.head.len().saturating_add(self.tail.len());
         if raw_limit >= stored {
-            return (&self.head, self.tail.iter().copied().collect());
+            let all_tail: Vec<_> = self.tail.iter().copied().collect();
+            if self.total_bytes > stored as u128 && all_tail.len() > 3 {
+                return (&self.head, all_tail[..3].to_vec(), all_tail[3..].to_vec());
+            }
+            return (&self.head, Vec::new(), all_tail);
         }
         if self.tail.is_empty() {
-            return (&self.head[..raw_limit.min(self.head.len())], Vec::new());
+            let end = self.head.len();
+            let tail_count = raw_limit / 2;
+            let head_count = raw_limit.saturating_sub(tail_count).min(end);
+            let tail_start = end.saturating_sub(tail_count);
+            let context_start = tail_start.saturating_sub(3);
+            return (
+                &self.head[..head_count],
+                self.head[context_start..tail_start].to_vec(),
+                self.head[tail_start..].to_vec(),
+            );
         }
-        let desired_tail = raw_limit / 2;
-        let tail_count = desired_tail.min(self.tail.len());
+        let tail_count = (raw_limit / 2).min(self.tail.len());
         let head_count = raw_limit.saturating_sub(tail_count).min(self.head.len());
         let tail_start = self.tail.len().saturating_sub(tail_count);
+        let context_start = tail_start.saturating_sub(3);
         (
             &self.head[..head_count],
+            self.tail
+                .iter()
+                .skip(context_start)
+                .take(tail_start - context_start)
+                .copied()
+                .collect(),
             self.tail.iter().skip(tail_start).copied().collect(),
         )
     }
+}
+
+fn trim_partial_utf8_edges<'a>(
+    head: &'a [u8],
+    tail_context: &[u8],
+    tail: &'a [u8],
+    head_has_following_bytes: bool,
+) -> (&'a [u8], Vec<u8>) {
+    let head_end = if head_has_following_bytes {
+        incomplete_utf8_suffix_start(head).unwrap_or(head.len())
+    } else {
+        head.len()
+    };
+    let tail_start = partial_scalar_bytes_at_join(tail_context, tail);
+    (&head[..head_end], tail[tail_start..].to_vec())
+}
+
+fn partial_scalar_bytes_at_join(context: &[u8], tail: &[u8]) -> usize {
+    let Some(start) = incomplete_utf8_suffix_start(context) else {
+        return 0;
+    };
+    let prefix = &context[start..];
+    let Some(needed) = utf8_scalar_width(prefix[0]).checked_sub(prefix.len()) else {
+        return 0;
+    };
+    if needed == 0
+        || needed > tail.len()
+        || !tail[..needed]
+            .iter()
+            .all(|byte| (0x80..=0xbf).contains(byte))
+    {
+        return 0;
+    }
+    let mut scalar = prefix.to_vec();
+    scalar.extend_from_slice(&tail[..needed]);
+    if std::str::from_utf8(&scalar).is_ok() {
+        needed
+    } else {
+        0
+    }
+}
+
+fn utf8_scalar_width(lead: u8) -> usize {
+    match lead {
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => 0,
+    }
+}
+
+fn incomplete_utf8_suffix_start(bytes: &[u8]) -> Option<usize> {
+    for start in bytes.len().saturating_sub(3)..bytes.len() {
+        if !matches!(bytes[start], 0xc2..=0xf4) {
+            continue;
+        }
+        if let Err(error) = std::str::from_utf8(&bytes[start..])
+            && error.valid_up_to() == 0
+            && error.error_len().is_none()
+        {
+            return Some(start);
+        }
+    }
+    None
 }
 
 fn command_exit_description(status: &ExitStatus) -> String {
@@ -527,23 +624,8 @@ fn resolve(root: &Path, path: &str) -> Result<PathBuf, ToolError> {
 }
 
 fn read_regular_file_to_string(path: &Path, max_bytes: u64) -> Result<String, ToolError> {
-    let path_metadata = fs::symlink_metadata(path).map_err(|_| ToolError::ReadFailed)?;
-    if !path_metadata.file_type().is_file() {
-        return Err(ToolError::ReadFailed);
-    }
-
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOFOLLOW);
-    }
-    let file = options.open(path).map_err(|_| ToolError::ReadFailed)?;
+    let file = open_regular_file(path, false)?;
     let metadata = file.metadata().map_err(|_| ToolError::ReadFailed)?;
-    if !metadata.file_type().is_file() {
-        return Err(ToolError::ReadFailed);
-    }
     if metadata.len() > max_bytes {
         return Err(ToolError::ResultTooLarge);
     }
@@ -555,6 +637,27 @@ fn read_regular_file_to_string(path: &Path, max_bytes: u64) -> Result<String, To
         return Err(ToolError::ResultTooLarge);
     }
     Ok(content)
+}
+
+fn open_regular_file(path: &Path, write: bool) -> Result<fs::File, ToolError> {
+    let path_metadata = fs::symlink_metadata(path).map_err(|_| ToolError::ReadFailed)?;
+    if !path_metadata.file_type().is_file() {
+        return Err(ToolError::ReadFailed);
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(write);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOFOLLOW);
+    }
+    let file = options.open(path).map_err(|_| ToolError::ReadFailed)?;
+    let metadata = file.metadata().map_err(|_| ToolError::ReadFailed)?;
+    if !metadata.file_type().is_file() {
+        return Err(ToolError::ReadFailed);
+    }
+    Ok(file)
 }
 
 fn view_file(root: &Path, args: &ViewFileArgs) -> Result<String, ToolError> {
@@ -942,6 +1045,34 @@ mod tests {
         assert!(rendered.is_char_boundary(rendered.len()));
         assert!(rendered.contains("🦊"));
 
+        let mut incomplete_at_eof = super::CapturedOutput::new(super::COMMAND_CAPTURE_BYTES);
+        incomplete_at_eof.push(b"prefix \xf0\x9f");
+        let rendered = incomplete_at_eof.render("stdout", super::COMMAND_STREAM_RESULT_BYTES);
+        assert!(rendered.ends_with('�'));
+        assert!(!rendered.contains("bytes omitted from stdout"));
+
+        let shifted_unicode = format!("x{}", "🦊".repeat(12_000));
+        let mut mixed = vec![0xff];
+        mixed.extend_from_slice(shifted_unicode.as_bytes());
+        let mut capture = super::CapturedOutput::new(super::COMMAND_CAPTURE_BYTES);
+        capture.push(&mixed);
+        let rendered = capture.render("stdout", super::COMMAND_STREAM_RESULT_BYTES);
+        assert!(rendered.len() <= super::COMMAND_STREAM_RESULT_BYTES);
+        let (head, rest) = rendered.split_once("\n...[").unwrap();
+        let (marker, tail) = rest.split_once("]...\n").unwrap();
+        assert_eq!(tail.matches('�').count(), 0);
+        assert_eq!(rendered.matches('�').count(), head.matches('�').count());
+        let omitted: u128 = marker
+            .split_once(" bytes omitted from stdout")
+            .unwrap()
+            .0
+            .parse()
+            .unwrap();
+        assert_eq!(
+            head.len() as u128 + tail.len() as u128 + omitted,
+            mixed.len() as u128 + 2
+        );
+
         let invalid = vec![0xff; 12_000];
         let mut capture = super::CapturedOutput::new(super::COMMAND_CAPTURE_BYTES);
         capture.push(&invalid);
@@ -951,6 +1082,29 @@ mod tests {
         assert_eq!(
             rendered.matches('�').count() as u128 + omitted_bytes(&rendered, "stdout"),
             invalid.len() as u128
+        );
+
+        let mut short_invalid = vec![0xff; 6_000];
+        short_invalid.extend_from_slice("🦊".repeat(3_000).as_bytes());
+        short_invalid.extend_from_slice(b"\nLATE-DIAGNOSTIC\n");
+        let mut capture = super::CapturedOutput::new(super::COMMAND_CAPTURE_BYTES);
+        capture.push(&short_invalid);
+        let rendered = capture.render("stderr", super::COMMAND_STREAM_RESULT_BYTES);
+        assert!(rendered.len() <= super::COMMAND_STREAM_RESULT_BYTES);
+        assert!(rendered.contains("LATE-DIAGNOSTIC"));
+        let (head, rest) = rendered.split_once("\n...[").unwrap();
+        let (marker, tail) = rest.split_once("]...\n").unwrap();
+        assert_eq!(tail.matches('�').count(), 0);
+        assert_eq!(rendered.matches('�').count(), head.matches('�').count());
+        let omitted: u128 = marker
+            .split_once(" bytes omitted from stderr")
+            .unwrap()
+            .0
+            .parse()
+            .unwrap();
+        assert_eq!(
+            head.len() as u128 + tail.len() as u128 + omitted,
+            short_invalid.len() as u128 + 2 * head.matches('�').count() as u128
         );
     }
 
