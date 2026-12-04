@@ -130,6 +130,55 @@ pub fn load_for(root: &Path, target: &Path) -> io::Result<ProjectInstructions> {
     Ok(document)
 }
 
+/// Merge only explicit target ancestries. Sibling directories are never scanned.
+/// Shared ancestors appear once and the aggregate envelope retains the same cap.
+pub fn load_for_targets(root: &Path, targets: &[PathBuf]) -> io::Result<ProjectInstructions> {
+    let mut by_path = std::collections::BTreeMap::new();
+    for target in targets {
+        let document = load_for(root, target)?;
+        if document.text.is_empty() {
+            continue;
+        }
+        let envelope: serde_json::Value = serde_json::from_str(&document.text)
+            .map_err(|_| io::Error::other("Instruction envelope could not be read"))?;
+        for source in envelope["sources"].as_array().unwrap() {
+            let path = source["path"].as_str().unwrap().to_owned();
+            if let Some(previous) = by_path.insert(path, source.clone())
+                && previous != *source
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Instruction source changed while collecting target rules",
+                ));
+            }
+        }
+    }
+    if by_path.is_empty() {
+        return Ok(ProjectInstructions::default());
+    }
+    let mut ordered = by_path.into_iter().collect::<Vec<_>>();
+    ordered.sort_by(|(left, _), (right, _)| {
+        left.matches('/')
+            .count()
+            .cmp(&right.matches('/').count())
+            .then_with(|| left.cmp(right))
+    });
+    let sources = ordered.iter().map(|(path, _)| path.clone()).collect();
+    let entries = ordered
+        .into_iter()
+        .map(|(_, source)| source)
+        .collect::<Vec<_>>();
+    let text = serde_json::json!({"schema":1,"sources":entries}).to_string();
+    if text.len() > MAX_INSTRUCTION_BYTES {
+        return Err(too_large());
+    }
+    Ok(ProjectInstructions {
+        sources,
+        digest: format!("{:x}", Sha256::digest(text.as_bytes())),
+        text,
+    })
+}
+
 fn too_large() -> io::Error {
     // Never silently truncate rules and claim that they were loaded.
     io::Error::new(
@@ -196,6 +245,63 @@ mod tests {
         .unwrap();
         assert_eq!(
             load_for(&fixture.0, &fixture.0).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn explicit_target_rules_share_ancestors_without_collecting_other_branches() {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        for directory in ["src/nested", "tests", "unrelated"] {
+            fs::create_dir_all(root.join(directory)).unwrap();
+        }
+        for (path, content) in [
+            ("AGENTS.md", "Root"),
+            ("src/AGENTS.md", "Source"),
+            ("src/nested/AGENTS.md", "Nested source"),
+            ("tests/AGENTS.md", "Tests"),
+            ("unrelated/AGENTS.md", "DO_NOT_COLLECT"),
+        ] {
+            fs::write(root.join(path), content).unwrap();
+        }
+        let targets = [
+            root.join("tests"),
+            root.join("src/nested"),
+            root.join("src"),
+        ];
+        let document = load_for_targets(root, &targets).unwrap();
+        assert_eq!(
+            document.sources,
+            [
+                "AGENTS.md",
+                "src/AGENTS.md",
+                "tests/AGENTS.md",
+                "src/nested/AGENTS.md"
+            ]
+        );
+        assert!(!document.text.contains("DO_NOT_COLLECT"));
+        let reversed =
+            load_for_targets(root, &targets.into_iter().rev().collect::<Vec<_>>()).unwrap();
+        assert_eq!(document, reversed);
+    }
+
+    #[test]
+    fn aggregate_rules_cannot_bypass_the_cap_with_separate_targets() {
+        let fixture = Fixture::new();
+        for directory in ["a", "b"] {
+            fs::create_dir(fixture.0.join(directory)).unwrap();
+            fs::write(
+                fixture.0.join(directory).join("AGENTS.md"),
+                "x".repeat(4200),
+            )
+            .unwrap();
+        }
+        let targets = [fixture.0.join("a"), fixture.0.join("b")];
+        assert!(load_for(&fixture.0, &targets[0]).is_ok());
+        assert!(load_for(&fixture.0, &targets[1]).is_ok());
+        assert_eq!(
+            load_for_targets(&fixture.0, &targets).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
     }
