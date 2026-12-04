@@ -687,6 +687,7 @@ struct ActionWorker {
     cancel: Option<Arc<AtomicBool>>,
     result: Option<mpsc::Receiver<Result<String, crate::domain::services::tools::ToolError>>>,
     thread: Option<JoinHandle<()>>,
+    progress_thread: Option<JoinHandle<()>>,
     retry_at: Instant,
     cancel_command: Option<u64>,
     owned_action_id: Option<String>,
@@ -694,6 +695,8 @@ struct ActionWorker {
     owned_approval: Option<bool>,
     action_started: Option<Instant>,
     result_elapsed: Option<Duration>,
+    progress_stop: Option<Arc<AtomicBool>>,
+    progress_failed: Option<Arc<AtomicBool>>,
 }
 
 impl Default for ActionWorker {
@@ -702,6 +705,7 @@ impl Default for ActionWorker {
             cancel: None,
             result: None,
             thread: None,
+            progress_thread: None,
             retry_at: Instant::now(),
             cancel_command: None,
             owned_action_id: None,
@@ -709,6 +713,8 @@ impl Default for ActionWorker {
             owned_approval: None,
             action_started: None,
             result_elapsed: None,
+            progress_stop: None,
+            progress_failed: None,
         }
     }
 }
@@ -720,6 +726,13 @@ impl ActionWorker {
         preimage: crate::domain::services::tools::ActionPreimage,
         action_id: String,
         approved: bool,
+        deadline: Instant,
+        progress: Option<(
+            Arc<dyn ChatApi>,
+            String,
+            String,
+            crate::domain::models::tools::ToolRequest,
+        )>,
     ) {
         self.cancel();
         self.join();
@@ -727,17 +740,52 @@ impl ActionWorker {
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
         let (sender, receiver) = mpsc::channel();
+        let progress_stop = Arc::new(AtomicBool::new(false));
+        let progress_failed = Arc::new(AtomicBool::new(false));
+        let heartbeat_stop = progress_stop.clone();
+        let heartbeat_failed = progress_failed.clone();
+        let heartbeat_cancel = cancel.clone();
+        let heartbeat = progress.map(|(api, chat, output, request)| {
+            thread::spawn(move || {
+                while !heartbeat_stop.load(Ordering::Acquire) {
+                    for _ in 0..20 {
+                        if heartbeat_stop.load(Ordering::Acquire) {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(500));
+                    }
+                    if heartbeat_stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    match api.report_tool_progress(&chat, &output, &request) {
+                        Ok(receipt) if receipt.state == "running" && receipt.remaining_ms > 0 => {}
+                        _ => {
+                            heartbeat_failed.store(true, Ordering::Release);
+                            heartbeat_cancel.store(true, Ordering::Release);
+                            return;
+                        }
+                    }
+                }
+            })
+        });
         let handle = thread::spawn(move || {
-            let result = crate::domain::services::tools::execute_approved_action(
+            let result = crate::domain::services::tools::execute_approved_action_with_deadline(
                 &request,
                 &preimage,
                 &worker_cancel,
+                deadline,
             );
             let _ = sender.send(result);
         });
         self.cancel = Some(cancel);
         self.result = Some(receiver);
         self.thread = Some(handle);
+        if let Some(heartbeat) = heartbeat {
+            // Join the progress loop during the same bounded worker cleanup.
+            self.progress_thread = Some(heartbeat);
+        }
+        self.progress_stop = Some(progress_stop);
+        self.progress_failed = Some(progress_failed);
         self.retry_at = Instant::now();
         self.owned_action_id = Some(action_id);
         self.owned_call_id = Some(owned_call_id);
@@ -755,6 +803,9 @@ impl ActionWorker {
     fn cancel(&self) {
         if let Some(cancel) = &self.cancel {
             cancel.store(true, Ordering::Release);
+        }
+        if let Some(stop) = &self.progress_stop {
+            stop.store(true, Ordering::Release);
         }
     }
 
@@ -779,7 +830,13 @@ impl ActionWorker {
     }
 
     fn join(&mut self) {
+        if let Some(stop) = &self.progress_stop {
+            stop.store(true, Ordering::Release);
+        }
         if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.progress_thread.take() {
             let _ = handle.join();
         }
     }
@@ -1099,23 +1156,37 @@ struct AgentInput {
     workspace_context_file_id: Option<String>,
 }
 
-fn workspace_context_for_turn(api: &dyn ChatApi) -> Result<Option<String>, ChatFailure> {
+struct PreparedWorkspaceContext {
+    file_id: Option<String>,
+    root: std::path::PathBuf,
+    instructions: crate::domain::models::workspace::ProjectInstructions,
+}
+
+fn prepare_workspace_context_for_turn(
+    api: &dyn ChatApi,
+) -> Result<PreparedWorkspaceContext, ChatFailure> {
     let cwd = std::env::current_dir().map_err(|_| ChatFailure::InvalidInput)?;
     let root = crate::domain::services::workspace::project_root(&cwd)
         .map_err(|_| ChatFailure::InvalidInput)?;
-    let document = crate::domain::services::workspace::load_for(&root, &cwd)
+    let instructions = crate::domain::services::workspace::load_for(&root, &cwd)
         .map_err(|_| ChatFailure::InvalidInput)?;
-    if document.text.is_empty() {
-        return Ok(None);
-    }
-    // Instructions are temporary caller-owned context for this accepted turn,
-    // not permanent chat attachments. Refresh before the POST; never retry an
-    // ambiguous chat POST merely to replace an expired context identity.
-    let id = api.upload_temporary_text("project-instructions.json", &document.text)?;
-    if !valid_id(&id) {
-        return Err(ChatFailure::InvalidResponse);
-    }
-    Ok(Some(id))
+    let file_id = if instructions.text.is_empty() {
+        None
+    } else {
+        // Instructions are temporary caller-owned context for this accepted turn,
+        // not permanent chat attachments. Refresh before the POST; never retry an
+        // ambiguous chat POST merely to replace an expired context identity.
+        let id = api.upload_temporary_text("project-instructions.json", &instructions.text)?;
+        if !valid_id(&id) {
+            return Err(ChatFailure::InvalidResponse);
+        }
+        Some(id)
+    };
+    Ok(PreparedWorkspaceContext {
+        file_id,
+        root,
+        instructions,
+    })
 }
 
 fn spawn_turn<G: ChatApi + 'static>(
@@ -1705,6 +1776,97 @@ fn begin_bound_child_tracker<G: ChatApi + 'static>(
     }
 }
 
+fn defer_for_new_target_instructions(
+    api: &dyn ChatApi,
+    state: &mut ChatState,
+    request: &crate::domain::models::tools::ToolRequest,
+    cwd: &std::path::Path,
+) -> Result<bool, ChatFailure> {
+    let Some(root) = state.workspace_root.as_deref() else {
+        return Ok(false);
+    };
+    let execution_root = cwd.canonicalize().map_err(|_| ChatFailure::InvalidInput)?;
+    if !execution_root.starts_with(root) {
+        return Err(ChatFailure::InvalidInput);
+    }
+    // Only structured tool targets are considered. Command argv and subagent
+    // prose are deliberately not interpreted as file paths.
+    let mut targets = vec![execution_root.clone()];
+    // Retain prior validated target scopes so each accepted snapshot extends
+    // the caller's current instruction set instead of replacing sibling rules.
+    for source in &state.workspace_instructions.sources {
+        targets.push(root.join(source));
+    }
+    let add_target =
+        |raw: &str, targets: &mut Vec<std::path::PathBuf>| -> Result<(), ChatFailure> {
+            let path = std::path::PathBuf::from(raw);
+            let path = if path.is_absolute() {
+                path
+            } else {
+                execution_root.join(path)
+            };
+            let path = path.canonicalize().map_err(|_| ChatFailure::InvalidInput)?;
+            if path.starts_with(root) {
+                targets.push(path);
+            }
+            Ok(())
+        };
+    match request.name {
+        ToolName::ViewFile | ToolName::ReplaceFileContent => {
+            let raw = request.arguments["path"]
+                .as_str()
+                .ok_or(ChatFailure::InvalidResponse)?;
+            add_target(raw, &mut targets)?;
+        }
+        ToolName::GrepSearch => {
+            let paths = request.arguments["paths"]
+                .as_array()
+                .ok_or(ChatFailure::InvalidResponse)?;
+            for path in paths {
+                add_target(
+                    path.as_str().ok_or(ChatFailure::InvalidResponse)?,
+                    &mut targets,
+                )?;
+            }
+        }
+        ToolName::RunCommand => {
+            let raw = request.arguments["cwd"]
+                .as_str()
+                .ok_or(ChatFailure::InvalidResponse)?;
+            add_target(raw, &mut targets)?;
+        }
+        ToolName::InvokeSubagent => {}
+    }
+    let instructions = crate::domain::services::workspace::load_for_targets(root, &targets)
+        .map_err(|_| ChatFailure::InvalidInput)?;
+    if instructions.digest == state.workspace_instructions.digest {
+        return Ok(false);
+    }
+    if instructions.text.is_empty() {
+        return Ok(false);
+    }
+    let uploaded = api.upload_temporary_text("project-instructions.json", &instructions.text)?;
+    if !valid_id(&uploaded) {
+        return Err(ChatFailure::InvalidResponse);
+    }
+    let (chat, output) = match (state.chat_id.clone(), state.output_id.clone()) {
+        (Some(chat), Some(output)) => (chat, output),
+        _ => return Err(ChatFailure::InvalidResponse),
+    };
+    let receipt = api.require_workspace_context(&chat, &output, request, &uploaded)?;
+    if receipt.session_id != chat
+        || receipt.output_id != output
+        || receipt.call_id != request.call_id
+        || receipt.disposition != "context_required"
+        || receipt.action_digest != request.action_digest()
+    {
+        return Err(ChatFailure::InvalidResponse);
+    }
+    state.workspace_context_file_id = Some(uploaded);
+    state.workspace_instructions = instructions;
+    Ok(true)
+}
+
 fn submit_tool_call(
     api: &dyn ChatApi,
     state: &mut ChatState,
@@ -1717,7 +1879,7 @@ fn submit_tool_call(
         .tool_request
         .take()
         .ok_or(ChatFailure::InvalidResponse)?;
-    let (chat, output) = match (state.chat_id.as_deref(), state.output_id.as_deref()) {
+    let (chat, output) = match (state.chat_id.clone(), state.output_id.clone()) {
         (Some(chat), Some(output)) => (chat, output),
         _ => return Err(ChatFailure::InvalidResponse),
     };
@@ -1731,8 +1893,14 @@ fn submit_tool_call(
     {
         return Err(ChatFailure::ExecutionOutcomeUncertain);
     }
-    let root = std::env::current_dir().map_err(|_| ChatFailure::InvalidInput)?;
-    let decision = crate::domain::services::execution::facts_for_request(&request, &root)
+    let cwd = std::env::current_dir().map_err(|_| ChatFailure::InvalidInput)?;
+    if defer_for_new_target_instructions(api, state, &request, &cwd)? {
+        return Ok(Some(
+            "Tool call deferred: updated project instructions were loaded; the action was not executed.".into(),
+        ));
+    }
+    let execution_root = std::env::current_dir().map_err(|_| ChatFailure::InvalidInput)?;
+    let decision = crate::domain::services::execution::facts_for_request(&request, &execution_root)
         .map(|facts| crate::domain::services::execution::decide(mode, facts));
     if decision.as_ref().is_err() || matches!(decision, Ok(ExecutionDecision::Deny)) {
         let observation = if decision.is_err() {
@@ -1741,8 +1909,8 @@ fn submit_tool_call(
             "Not executed: this session's read-only permission mode denies the operation."
         };
         api.submit_tool_result(
-            chat,
-            output,
+            &chat,
+            &output,
             &ToolResult {
                 call_id: request.call_id.clone(),
                 name: request.name,
@@ -1768,7 +1936,8 @@ fn submit_tool_call(
         && request.name == ToolName::InvokeSubagent
         && let Some(remote_session) = remote_session
     {
-        let child_id = api.register_bound_child(remote_session, chat, output, &request.call_id)?;
+        let child_id =
+            api.register_bound_child(remote_session, &chat, &output, &request.call_id)?;
         state.child_id = Some(child_id);
         state.child_call_id = Some(request.call_id);
         return Ok(None);
@@ -1788,7 +1957,7 @@ fn submit_tool_call(
             ToolName::ReplaceFileContent | ToolName::RunCommand => {
                 if let Some(remote_session) = remote_session {
                     let receipt = api
-                        .create_output_action(remote_session, chat, output, &request)
+                        .create_output_action(remote_session, &chat, &output, &request)
                         .map_err(|_| ChatFailure::ExecutionOutcomeUncertain)?;
                     if !receipt.matches(&request) || receipt.status != "pending" {
                         return Err(ChatFailure::ExecutionOutcomeUncertain);
@@ -1800,8 +1969,8 @@ fn submit_tool_call(
                             let denied = api
                                 .answer_output_action(
                                     remote_session,
-                                    chat,
-                                    output,
+                                    &chat,
+                                    &output,
                                     &receipt.action_id,
                                     false,
                                 )
@@ -1810,8 +1979,8 @@ fn submit_tool_call(
                                 return Err(ChatFailure::ExecutionOutcomeUncertain);
                             }
                             api.submit_tool_result(
-                                chat,
-                                output,
+                                &chat,
+                                &output,
                                 &ToolResult {
                                     call_id: request.call_id.clone(),
                                     name: request.name,
@@ -1852,8 +2021,8 @@ fn submit_tool_call(
         return Err(ChatFailure::InvalidResponse);
     }
     api.submit_tool_result(
-        chat,
-        output,
+        &chat,
+        &output,
         &ToolResult {
             call_id: request.call_id.clone(),
             name: request.name,
@@ -2299,11 +2468,36 @@ fn answer_pending_action(
         if let Some(action) = state.pending_action.as_mut() {
             action.receipt = claimed;
         }
+        let progress_started = Instant::now();
+        let progress_api = api.clone_for_progress();
+        let (deadline, progress) = if let Some(progress_api) = progress_api {
+            let progress_receipt =
+                progress_api.report_tool_progress(&chat, &output, &pending.request)?;
+            if progress_receipt.state != "running" {
+                return Err(ChatFailure::InvalidResponse);
+            }
+            let deadline = progress_started
+                .checked_add(Duration::from_millis(progress_receipt.remaining_ms))
+                .ok_or(ChatFailure::InvalidResponse)?;
+            (
+                deadline,
+                Some((
+                    progress_api,
+                    chat.clone(),
+                    output.clone(),
+                    pending.request.clone(),
+                )),
+            )
+        } else {
+            (Instant::now() + Duration::from_secs(30), None)
+        };
         worker.start(
             pending.request.clone(),
             pending.preimage.clone(),
             pending.receipt.action_id.clone(),
             true,
+            deadline,
+            progress,
         );
         return Ok(());
     } else {
@@ -2370,6 +2564,18 @@ fn poll_action_worker(
             Ok(result) => {
                 if let Some(action) = state.pending_action.as_mut() {
                     action.completed_result = Some(result);
+                }
+            }
+            Err(crate::domain::services::tools::ToolError::ActionCancelled)
+                if worker
+                    .progress_failed
+                    .as_ref()
+                    .is_some_and(|failed| failed.load(Ordering::Acquire)) =>
+            {
+                if let Some(action) = state.pending_action.as_mut() {
+                    action.completed_result = Some(
+                        "Tool progress confirmation failed while the action was running; it may have partial effects and will not be rerun.".into(),
+                    );
                 }
             }
             Err(crate::domain::services::tools::ToolError::ActionCancelled) => {
@@ -2968,6 +3174,9 @@ fn interactive<G: ChatApi + 'static>(
                         output_id: Some(output),
                         awaiting_replay_boundary: true,
                         replay_effects_owned: true,
+                        workspace_root: state.workspace_root.clone(),
+                        workspace_instructions: state.workspace_instructions.clone(),
+                        workspace_context_file_id: state.workspace_context_file_id.clone(),
                         ..Default::default()
                     });
                 }
@@ -3469,8 +3678,8 @@ fn interactive<G: ChatApi + 'static>(
                 .map(|_| RemoteTurnContext::new(None));
             cleaner = TerminalText::default();
             started = Some(Instant::now());
-            let workspace_context_file_id = match workspace_context_for_turn(api.as_ref()) {
-                Ok(id) => id,
+            let prepared_context = match prepare_workspace_context_for_turn(api.as_ref()) {
+                Ok(context) => context,
                 Err(error) => {
                     surface.text(out, &format!("\nPhone prompt was not sent: project context could not be prepared: {error}\n"))?;
                     remote_commands.prompts.push_front((prompt, file_ids));
@@ -3481,6 +3690,9 @@ fn interactive<G: ChatApi + 'static>(
                     continue;
                 }
             };
+            state.workspace_root = Some(prepared_context.root.clone());
+            state.workspace_instructions = prepared_context.instructions.clone();
+            state.workspace_context_file_id = prepared_context.file_id.clone();
             receiver = Some(begin_agent_turn(
                 api.clone(),
                 chat.clone(),
@@ -3488,7 +3700,7 @@ fn interactive<G: ChatApi + 'static>(
                     needs_web: runtime.web,
                     text: prompt,
                     file_ids,
-                    workspace_context_file_id,
+                    workspace_context_file_id: prepared_context.file_id,
                 },
                 remote_publisher.clone(),
                 active_remote_turn.clone(),
@@ -3778,10 +3990,10 @@ fn interactive<G: ChatApi + 'static>(
                         active_remote_turn = remote_publisher
                             .as_ref()
                             .map(|_| RemoteTurnContext::new(None));
-                        let workspace_context_file_id = match workspace_context_for_turn(
+                        let prepared_context = match prepare_workspace_context_for_turn(
                             api.as_ref(),
                         ) {
-                            Ok(id) => id,
+                            Ok(context) => context,
                             Err(error) => {
                                 surface.text(out, &format!("\nProject instructions could not be prepared; no chat request was sent: {error}\n"))?;
                                 continue;
@@ -3794,6 +4006,9 @@ fn interactive<G: ChatApi + 'static>(
                         assistant_started = false;
                         state = ChatState {
                             chat_id: chat.clone(),
+                            workspace_root: Some(prepared_context.root.clone()),
+                            workspace_instructions: prepared_context.instructions.clone(),
+                            workspace_context_file_id: prepared_context.file_id.clone(),
                             ..Default::default()
                         };
                         cleaner = TerminalText::default();
@@ -3805,7 +4020,7 @@ fn interactive<G: ChatApi + 'static>(
                                 needs_web: runtime.web,
                                 text,
                                 file_ids,
-                                workspace_context_file_id,
+                                workspace_context_file_id: prepared_context.file_id,
                             },
                             remote_publisher.clone(),
                             active_remote_turn.clone(),
@@ -3861,6 +4076,8 @@ mod tests {
         results: Mutex<Vec<ToolResult>>,
         children: std::sync::atomic::AtomicUsize,
         reject_creation: bool,
+        uploaded_contexts: Mutex<Vec<String>>,
+        context_requests: Mutex<Vec<(String, String, String, String)>>,
     }
     impl PolicyFixture {
         fn receipt(&self, status: &str) -> crate::domain::models::tools::OutputActionReceipt {
@@ -3883,6 +4100,34 @@ mod tests {
         }
     }
     impl ChatApi for PolicyFixture {
+        fn upload_temporary_text(&self, _: &str, text: &str) -> Result<String, ChatFailure> {
+            self.uploaded_contexts.lock().unwrap().push(text.to_owned());
+            Ok("90000000-0000-4000-8000-000000000009".into())
+        }
+        fn require_workspace_context(
+            &self,
+            chat: &str,
+            output: &str,
+            request: &crate::domain::models::tools::ToolRequest,
+            file_id: &str,
+        ) -> Result<crate::domain::services::chat::ContextRequiredReceipt, ChatFailure> {
+            self.context_requests.lock().unwrap().push((
+                chat.into(),
+                output.into(),
+                request.call_id.clone(),
+                file_id.into(),
+            ));
+            Ok(crate::domain::services::chat::ContextRequiredReceipt {
+                protocol_version: 1,
+                session_id: chat.into(),
+                output_id: output.into(),
+                call_id: request.call_id.clone(),
+                name: request.name.as_str().into(),
+                disposition: "context_required".into(),
+                action_digest: request.action_digest(),
+                context_digest: "a".repeat(64),
+            })
+        }
         fn send(&self, _: Option<&str>, _: &str) -> Result<Box<dyn Read + Send>, ChatFailure> {
             panic!("no prompt")
         }
@@ -3965,6 +4210,90 @@ mod tests {
             chat_id:Some("10000000-0000-4000-8000-000000000001".into()),output_id:Some("20000000-0000-4000-8000-000000000002".into()),
             tool_request:Some(crate::domain::models::tools::ToolRequest::from_event(&json!({"call_id":"30000000-0000-4000-8000-000000000003","name":name,"arguments":arguments})).unwrap()),..Default::default()
         }
+    }
+
+    #[test]
+    fn newly_scoped_target_rules_are_uploaded_and_deferred_without_tool_output() {
+        let root = std::env::temp_dir().join(format!(
+            "cortex-context-deferral-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("src/nested")).unwrap();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::write(
+            root.join("src/nested/AGENTS.md"),
+            "Inspect nested tests before editing.",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/nested/file.rs"), "fixture").unwrap();
+        std::fs::write(root.join("tests/AGENTS.md"), "Run the narrow fixture set.").unwrap();
+        std::fs::write(root.join("tests/smoke.rs"), "fixture").unwrap();
+        let api = PolicyFixture::default();
+        let request = crate::domain::models::tools::ToolRequest::from_event(&json!({
+            "call_id":"30000000-0000-4000-8000-000000000003",
+            "name":"view_file",
+            "arguments":{"path":"src/nested/file.rs"}
+        }))
+        .unwrap();
+        let mut state = ChatState {
+            chat_id: Some("10000000-0000-4000-8000-000000000001".into()),
+            output_id: Some("20000000-0000-4000-8000-000000000002".into()),
+            workspace_root: Some(root.clone()),
+            workspace_instructions: crate::domain::services::workspace::load_for(&root, &root)
+                .unwrap(),
+            ..Default::default()
+        };
+        assert!(defer_for_new_target_instructions(&api, &mut state, &request, &root).unwrap());
+        assert_eq!(api.results.lock().unwrap().len(), 0);
+        assert_eq!(api.uploaded_contexts.lock().unwrap().len(), 1);
+        assert!(
+            api.uploaded_contexts.lock().unwrap()[0]
+                .contains("Inspect nested tests before editing")
+        );
+        assert_eq!(
+            api.context_requests.lock().unwrap().as_slice(),
+            &[(
+                "10000000-0000-4000-8000-000000000001".into(),
+                "20000000-0000-4000-8000-000000000002".into(),
+                request.call_id.clone(),
+                "90000000-0000-4000-8000-000000000009".into(),
+            )]
+        );
+        assert_eq!(
+            state.workspace_context_file_id.as_deref(),
+            Some("90000000-0000-4000-8000-000000000009")
+        );
+        assert_eq!(
+            state.workspace_instructions.sources,
+            ["src/nested/AGENTS.md"]
+        );
+        assert!(!defer_for_new_target_instructions(&api, &mut state, &request, &root).unwrap());
+        assert_eq!(api.uploaded_contexts.lock().unwrap().len(), 1);
+        let sibling_request = crate::domain::models::tools::ToolRequest::from_event(&json!({
+            "call_id":"30000000-0000-4000-8000-000000000031",
+            "name":"view_file",
+            "arguments":{"path":"tests/smoke.rs"}
+        }))
+        .unwrap();
+        assert!(
+            defer_for_new_target_instructions(&api, &mut state, &sibling_request, &root).unwrap()
+        );
+        assert_eq!(api.uploaded_contexts.lock().unwrap().len(), 2);
+        let latest = api.uploaded_contexts.lock().unwrap()[1].clone();
+        assert!(latest.contains("Inspect nested tests before editing"));
+        assert!(latest.contains("Run the narrow fixture set"));
+        let mut retained_sources = state.workspace_instructions.sources.clone();
+        retained_sources.sort();
+        assert_eq!(
+            retained_sources,
+            ["src/nested/AGENTS.md", "tests/AGENTS.md"]
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

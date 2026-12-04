@@ -24,15 +24,32 @@ pub struct BoundChildDetail {
 #[derive(Clone, Debug, serde::Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ContextRequiredReceipt {
+    pub protocol_version: u8,
     pub session_id: String,
     pub output_id: String,
     pub call_id: String,
+    pub name: String,
     pub disposition: String,
     pub action_digest: String,
     pub context_digest: String,
 }
 
+#[derive(Clone, Debug, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ToolProgressReceipt {
+    pub protocol_version: u8,
+    pub session_id: String,
+    pub output_id: String,
+    pub call_id: String,
+    pub name: String,
+    pub state: String,
+    pub remaining_ms: u64,
+}
+
 pub trait ChatApi: Send + Sync {
+    fn clone_for_progress(&self) -> Option<std::sync::Arc<dyn ChatApi>> {
+        None
+    }
     fn upload_temporary_text(&self, _name: &str, _text: &str) -> Result<String, ChatFailure> {
         Err(ChatFailure::SourceUnavailable)
     }
@@ -85,6 +102,14 @@ pub trait ChatApi: Send + Sync {
         _request: &ToolRequest,
         _workspace_context_file_id: &str,
     ) -> Result<ContextRequiredReceipt, ChatFailure> {
+        Err(ChatFailure::AgentProtocolUnavailable)
+    }
+    fn report_tool_progress(
+        &self,
+        _chat: &str,
+        _output: &str,
+        _request: &ToolRequest,
+    ) -> Result<ToolProgressReceipt, ChatFailure> {
         Err(ChatFailure::AgentProtocolUnavailable)
     }
     fn register_bound_child(
@@ -273,6 +298,9 @@ pub struct ChatState {
     pub pending_action: Option<PendingOutputAction>,
     pub child_id: Option<String>,
     pub child_call_id: Option<String>,
+    pub workspace_root: Option<std::path::PathBuf>,
+    pub workspace_instructions: crate::domain::models::workspace::ProjectInstructions,
+    pub workspace_context_file_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

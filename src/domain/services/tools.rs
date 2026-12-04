@@ -124,20 +124,51 @@ pub fn execute_approved_action(
     preimage: &ActionPreimage,
     cancelled: &AtomicBool,
 ) -> Result<String, ToolError> {
+    execute_approved_action_with_deadline(
+        request,
+        preimage,
+        cancelled,
+        Instant::now() + Duration::from_secs(30),
+    )
+}
+
+pub fn execute_approved_action_with_deadline(
+    request: &ToolRequest,
+    preimage: &ActionPreimage,
+    cancelled: &AtomicBool,
+    deadline: Instant,
+) -> Result<String, ToolError> {
     if cancelled.load(Ordering::Acquire) {
         return Err(ToolError::ActionCancelled);
     }
     let root = std::env::current_dir()
         .and_then(|path| path.canonicalize())
         .map_err(|_| ToolError::InvalidWorkspace)?;
-    execute_approved_action_at(request, preimage, cancelled, &root)
+    execute_approved_action_at_deadline(request, preimage, cancelled, &root, deadline)
 }
 
+#[cfg(test)]
 fn execute_approved_action_at(
     request: &ToolRequest,
     preimage: &ActionPreimage,
     cancelled: &AtomicBool,
     root: &Path,
+) -> Result<String, ToolError> {
+    execute_approved_action_at_deadline(
+        request,
+        preimage,
+        cancelled,
+        root,
+        Instant::now() + Duration::from_secs(30),
+    )
+}
+
+fn execute_approved_action_at_deadline(
+    request: &ToolRequest,
+    preimage: &ActionPreimage,
+    cancelled: &AtomicBool,
+    root: &Path,
+    deadline: Instant,
 ) -> Result<String, ToolError> {
     match (request.name, preimage) {
         (ToolName::ReplaceFileContent, ActionPreimage::File { path, digest }) => {
@@ -193,7 +224,7 @@ fn execute_approved_action_at(
             if cancelled.load(Ordering::Acquire) {
                 return Err(ToolError::ActionCancelled);
             }
-            run_command(&args, cwd, cancelled)
+            run_command(&args, cwd, cancelled, deadline)
         }
         _ => Err(ToolError::ReadFailed),
     }
@@ -203,8 +234,11 @@ fn run_command(
     args: &CommandActionArgs,
     cwd: &Path,
     cancelled: &AtomicBool,
+    deadline: Instant,
 ) -> Result<String, ToolError> {
-    const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+    if Instant::now() >= deadline {
+        return Err(ToolError::ActionTimedOut);
+    }
     let mut command = Command::new(&args.argv[0]);
     command
         .args(&args.argv[1..])
@@ -229,14 +263,13 @@ fn run_command(
     let mut stderr_capture = CapturedOutput::new(COMMAND_CAPTURE_BYTES);
     let mut stdout_eof = false;
     let mut stderr_eof = false;
-    let started = Instant::now();
     let mut exited_at = None;
     let status = loop {
         if cancelled.load(Ordering::Acquire) {
             terminate_process_tree(&mut child);
             return Err(ToolError::ActionCancelled);
         }
-        if started.elapsed() >= COMMAND_TIMEOUT {
+        if Instant::now() >= deadline {
             terminate_process_tree(&mut child);
             return Err(ToolError::ActionTimedOut);
         }
@@ -797,8 +830,8 @@ fn grep(root: &Path, args: &GrepArgs) -> Result<String, ToolError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ActionPreimage, ToolError, execute_approved_action_at, execute_readonly_at,
-        prepare_action_at,
+        ActionPreimage, ToolError, execute_approved_action_at, execute_approved_action_at_deadline,
+        execute_readonly_at, prepare_action_at,
     };
     use crate::domain::models::tools::ToolRequest;
     use serde_json::json;
@@ -810,6 +843,32 @@ mod tests {
         sync::atomic::AtomicBool,
         time::{Instant, SystemTime, UNIX_EPOCH},
     };
+
+    #[test]
+    fn expired_server_deadline_prevents_command_spawn() {
+        let root = std::env::temp_dir().join(format!("cortex-deadline-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let request = ToolRequest::from_event(&json!({
+            "call_id":"30000000-0000-4000-8000-000000000003",
+            "name":"run_command",
+            "arguments":{"cwd":".","argv":["sh","-c","touch marker"]}
+        }))
+        .unwrap();
+        let preimage = prepare_action_at(&request, &root).unwrap();
+        let deadline = Instant::now() - std::time::Duration::from_millis(1);
+        assert_eq!(
+            execute_approved_action_at_deadline(
+                &request,
+                &preimage,
+                &AtomicBool::new(false),
+                &root,
+                deadline,
+            ),
+            Err(ToolError::ActionTimedOut)
+        );
+        assert!(!root.join("marker").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn partial_write_fixture_child() {

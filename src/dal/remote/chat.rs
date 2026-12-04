@@ -14,7 +14,7 @@ use crate::domain::{
         remote_control::{RemoteEvent, RemoteEventKind, RemoteSession},
         tools::{MAX_TOOL_RESULT_BYTES, OutputActionReceipt, ToolRequest, ToolResult},
     },
-    services::chat::{ChatApi, ContextRequiredReceipt},
+    services::chat::{ChatApi, ContextRequiredReceipt, ToolProgressReceipt},
 };
 
 #[derive(Default)]
@@ -367,6 +367,10 @@ impl CortexClient {
 }
 
 impl ChatApi for CortexClient {
+    fn clone_for_progress(&self) -> Option<Arc<dyn ChatApi>> {
+        Some(Arc::new(self.clone()))
+    }
+
     fn upload_temporary_text(&self, name: &str, text: &str) -> Result<String, ChatFailure> {
         if name.is_empty() || name.len() > 128 || text.is_empty() || text.len() > 512 * 1024 {
             return Err(ChatFailure::InvalidInput);
@@ -481,6 +485,44 @@ impl ChatApi for CortexClient {
         Ok(())
     }
 
+    fn report_tool_progress(
+        &self,
+        chat: &str,
+        output: &str,
+        request: &ToolRequest,
+    ) -> Result<ToolProgressReceipt, ChatFailure> {
+        if !valid_id(chat) || !valid_id(output) || !valid_id(&request.call_id) {
+            return Err(ChatFailure::InvalidInput);
+        }
+        let response = self
+            .authenticated(
+                self.client
+                    .post(format!(
+                        "{}/chats/{chat}/outputs/{output}/tool-progress",
+                        self.base
+                    ))
+                    .timeout(Duration::from_secs(5))
+                    .json(&json!({"call_id":request.call_id,"name":request.name.as_str()})),
+                true,
+            )
+            .send()
+            .map_err(|_| ChatFailure::Connection)?;
+        let value = Self::json(Self::checked(response)?)?;
+        let receipt: ToolProgressReceipt = serde_json::from_value(value["data"].clone())
+            .map_err(|_| ChatFailure::InvalidResponse)?;
+        if receipt.protocol_version != 1
+            || receipt.session_id != chat
+            || receipt.output_id != output
+            || receipt.call_id != request.call_id
+            || receipt.name != request.name.as_str()
+            || !matches!(receipt.state.as_str(), "awaiting_approval" | "running")
+            || receipt.remaining_ms == 0
+        {
+            return Err(ChatFailure::InvalidResponse);
+        }
+        Ok(receipt)
+    }
+
     fn require_workspace_context(
         &self,
         chat: &str,
@@ -524,9 +566,11 @@ impl ChatApi for CortexClient {
         let value = Self::json(Self::checked(response)?)?;
         let receipt: ContextRequiredReceipt = serde_json::from_value(value["data"].clone())
             .map_err(|_| ChatFailure::InvalidResponse)?;
-        if receipt.session_id != chat
+        if receipt.protocol_version != 1
+            || receipt.session_id != chat
             || receipt.output_id != output
             || receipt.call_id != request.call_id
+            || receipt.name != request.name.as_str()
             || receipt.disposition != "context_required"
             || receipt.action_digest != action_digest
             || !valid_sha256(&receipt.context_digest)
@@ -1063,6 +1107,40 @@ mod tests {
     }
 
     #[test]
+    fn tool_progress_reads_the_server_deadline_and_exact_call_binding() {
+        let request = ToolRequest::from_event(&json!({
+            "call_id":"30000000-0000-4000-8000-000000000003",
+            "name":"run_command",
+            "arguments":{"cwd":".","argv":["sleep","1"]}
+        }))
+        .unwrap();
+        let response = json!({"data":{
+            "protocol_version":1,
+            "session_id":CHAT,
+            "output_id":OUTPUT,
+            "call_id":request.call_id,
+            "name":"run_command",
+            "state":"running",
+            "remaining_ms":42000
+        }})
+        .to_string();
+        let (client, worker) = server(200, "application/json", response);
+        let receipt = client.report_tool_progress(CHAT, OUTPUT, &request).unwrap();
+        assert_eq!(receipt.remaining_ms, 42000);
+        assert_eq!(receipt.state, "running");
+        let raw = worker.join().unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with(&format!(
+            "POST /apps/cortex/v1/chats/{CHAT}/outputs/{OUTPUT}/tool-progress HTTP/1.1"
+        )));
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            body,
+            json!({"call_id":request.call_id,"name":"run_command"})
+        );
+    }
+
+    #[test]
     fn context_required_uses_a_distinct_v2_result_and_binds_the_receipt() {
         let request = ToolRequest::from_event(&json!({
             "call_id":"30000000-0000-4000-8000-000000000003",
@@ -1073,9 +1151,11 @@ mod tests {
         let digest = request.action_digest();
         let context_digest = "ab".repeat(32);
         let response = json!({"data":{
+            "protocol_version":1,
             "session_id":CHAT,
             "output_id":OUTPUT,
             "call_id":request.call_id,
+            "name":"replace_file_content",
             "disposition":"context_required",
             "action_digest":digest,
             "context_digest":context_digest
@@ -1135,9 +1215,11 @@ mod tests {
             ("disposition", json!("accepted")),
         ] {
             let mut data = json!({
+                "protocol_version":1,
                 "session_id":CHAT,
                 "output_id":OUTPUT,
                 "call_id":request.call_id,
+                "name":"view_file",
                 "disposition":"context_required",
                 "action_digest":request.action_digest(),
                 "context_digest":"ab".repeat(32)
@@ -1169,9 +1251,11 @@ mod tests {
         }))
         .unwrap();
         let body = json!({"data":{
+            "protocol_version":1,
             "session_id":CHAT,
             "output_id":OUTPUT,
             "call_id":request.call_id,
+            "name":"view_file",
             "disposition":"context_required",
             "action_digest":request.action_digest(),
             "context_digest":"ab".repeat(32)
