@@ -79,7 +79,12 @@ fn render(
             let gutter = if columns >= 20 { "  " } else { "" };
             let width = usize::from(columns.saturating_sub(gutter.len() as u16 + 1).max(1));
             let text: String = name.chars().take(width).collect();
-            write!(out, "\r{gutter}{text}\r\n\r\n")?;
+            write!(out, "\r{gutter}{text}\r\n")?;
+            if let Some(permissions) = permissions {
+                let mode = clipped_cells(&format!("Permissions  {}", clean(permissions)), width);
+                write!(out, "{gutter}{mode}\r\n")?;
+            }
+            write!(out, "\r\n")?;
         }
         LogoMode::Truecolor | LogoMode::Indexed => {
             let large = columns >= 80 && height >= 32;
@@ -234,6 +239,16 @@ mod tests {
             logo_mode(80, 24, true, "xterm-256color", ""),
             LogoMode::Indexed
         );
+    }
+
+    #[test]
+    fn compact_plain_header_keeps_execution_mode_visible() {
+        let mut output = Vec::new();
+        render(&mut output, 42, 16, LogoMode::Text, Some("full access")).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("Permissions  full access"));
+        assert!(!text.contains('\x1b'));
+        assert!(text.lines().all(|line| line.width() < 42));
     }
 
     #[test]
