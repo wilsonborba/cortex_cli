@@ -32,6 +32,7 @@ pub struct ChatOptions {
     pub provider: Option<Provider>,
     pub model: Option<String>,
     pub execution_mode: ExecutionMode,
+    pub web: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -68,6 +69,12 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, ParseE
     let mut args = values.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--web" => {
+                if options.web {
+                    return Err(ParseError);
+                }
+                options.web = true;
+            }
             "--dangerously-skip-permissions" => {
                 if execution_mode_given {
                     return Err(ParseError);
@@ -151,12 +158,14 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, ParseE
             _ => return Err(ParseError),
         }
     }
-    if execution_mode_given && options.prompt.is_some() {
+    if (execution_mode_given || options.web) && options.prompt.is_some() {
         // Print mode intentionally has no local tool executor. Do not accept a
         // policy which that path cannot enforce or act upon.
         return Err(ParseError);
     }
-    if options.provider.is_some() && (!options.note_ids.is_empty() || execution_mode_given) {
+    if options.provider.is_some()
+        && (!options.note_ids.is_empty() || execution_mode_given || options.web)
+    {
         return Err(ParseError);
     }
     if (options.remote_control && options.prompt.is_some())

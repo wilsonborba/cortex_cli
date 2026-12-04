@@ -556,6 +556,7 @@ struct LocalActionSession {
 #[derive(Default)]
 struct InteractiveRuntime {
     mode: ExecutionMode,
+    web: bool,
     phone_api: Option<Arc<CortexClient>>,
     action_api: Option<Arc<CortexClient>>,
 }
@@ -1092,6 +1093,7 @@ fn follow_remote_turn<G: ChatApi>(
 }
 
 struct AgentInput {
+    needs_web: bool,
     text: String,
     file_ids: Vec<String>,
     workspace_context_file_id: Option<String>,
@@ -1137,6 +1139,7 @@ fn spawn_turn<G: ChatApi + 'static>(
                 &input.text,
                 &input.file_ids,
                 input.workspace_context_file_id.as_deref(),
+                input.needs_web,
             )
             .and_then(|stream| {
                 follow_remote_turn(
@@ -1174,6 +1177,7 @@ fn begin_turn_with_context<G: ChatApi + 'static>(
             text: prompt,
             file_ids,
             workspace_context_file_id: None,
+            needs_web: false,
         },
         publisher,
         turn_context,
@@ -1455,7 +1459,9 @@ fn confirm_child_terminal(
     parent_call: &str,
     sender: &mpsc::Sender<BoundChildMessage>,
 ) -> bool {
-    let Ok(detail) = api.bound_child_detail(remote_session, child_id) else {
+    let Ok(detail) =
+        api.bound_child_detail_for_parent(remote_session, child_id, parent_chat, parent_output)
+    else {
         return false;
     };
     if verify_child_binding(&detail, child_id, parent_chat, parent_output, parent_call).is_err()
@@ -1531,9 +1537,11 @@ fn begin_bound_child_tracker<G: ChatApi + 'static>(
         let mut after = 0;
         let mut reported_error = false;
         while !lifecycle_stop.load(Ordering::Acquire) {
-            let mut stream = match lifecycle_api.bound_child_events(
+            let mut stream = match lifecycle_api.bound_child_events_for_parent(
                 &lifecycle_remote,
                 &lifecycle_child,
+                &lifecycle_parent_chat,
+                &lifecycle_parent_output,
                 after,
             ) {
                 Ok(stream) => stream,
@@ -1635,7 +1643,12 @@ fn begin_bound_child_tracker<G: ChatApi + 'static>(
                 if detail_stop.load(Ordering::Acquire) {
                     return Ok(());
                 }
-                let detail = match api.bound_child_detail(&remote_session, &child_id) {
+                let detail = match api.bound_child_detail_for_parent(
+                    &remote_session,
+                    &child_id,
+                    &parent_chat,
+                    &parent_output,
+                ) {
                     Ok(detail) => detail,
                     Err(ChatFailure::Connection) if Instant::now() < deadline => {
                         thread::sleep(Duration::from_millis(250));
@@ -2538,6 +2551,7 @@ pub fn execute(options: ChatOptions, out: &mut impl Write) -> io::Result<()> {
         out,
         InteractiveRuntime {
             mode: options.execution_mode,
+            web: options.web,
             phone_api: remote_api,
             action_api: Some(action_api),
         },
@@ -3238,6 +3252,7 @@ fn interactive<G: ChatApi + 'static>(
                 api.clone(),
                 chat.clone(),
                 AgentInput {
+                    needs_web: runtime.web,
                     text: prompt,
                     file_ids,
                     workspace_context_file_id,
@@ -3547,6 +3562,7 @@ fn interactive<G: ChatApi + 'static>(
                             api.clone(),
                             chat.clone(),
                             AgentInput {
+                                needs_web: runtime.web,
                                 text,
                                 file_ids,
                                 workspace_context_file_id,

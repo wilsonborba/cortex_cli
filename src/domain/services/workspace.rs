@@ -96,6 +96,9 @@ pub fn load_for(root: &Path, target: &Path) -> io::Result<ProjectInstructions> {
                 "AGENTS.md must contain UTF-8 text",
             )
         })?;
+        if content.trim().is_empty() {
+            continue;
+        }
         let label = path
             .strip_prefix(&root)
             .unwrap()

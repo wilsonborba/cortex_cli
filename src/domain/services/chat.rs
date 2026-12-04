@@ -52,8 +52,9 @@ pub trait ChatApi: Send + Sync {
         text: &str,
         file_ids: &[String],
         workspace_context_file_id: Option<&str>,
+        needs_web: bool,
     ) -> Result<Box<dyn Read + Send>, ChatFailure> {
-        if workspace_context_file_id.is_some() {
+        if workspace_context_file_id.is_some() || needs_web {
             return Err(ChatFailure::AgentProtocolUnavailable);
         }
         self.send_tools_with_files(chat, text, file_ids)
@@ -89,6 +90,25 @@ pub trait ChatApi: Send + Sync {
         _child_id: &str,
     ) -> Result<BoundChildDetail, ChatFailure> {
         Err(ChatFailure::InvalidResponse)
+    }
+    fn bound_child_detail_for_parent(
+        &self,
+        remote: &str,
+        child: &str,
+        _chat: &str,
+        _output: &str,
+    ) -> Result<BoundChildDetail, ChatFailure> {
+        self.bound_child_detail(remote, child)
+    }
+    fn bound_child_events_for_parent(
+        &self,
+        remote: &str,
+        child: &str,
+        _chat: &str,
+        _output: &str,
+        after: u64,
+    ) -> Result<Box<dyn Read + Send>, ChatFailure> {
+        self.bound_child_events(remote, child, after)
     }
     fn create_output_action(
         &self,
