@@ -1,8 +1,12 @@
 //! Welcome identity derived from the original Asodya image, never hand-drawn.
 //!
-//! The checked-in 16x8 grids were prepared from `assets/asodya-logo.png` with
-//! Chafa: --format=symbols --symbols=half --size=16x8 --animate=off --threads=1
-//! --work=7 --optimize=0 --polite=on, using --colors=full or --colors=256.
+//! The owner selected the dense, foreground-only ASCII32 and ASCII40 studies.
+//! Both come from `assets/asodya-logo.png`, using Chafa --format=symbols
+//! --symbols=ascii --fill=ascii --fg-only --colors=full --size=32x16 (or 40x20)
+//! --animate=off --threads=1 --work=9 --optimize=0 --polite=on --preprocess=on.
+//! Indexed assets preserve every glyph, mapping RGB instructions to the nearest
+//! xterm color cube/grayscale entry. The rejected solid and coarse variants are
+//! not shipped.
 //! Building and running Cortex require no image converter. These trusted assets
 //! contain SGR color instructions only; model and service text never uses this
 //! path. Pixel protocols need emulator-specific verification before adoption.
@@ -10,8 +14,10 @@
 use crate::core::settings;
 use std::io::{self, Write};
 
-const TRUECOLOR: &str = include_str!("../../../assets/asodya-logo-truecolor.ansi");
-const INDEXED: &str = include_str!("../../../assets/asodya-logo-256.ansi");
+const TRUECOLOR: &str = include_str!("../../../assets/asodya-logo-32x16-truecolor.ansi");
+const INDEXED: &str = include_str!("../../../assets/asodya-logo-32x16-256.ansi");
+const LARGE_TRUECOLOR: &str = include_str!("../../../assets/asodya-logo-40x20-truecolor.ansi");
+const LARGE_INDEXED: &str = include_str!("../../../assets/asodya-logo-40x20-256.ansi");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LogoMode {
@@ -20,22 +26,8 @@ enum LogoMode {
     Indexed,
 }
 
-fn logo_mode(
-    columns: u16,
-    height: u16,
-    colour: bool,
-    term: &str,
-    colorterm: &str,
-    locale: &str,
-) -> LogoMode {
-    let locale = locale.to_ascii_lowercase();
-    if !colour
-        || columns < 64
-        || height < 16
-        || term.is_empty()
-        || term == "dumb"
-        || (!locale.is_empty() && !locale.contains("utf-8") && !locale.contains("utf8"))
-    {
+fn logo_mode(columns: u16, height: u16, colour: bool, term: &str, colorterm: &str) -> LogoMode {
+    if !colour || columns < 56 || height < 22 || term.is_empty() || term == "dumb" {
         return LogoMode::Text;
     }
     if matches!(colorterm, "truecolor" | "24bit") {
@@ -52,23 +44,17 @@ fn logo_mode(
 /// The caller supplies the existing color preference, including NO_COLOR. No
 /// graphics-protocol query consumes keys from the controller's event reader.
 pub fn welcome(out: &mut impl Write, columns: u16, height: u16, colour: bool) -> io::Result<()> {
-    let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
-        .iter()
-        .filter_map(|name| std::env::var(name).ok())
-        .find(|value| !value.is_empty())
-        .unwrap_or_default();
     let mode = logo_mode(
         columns,
         height,
         colour,
         &std::env::var("TERM").unwrap_or_default(),
         &std::env::var("COLORTERM").unwrap_or_default(),
-        &locale,
     );
-    render(out, columns, mode)
+    render(out, columns, height, mode)
 }
 
-fn render(out: &mut impl Write, columns: u16, mode: LogoMode) -> io::Result<()> {
+fn render(out: &mut impl Write, columns: u16, height: u16, mode: LogoMode) -> io::Result<()> {
     match mode {
         LogoMode::Text => {
             let name = format!("{} {}", settings::APP_NAME, settings::VERSION);
@@ -78,20 +64,20 @@ fn render(out: &mut impl Write, columns: u16, mode: LogoMode) -> io::Result<()> 
             write!(out, "\r{gutter}{text}\r\n\r\n")?;
         }
         LogoMode::Truecolor | LogoMode::Indexed => {
-            let image = if mode == LogoMode::Truecolor {
-                TRUECOLOR
-            } else {
-                INDEXED
+            let large = columns >= 80 && height >= 32;
+            let image = match (mode, large) {
+                (LogoMode::Truecolor, false) => TRUECOLOR,
+                (LogoMode::Truecolor, true) => LARGE_TRUECOLOR,
+                (_, false) => INDEXED,
+                (_, true) => LARGE_INDEXED,
             };
+            let middle = image.lines().count() / 2 - 1;
             for (row, pixels) in image.lines().enumerate() {
                 write!(out, "\r  {pixels}\x1b[0m")?;
-                if row == 3 {
-                    write!(
-                        out,
-                        "  \x1b[1m{}\x1b[0m {}",
-                        settings::APP_NAME,
-                        settings::VERSION
-                    )?;
+                if row == middle {
+                    write!(out, "  \x1b[1m{}\x1b[0m", settings::APP_NAME)?;
+                } else if row == middle + 1 {
+                    write!(out, "  v{}", settings::VERSION)?;
                 }
                 write!(out, "\r\n")?;
             }
@@ -111,6 +97,10 @@ mod tests {
         let mut plain = String::new();
         let mut chars = value.chars();
         while let Some(character) = chars.next() {
+            // CR returns the terminal cursor to column zero; it occupies no cell.
+            if character == '\r' {
+                continue;
+            }
             if character != '\x1b' {
                 plain.push(character);
                 continue;
@@ -134,34 +124,38 @@ mod tests {
             format!("{:x}", Sha256::digest(png)),
             "6bd9b1d281521245729728dc815957d451d8c10b3cc1882e131f2eee36148d54"
         );
-        for grid in [TRUECOLOR, INDEXED] {
-            let plain = strip_sgr(grid);
-            assert_eq!(plain.lines().count(), 8);
-            assert!(plain.lines().all(|line| line.width() == 16));
+        for (rgb, indexed, width, height) in [
+            (TRUECOLOR, INDEXED, 32, 16),
+            (LARGE_TRUECOLOR, LARGE_INDEXED, 40, 20),
+        ] {
+            let plain = strip_sgr(rgb);
+            assert_eq!(plain, strip_sgr(indexed));
+            assert!(plain.is_ascii());
+            assert_eq!(plain.lines().count(), height);
+            assert!(plain.lines().all(|line| line.width() == width));
         }
     }
 
     #[test]
     fn welcome_respects_geometry_color_preference_and_terminal_capabilities() {
-        for (columns, height, colour, term, palette, locale) in [
-            (42, 16, true, "xterm-256color", "truecolor", "en_US.UTF-8"),
-            (80, 12, true, "xterm-256color", "truecolor", "en_US.UTF-8"),
-            (80, 24, false, "xterm-256color", "truecolor", "en_US.UTF-8"),
-            (80, 24, true, "dumb", "truecolor", "en_US.UTF-8"),
-            (80, 24, true, "xterm", "", "en_US.UTF-8"),
-            (80, 24, true, "xterm-256color", "truecolor", "C"),
+        for (columns, height, colour, term, palette) in [
+            (42, 16, true, "xterm-256color", "truecolor"),
+            (80, 12, true, "xterm-256color", "truecolor"),
+            (80, 24, false, "xterm-256color", "truecolor"),
+            (80, 24, true, "dumb", "truecolor"),
+            (80, 24, true, "xterm", ""),
         ] {
             assert_eq!(
-                logo_mode(columns, height, colour, term, palette, locale),
+                logo_mode(columns, height, colour, term, palette),
                 LogoMode::Text
             );
         }
         assert_eq!(
-            logo_mode(80, 24, true, "xterm-256color", "truecolor", "th_TH.UTF-8"),
+            logo_mode(80, 24, true, "xterm-256color", "truecolor"),
             LogoMode::Truecolor
         );
         assert_eq!(
-            logo_mode(80, 24, true, "xterm-256color", "", "C.UTF-8"),
+            logo_mode(80, 24, true, "xterm-256color", ""),
             LogoMode::Indexed
         );
     }
@@ -170,23 +164,25 @@ mod tests {
     fn rendered_identity_is_compact_and_plain_mode_has_no_escape_sequences() {
         for mode in [LogoMode::Text, LogoMode::Truecolor, LogoMode::Indexed] {
             let mut output = Vec::new();
-            render(&mut output, 80, mode).unwrap();
+            render(&mut output, 80, 24, mode).unwrap();
             let text = String::from_utf8(output).unwrap();
             assert_eq!(text.matches(settings::APP_NAME).count(), 1);
             assert!(strip_sgr(&text).lines().all(|line| line.width() < 80));
             if mode == LogoMode::Text {
                 assert!(!text.contains('\x1b'));
             } else {
-                assert_eq!(text.lines().count(), 9);
+                assert_eq!(text.lines().count(), 17);
             }
         }
         let mut output = Vec::new();
-        render(&mut output, 4, LogoMode::Text).unwrap();
+        render(&mut output, 4, 8, LogoMode::Text).unwrap();
         assert!(
-            String::from_utf8(output)
-                .unwrap()
+            strip_sgr(&String::from_utf8(output).unwrap())
                 .lines()
                 .all(|line| line.width() < 4)
         );
+        let mut output = Vec::new();
+        render(&mut output, 120, 40, LogoMode::Truecolor).unwrap();
+        assert_eq!(String::from_utf8(output).unwrap().lines().count(), 21);
     }
 }
