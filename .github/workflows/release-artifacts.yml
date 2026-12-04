@@ -1,0 +1,79 @@
+name: CLI release artifacts
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - runner: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check stable version tag
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Expected a stable vX.Y.Z tag, got: $RELEASE_TAG" >&2
+            exit 1
+          fi
+          version="${RELEASE_TAG#v}"
+          package_version="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)"
+          if [[ "$version" != "$package_version" ]]; then
+            echo "Tag version $version does not match Cargo.toml $package_version" >&2
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            libasound2-dev libdbus-1-dev pkg-config
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install 1.91.1 --profile minimal
+          rustup default 1.91.1
+
+      - name: Build native CLI
+        run: cargo build --locked --release --bin cortex
+
+      - name: Package archive and checksum
+        env:
+          RELEASE_TARGET: ${{ matrix.target }}
+        run: |
+          staging="$RUNNER_TEMP/cortex-release"
+          mkdir -p "$staging"
+          scripts/package-release.sh \
+            --version "$VERSION" \
+            --target "$RELEASE_TARGET" \
+            --binary target/release/cortex \
+            --output-dir "$staging"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cortex-${{ matrix.target }}
+          path: ${{ runner.temp }}/cortex-release/*
+          if-no-files-found: error
+          retention-days: 14

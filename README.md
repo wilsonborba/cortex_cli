@@ -49,7 +49,13 @@ scripts/package-release.sh --version 0.1.0 --target x86_64-unknown-linux-gnu \
 
 Run once per target in the same staging directory after reviewing the output.
 The package script writes a one-file archive and appends its SHA-256 entry to
-`SHA256SUMS`; release upload and tagging remain owner-controlled.
+`SHA256SUMS`; release upload and tagging remain owner-controlled. Pushing a
+stable version tag matching `Cargo.toml` runs the native build matrix and stores
+one `cortex-<target>` workflow artifact per supported target for 14 days. Each
+artifact contains its `cortex-v<version>-<target>.tar.gz` archive and a
+`SHA256SUMS` file. The workflow does not publish a GitHub Release. To prepare
+one, combine the four checksum entries and archives without renaming them, then
+verify the manifest before the owner publishes the release.
 
 The installer is usable only after an owner-authorized release publishes the
 matching archive and `SHA256SUMS` file. It does not edit shell configuration or
