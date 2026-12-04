@@ -1946,6 +1946,26 @@ fn record_cli_operation(
     record_cli_operation_with_target(state, request.name, kind, &target, output, elapsed)
 }
 
+fn apply_chat_event(state: &mut ChatState, event: &StreamEvent) -> Result<bool, ChatFailure> {
+    let recovered = if event.name == "tool_result_accepted" {
+        state.pending_action.as_ref().and_then(|action| {
+            action
+                .completed_result
+                .as_ref()
+                .map(|result| (action.request.clone(), result.clone()))
+        })
+    } else {
+        None
+    };
+    let applied = state.apply(event)?;
+    if applied && let Some((request, result)) = recovered {
+        // A lost HTTP response does not erase an observed local effect. The
+        // validated journal marker is the result-delivery confirmation.
+        record_cli_operation(state, &request, &result, Duration::ZERO);
+    }
+    Ok(applied)
+}
+
 fn record_cli_operation_with_target(
     state: &mut ChatState,
     operation: ToolName,
@@ -2358,7 +2378,9 @@ impl RemoteCommandQueue {
                         "no_active_turn"
                     }
                 }
-                RemoteEventKind::ApprovalAnswer if controls.stop_requested => "output_stopping",
+                RemoteEventKind::ApprovalAnswer if controls.stop_requested || !controls.active => {
+                    "output_not_active"
+                }
                 RemoteEventKind::ApprovalAnswer => {
                     let decision = event.payload["approved"].as_bool();
                     let action_id = event.payload["approval_id"].as_str();
@@ -2819,7 +2841,7 @@ fn interactive<G: ChatApi + 'static>(
                 }
                 BoundChildMessage::Output(event) => {
                     if let Some(child_state) = child_state.as_mut()
-                        && child_state.apply(&event).map_err(failure)?
+                        && apply_chat_event(child_state, &event).map_err(failure)?
                     {
                         if event.name == "token" {
                             if !child_answer_started {
@@ -3026,7 +3048,7 @@ fn interactive<G: ChatApi + 'static>(
                     }
                 };
                 match result {
-                    Ok(event) => match state.apply(&event) {
+                    Ok(event) => match apply_chat_event(&mut state, &event) {
                         Ok(true) => {
                             if controls.cancel_pending
                                 && let (Some(chat_id), Some(output_id)) =
@@ -3205,15 +3227,47 @@ fn interactive<G: ChatApi + 'static>(
             if parent_can_finish(parent_done_pending, child_tracker.as_ref()) {
                 finished = true;
             }
-            if cleanup_remote_turn(
-                &mut finish_pending,
-                finished,
-                &mut receiver,
-                &mut child_tracker,
-                &mut child_state,
-                remote.as_ref().map(|session| &session.publisher),
-                active_remote_turn.as_ref(),
-            ) {
+            if finished && action_worker.result.is_some() {
+                finish_pending = true;
+                action_worker.cancel();
+                controls.stop_requested = true;
+                finished = false;
+                // Drain the already-claimed local effect before dropping its
+                // state. No successor may be dispatched during this drain.
+            }
+            if action_worker.result.is_none()
+                && cleanup_remote_turn(
+                    &mut finish_pending,
+                    finished,
+                    &mut receiver,
+                    &mut child_tracker,
+                    &mut child_state,
+                    remote.as_ref().map(|session| &session.publisher),
+                    active_remote_turn.as_ref(),
+                )
+            {
+                state.tool_request = None;
+                state.pending_delegation = None;
+                // A finished/failed stream cannot authorize new work. A
+                // previously claimed operation is stopped and drained by its
+                // worker; it must never be recreated by a later Y key.
+                action_worker.cancel();
+                if let Some(action) = state.pending_action.as_ref().cloned()
+                    && let Some(result) = action.completed_result
+                {
+                    let summary =
+                        record_cli_operation(&mut state, &action.request, &result, Duration::ZERO);
+                    surface.text(out, &format!("\n{summary}\nLocal outcome retained; model delivery was not confirmed before the output ended. The action will not run again.\n"))?;
+                    state.pending_action = None;
+                }
+                if action_worker.result.is_none()
+                    && state
+                        .pending_action
+                        .as_ref()
+                        .is_some_and(|action| action.completed_result.is_none())
+                {
+                    state.pending_action = None;
+                }
                 active_remote_turn = None;
                 started = None;
                 parent_done_pending = false;
@@ -3381,7 +3435,8 @@ fn interactive<G: ChatApi + 'static>(
                 if controls.stop_requested && receiver.is_some() {
                     continue;
                 }
-                if state.pending_delegation.is_some()
+                if receiver.is_some()
+                    && state.pending_delegation.is_some()
                     && !control
                     && !key.modifiers.contains(KeyModifiers::ALT)
                     && matches!(key.code, KeyCode::Char('y' | 'Y' | 'n' | 'N'))
@@ -3430,10 +3485,11 @@ fn interactive<G: ChatApi + 'static>(
                     }
                     continue;
                 }
-                if (state.pending_action.is_some()
-                    || child_state
-                        .as_ref()
-                        .is_some_and(|child| child.pending_action.is_some()))
+                if receiver.is_some()
+                    && (state.pending_action.is_some()
+                        || child_state
+                            .as_ref()
+                            .is_some_and(|child| child.pending_action.is_some()))
                     && !control
                     && !key.modifiers.contains(KeyModifiers::ALT)
                     && matches!(key.code, KeyCode::Char('y' | 'Y' | 'n' | 'N'))
