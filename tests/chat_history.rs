@@ -23,6 +23,7 @@ impl ChatApi for Fixture {
                 app_id: self.app.into(),
                 title: "fixture".into(),
                 updated_at: "2026-01-01T00:00:00Z".into(),
+                model_id: Some("cortex-t0".into()),
             },
             inputs: Vec::new(),
             outputs: vec![ChatOutput {
@@ -30,6 +31,7 @@ impl ChatApi for Fixture {
                 input_id: FIRST.into(),
                 status: if self.running { "running" } else { "completed" }.into(),
                 text: "fixture output".into(),
+                run: None,
             }],
         })
     }
@@ -51,6 +53,7 @@ fn latest_uses_actual_time_not_pin_order_and_excludes_other_apps() {
         app_id: app.into(),
         title: "fixture".into(),
         updated_at: time.into(),
+        model_id: Some("cortex-t0".into()),
     };
     let api = Fixture {
         rows: vec![

@@ -60,6 +60,8 @@ pub struct ChatSummary {
     pub app_id: String,
     pub title: String,
     pub updated_at: String,
+    #[serde(default)]
+    pub model_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -74,6 +76,22 @@ pub struct ChatOutput {
     pub input_id: String,
     pub status: String,
     pub text: String,
+    #[serde(default)]
+    pub run: Option<ChatRunMetadata>,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct ChatRunMetadata {
+    pub total_ms: u64,
+    #[serde(default)]
+    pub tokens: Option<ChatRunTokens>,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct ChatRunTokens {
+    pub input: u64,
+    pub output: u64,
+    pub total: u64,
 }
 
 #[derive(Deserialize)]
