@@ -476,18 +476,27 @@ fn publish_turn_terminal(publisher: Option<&RemotePublisher>, context: Option<&R
 }
 
 fn deliver_terminal_with_retry(
-    mut deliver: impl FnMut() -> Result<(), ChatFailure>,
+    payload: &Value,
+    mut deliver: impl FnMut(&Value) -> Result<(), ChatFailure>,
     mut wait: impl FnMut(Duration),
 ) -> bool {
     const RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(250), Duration::from_millis(750)];
-    for attempt in 0..=RETRY_DELAYS.len() {
-        match deliver() {
+    let retry_safe = payload["turn_id"].as_str().is_some_and(valid_id);
+    let attempts = if retry_safe {
+        RETRY_DELAYS.len() + 1
+    } else {
+        1
+    };
+    for attempt in 0..attempts {
+        match deliver(payload) {
             Ok(()) => return true,
             Err(ChatFailure::Connection | ChatFailure::IncompleteStream)
             | Err(ChatFailure::Rejected(Some(500 | 502 | 503 | 504))) => {}
             Err(_) => return false,
         }
-        if let Some(delay) = RETRY_DELAYS.get(attempt) {
+        if attempt + 1 < attempts
+            && let Some(delay) = RETRY_DELAYS.get(attempt)
+        {
             wait(*delay);
         }
     }
@@ -1189,7 +1198,8 @@ impl RemoteSessionGuard {
                         }
                         PublishMessage::Terminal(payload) => {
                             let delivered = deliver_terminal_with_retry(
-                                || {
+                                &payload,
+                                |payload| {
                                     publish_api
                                         .post_remote_event(
                                             &publish_session,
@@ -7571,7 +7581,8 @@ mod tests {
         let mut sent = Vec::new();
         let mut waits = Vec::new();
         let delivered = deliver_terminal_with_retry(
-            || {
+            &payload,
+            |payload| {
                 sent.push(payload.clone());
                 if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
                     Err(ChatFailure::Connection)
@@ -7583,13 +7594,14 @@ mod tests {
         );
         assert!(delivered);
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
-        assert_eq!(sent, vec![payload.clone(), payload]);
+        assert_eq!(sent, vec![payload.clone(), payload.clone()]);
         assert_eq!(waits, vec![Duration::from_millis(250)]);
 
         let attempts = AtomicU64::new(0);
         let mut waits = Vec::new();
         let delivered = deliver_terminal_with_retry(
-            || {
+            &payload,
+            |_| {
                 attempts.fetch_add(1, Ordering::SeqCst);
                 Err(ChatFailure::Connection)
             },
@@ -7605,9 +7617,29 @@ mod tests {
         let attempts = AtomicU64::new(0);
         let mut waits = Vec::new();
         let delivered = deliver_terminal_with_retry(
-            || {
+            &payload,
+            |_| {
                 attempts.fetch_add(1, Ordering::SeqCst);
                 Err(ChatFailure::Unauthorized)
+            },
+            |delay| waits.push(delay),
+        );
+        assert!(!delivered);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(waits.is_empty());
+
+        let unbound_context = RemoteTurnContext::new(None);
+        unbound_context.record_failure(ChatFailure::Connection);
+        let unbound_terminal = unbound_context.take_terminal().unwrap();
+        assert!(unbound_terminal.get("turn_id").is_none());
+        assert_eq!(unbound_terminal["status"], "incomplete");
+        let attempts = AtomicU64::new(0);
+        let mut waits = Vec::new();
+        let delivered = deliver_terminal_with_retry(
+            &unbound_terminal,
+            |_| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Err(ChatFailure::Connection)
             },
             |delay| waits.push(delay),
         );

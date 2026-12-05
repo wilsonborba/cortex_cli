@@ -1867,7 +1867,7 @@ impl Surface {
             write!(out, "\r\n")?;
         }
         let theme = if self.colour { terminal_theme() } else { None };
-        let user_style = user_band_style(user_band, theme);
+        let user_style = user_band_style(self.colour && user_band, theme);
         if let Some((background, foreground)) = user_style {
             self.begin_user_band_row(out, background, foreground, false)?;
             self.message_band = true;
@@ -2734,6 +2734,17 @@ mod editor_tests {
         );
         assert_eq!(foreground, Some(Color::White));
         assert_eq!(user_band_style(false, None), None);
+
+        let mut no_color = Surface::new(24, 5, false);
+        let mut output = Vec::new();
+        no_color.begin_user_turn(&mut output).unwrap();
+        no_color.text(&mut output, "Question\n").unwrap();
+        no_color.begin_assistant_turn(&mut output).unwrap();
+        no_color.assistant_text(&mut output, "Answer\n").unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("› You Question"));
+        assert!(output.contains("• Answer"));
+        assert!(!output.contains('\u{1b}'));
     }
 
     #[test]
