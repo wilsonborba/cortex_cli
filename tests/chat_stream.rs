@@ -102,6 +102,41 @@ fn actual_tokens_and_actual_estimates_drive_state() {
 }
 
 #[test]
+fn server_thinking_deltas_replay_separately_from_answer_tokens() {
+    let event = |id, name: &str, data: serde_json::Value| {
+        StreamEvent::from_payload(
+            Some(id),
+            name.into(),
+            json!({"message":"fixture","data":data})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap()
+    };
+    let mut state = ChatState::default();
+    state
+        .apply(&event(
+            1,
+            "thinking",
+            json!({"role":"assistant","round":1,"text":"actual "}),
+        ))
+        .unwrap();
+    state
+        .apply(&event(
+            2,
+            "thinking",
+            json!({"role":"assistant","round":1,"text":"server text"}),
+        ))
+        .unwrap();
+    let answer = event(3, "token", json!({"text":"final answer"}));
+    state.apply(&answer).unwrap();
+    assert!(!state.apply(&answer).unwrap());
+    assert_eq!(state.thinking, "actual server text");
+    assert_eq!(state.answer, "final answer");
+    assert!(state.activity.is_empty());
+}
+
+#[test]
 fn native_notice_is_typed_bounded_and_keeps_its_message() {
     let event = StreamEvent::from_payload(
         Some(1),

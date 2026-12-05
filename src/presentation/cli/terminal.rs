@@ -1,6 +1,7 @@
 //! Inline terminal rendering. No alternate screen and no mouse capture.
 
 use super::markdown::{Markdown, Style as ResponseStyle};
+use super::slash::CommandSuggestion;
 use crate::{core::terminal_text::clean, domain::services::chat::ChatState};
 use crossterm::{
     cursor::{MoveToColumn, MoveUp, Show},
@@ -316,6 +317,7 @@ fn visual_positions(text: &str, width: usize) -> Vec<(usize, usize, usize)> {
 #[derive(Clone, Copy)]
 struct ThemeColors {
     prompt: Color,
+    command: Color,
     chrome: Color,
     placeholder: Color,
     path: Color,
@@ -346,6 +348,11 @@ fn terminal_theme() -> Option<ThemeColors> {
                 r: 148,
                 g: 148,
                 b: 158,
+            },
+            command: Color::Rgb {
+                r: 190,
+                g: 159,
+                b: 255,
             },
             chrome: Color::Rgb {
                 r: 129,
@@ -404,6 +411,11 @@ fn terminal_theme() -> Option<ThemeColors> {
                 r: 91,
                 g: 91,
                 b: 105,
+            },
+            command: Color::Rgb {
+                r: 105,
+                g: 58,
+                b: 181,
             },
             chrome: Color::Rgb {
                 r: 96,
@@ -667,7 +679,16 @@ pub fn activity_lines(
     elapsed: Option<Duration>,
     height: usize,
 ) -> Vec<String> {
-    activity_lines_scrolled(state, expanded, elapsed, height, usize::MAX / 4, 0, &[])
+    activity_lines_scrolled(
+        state,
+        expanded,
+        elapsed,
+        height,
+        usize::MAX / 4,
+        0,
+        &[],
+        true,
+    )
 }
 
 fn action_task_description(
@@ -714,6 +735,7 @@ fn action_task_description(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn activity_lines_scrolled(
     state: &ChatState,
     expanded: bool,
@@ -722,6 +744,7 @@ fn activity_lines_scrolled(
     columns: usize,
     detail_page: usize,
     committed_operations: &[crate::domain::services::chat::OperationTranscriptEntry],
+    thinking_visible: bool,
 ) -> Vec<String> {
     let mut lines = if let Some(action) = state.pending_action.as_ref() {
         let (verb, target) = action_task_description(&action.request);
@@ -847,20 +870,51 @@ fn activity_lines_scrolled(
             .rev()
             .flat_map(|entry| activity_rows(entry)),
     );
-    if !lines.is_empty() || elapsed.is_some() {
+    if thinking_visible && !state.thinking.is_empty() {
+        let normalized = clean(&state.thinking).replace(['\n', '\r'], " ");
+        let preview = normalized
+            .graphemes(true)
+            .rev()
+            .take(180)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<String>();
+        let prefix = if normalized.graphemes(true).count() > 180 {
+            "…"
+        } else {
+            ""
+        };
+        lines.push(format!("  ◦ Thinking  {prefix}{preview}"));
+    }
+    if !lines.is_empty() || elapsed.is_some() || !state.thinking.is_empty() {
         lines.push(if elapsed.is_some() && !state.complete {
             let control = if state.output_id.is_some() {
                 "Ctrl+C stop"
             } else {
                 "Ctrl+C disconnect"
             };
+            let thinking = if state.thinking.is_empty() {
+                ""
+            } else if thinking_visible {
+                "   Ctrl+T hide thinking"
+            } else {
+                "   Ctrl+T show thinking"
+            };
             format!(
-                "    Ctrl+O {}   {control}",
+                "    Ctrl+O {}   {control}{thinking}",
                 if expanded { "hide details" } else { "details" }
             )
         } else {
+            let thinking = if state.thinking.is_empty() {
+                ""
+            } else if thinking_visible {
+                "   Ctrl+T hide thinking"
+            } else {
+                "   Ctrl+T show thinking"
+            };
             format!(
-                "    Ctrl+O {}",
+                "    Ctrl+O {}{thinking}",
                 if expanded { "hide details" } else { "details" }
             )
         });
@@ -1193,6 +1247,17 @@ fn render_activity_line(
         write!(out, "{}", line.strip_prefix("  •").unwrap_or(line))?;
         if colour {
             queue!(out, SetAttribute(Attribute::Reset))?;
+        }
+        return Ok(());
+    }
+    if let Some(thinking) = line.strip_prefix("  ◦ Thinking  ") {
+        let muted = fg(|theme| theme.chrome, Color::DarkGrey);
+        if let Some(color) = muted {
+            queue!(out, SetForegroundColor(color))?;
+        }
+        write!(out, "  ◦ Thinking  {thinking}")?;
+        if colour {
+            queue!(out, ResetColor)?;
         }
         return Ok(());
     }
@@ -1852,6 +1917,34 @@ impl Surface {
         editor: Option<&Editor>,
         voice_status: Option<&str>,
     ) -> io::Result<()> {
+        self.paint_with_commands(
+            out,
+            state,
+            expanded,
+            elapsed,
+            editor,
+            voice_status,
+            &[],
+            0,
+            None,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_with_commands(
+        &mut self,
+        out: &mut impl Write,
+        state: &ChatState,
+        expanded: bool,
+        elapsed: Option<Duration>,
+        editor: Option<&Editor>,
+        voice_status: Option<&str>,
+        suggestions: &[&CommandSuggestion],
+        selected_suggestion: usize,
+        command_token: Option<&str>,
+        thinking_visible: bool,
+    ) -> io::Result<()> {
         if state.complete || editor.is_some() {
             self.flush_responses(out)?;
         }
@@ -1865,6 +1958,7 @@ impl Surface {
             self.columns.saturating_sub(1),
             self.detail_page,
             &self.committed_operations,
+            thinking_visible,
         );
         let controls = lines
             .last()
@@ -1873,6 +1967,36 @@ impl Surface {
         if controls.is_some() {
             lines.pop();
         }
+        let suggestion_limit = if self.height < 8 {
+            0
+        } else if self.height < 12 {
+            1
+        } else if self.height < 18 {
+            3
+        } else {
+            6
+        };
+        let suggestion_count = suggestions.len().min(suggestion_limit);
+        let suggestion_start_index = selected_suggestion
+            .saturating_sub(suggestion_count.saturating_sub(1))
+            .min(suggestions.len().saturating_sub(suggestion_count));
+        let suggestion_end_index = suggestion_start_index + suggestion_count;
+        let visible_suggestions = &suggestions[suggestion_start_index..suggestion_end_index];
+        let selected_visible = selected_suggestion.saturating_sub(suggestion_start_index);
+        let suggestion_start = lines.len();
+        lines.extend(visible_suggestions.iter().enumerate().map(|(index, item)| {
+            format!(
+                "  {} {}  {}",
+                if index == selected_visible {
+                    '›'
+                } else {
+                    ' '
+                },
+                item.command,
+                item.description
+            )
+        }));
+        let suggestion_range = suggestion_start..lines.len();
         let footer_start = lines.len();
         if let Some(controls) = controls {
             lines.push(clipped(&controls, self.columns.saturating_sub(1)));
@@ -1896,6 +2020,7 @@ impl Surface {
         }
         let mut cursor: Option<(u16, u16)> = None;
         let mut composer_band: Option<std::ops::Range<usize>> = None;
+        let mut composer_draft: Option<std::ops::Range<usize>> = None;
         let mut composer_start = None;
         if let Some(status) = voice_status {
             lines.push(clipped(
@@ -1926,7 +2051,9 @@ impl Surface {
                     editor_view(editor, self.columns, max_rows)
                 };
                 let draft_lines = draft.lines().collect::<Vec<_>>();
+                let draft_start = lines.len();
                 lines.extend(draft_lines.iter().map(|line| format!("  {line}")));
+                composer_draft = Some(draft_start..lines.len());
                 if spacious_empty {
                     lines.push("  ".to_owned());
                 }
@@ -1951,6 +2078,7 @@ impl Surface {
                 let draft_lines = draft.lines().collect::<Vec<_>>();
                 let draft_start = lines.len();
                 lines.extend(draft_lines.iter().map(|line| format!("  {line}")));
+                composer_draft = Some(draft_start..lines.len());
                 cursor = Some((column, row + draft_start as u16));
                 lines.push(format!("  {}", "─".repeat(rule_width)));
             }
@@ -2002,9 +2130,25 @@ impl Surface {
             .and_then(|start| keep.iter().position(|index| physical[*index].2 >= start));
         for index in &keep {
             let (chunk, banded, _) = &physical[*index];
-            if *banded {
-                self.paint_composer_line(out, chunk, theme.unwrap())?;
+            let logical = physical[*index].2;
+            if suggestion_range.contains(&logical) {
+                self.paint_command_suggestion(
+                    out,
+                    chunk,
+                    theme,
+                    logical - suggestion_start == selected_visible,
+                )?;
+                physical_widths.push(chunk.width());
+            } else if *banded {
+                self.paint_composer_line(out, chunk, theme, command_token)?;
                 physical_widths.push(self.columns.saturating_sub(1));
+            } else if composer_draft
+                .as_ref()
+                .is_some_and(|range| range.contains(&logical))
+                && command_token.is_some()
+            {
+                self.paint_composer_line(out, chunk, None, command_token)?;
+                physical_widths.push(chunk.width());
             } else {
                 write!(out, "\r\n")?;
                 render_activity_line(out, chunk, state, theme, self.colour)?;
@@ -2038,31 +2182,92 @@ impl Surface {
         &self,
         out: &mut impl Write,
         line: &str,
-        theme: ThemeColors,
+        theme: Option<ThemeColors>,
+        command_token: Option<&str>,
     ) -> io::Result<()> {
         let width = self.columns.saturating_sub(5);
         let body = line.strip_prefix("  ").unwrap_or(line);
         let body = clipped(body, width);
         write!(out, "\r\n  ")?;
-        queue!(out, SetBackgroundColor(theme.composer))?;
+        if let Some(theme) = theme {
+            queue!(out, SetBackgroundColor(theme.composer))?;
+        }
         if body == "› Message Cortex" {
-            queue!(out, SetForegroundColor(theme.prompt))?;
+            if let Some(theme) = theme.filter(|_| self.colour) {
+                queue!(out, SetForegroundColor(theme.prompt))?;
+            }
             write!(out, "› ")?;
-            queue!(out, SetForegroundColor(theme.placeholder))?;
+            if let Some(theme) = theme.filter(|_| self.colour) {
+                queue!(out, SetForegroundColor(theme.placeholder))?;
+            }
             write!(out, "Message Cortex")?;
         } else if let Some(draft) = body.strip_prefix("› ") {
-            queue!(out, SetForegroundColor(theme.prompt))?;
+            if let Some(theme) = theme.filter(|_| self.colour) {
+                queue!(out, SetForegroundColor(theme.prompt))?;
+            }
             write!(out, "› ")?;
-            queue!(out, SetForegroundColor(Color::Reset))?;
-            write!(out, "{draft}")?;
+            if let Some(token) = command_token.filter(|token| {
+                draft.strip_prefix(token).is_some_and(|rest| {
+                    rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace)
+                })
+            }) {
+                if self.colour {
+                    queue!(
+                        out,
+                        SetForegroundColor(theme.map_or(Color::Magenta, |theme| theme.command))
+                    )?;
+                }
+                write!(out, "{token}")?;
+                if self.colour {
+                    queue!(out, SetForegroundColor(Color::Reset))?;
+                }
+                write!(out, "{}", &draft[token.len()..])?;
+            } else {
+                if self.colour {
+                    queue!(out, SetForegroundColor(Color::Reset))?;
+                }
+                write!(out, "{draft}")?;
+            }
         } else {
-            queue!(out, SetForegroundColor(Color::Reset))?;
+            if self.colour {
+                queue!(out, SetForegroundColor(Color::Reset))?;
+            }
             write!(out, "{body}")?;
         }
         let remaining = width.saturating_sub(body.width());
-        write!(out, "{}", " ".repeat(remaining))?;
-        queue!(out, ResetColor)?;
-        write!(out, "  ")?;
+        if theme.is_some() {
+            write!(out, "{}", " ".repeat(remaining))?;
+            queue!(out, ResetColor)?;
+            write!(out, "  ")?;
+        } else if self.colour {
+            queue!(out, ResetColor)?;
+        }
+        Ok(())
+    }
+
+    fn paint_command_suggestion(
+        &self,
+        out: &mut impl Write,
+        line: &str,
+        theme: Option<ThemeColors>,
+        selected: bool,
+    ) -> io::Result<()> {
+        write!(out, "\r\n")?;
+        if self.colour {
+            let color = if selected {
+                theme.map_or(Color::Magenta, |theme| theme.command)
+            } else {
+                semantic_color(theme, |theme| theme.chrome, Color::DarkGrey)
+            };
+            queue!(out, SetForegroundColor(color))?;
+            if selected {
+                queue!(out, SetAttribute(Attribute::Bold))?;
+            }
+        }
+        write!(out, "{line}")?;
+        if self.colour {
+            queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
+        }
         Ok(())
     }
     pub fn resize(&mut self, out: &mut impl Write, columns: u16, height: u16) -> io::Result<()> {
@@ -2118,6 +2323,75 @@ pub fn logo_with_metadata(
 #[cfg(test)]
 mod editor_tests {
     use super::*;
+
+    #[test]
+    fn command_accent_requires_a_registered_exact_token_and_respects_no_color() {
+        let colored = Surface::new(42, 8, true);
+        let theme = terminal_theme();
+        let mut valid = Vec::new();
+        colored
+            .paint_composer_line(&mut valid, "› /status now", theme, Some("/status"))
+            .unwrap();
+        let mut unknown = Vec::new();
+        colored
+            .paint_composer_line(&mut unknown, "› /statusx", theme, Some("/status"))
+            .unwrap();
+        assert_ne!(valid, unknown);
+
+        let plain = Surface::new(42, 8, false);
+        let mut no_color = Vec::new();
+        plain
+            .paint_composer_line(&mut no_color, "› /status now", theme, Some("/status"))
+            .unwrap();
+        let plain_output = String::from_utf8_lossy(&no_color);
+        assert!(!plain_output.contains("38;"));
+        assert!(plain_output.contains("/status now"));
+    }
+
+    #[test]
+    fn command_suggestions_keep_a_selected_window_on_compact_terminals() {
+        let suggestions = super::super::slash::suggestions("/");
+        let mut editor = Editor::default();
+        editor.insert("/");
+
+        let mut very_short = Surface::new(24, 5, false);
+        let mut short_output = Vec::new();
+        very_short
+            .paint_with_commands(
+                &mut short_output,
+                &ChatState::default(),
+                false,
+                None,
+                Some(&editor),
+                None,
+                &suggestions,
+                0,
+                None,
+                true,
+            )
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&short_output).contains("show available commands"));
+
+        let mut compact = Surface::new(42, 8, false);
+        let mut compact_output = Vec::new();
+        compact
+            .paint_with_commands(
+                &mut compact_output,
+                &ChatState::default(),
+                false,
+                None,
+                Some(&editor),
+                None,
+                &suggestions,
+                suggestions.len() - 1,
+                None,
+                true,
+            )
+            .unwrap();
+        let compact_output = String::from_utf8_lossy(&compact_output);
+        assert!(compact_output.contains("/exit"));
+        assert!(!compact_output.contains("/help"));
+    }
 
     #[test]
     #[ignore = "interactive renderer fixture; synthetic response and errors only"]
@@ -2569,6 +2843,7 @@ mod editor_tests {
             80,
             0,
             std::slice::from_ref(&entry),
+            true,
         )
         .join("\n");
         assert!(!collapsed.contains("Read src/main.rs"));
@@ -2582,6 +2857,7 @@ mod editor_tests {
             80,
             0,
             std::slice::from_ref(&entry),
+            true,
         )
         .join("\n");
         assert!(!expanded.contains("• Read src/main.rs"));
@@ -2589,6 +2865,35 @@ mod editor_tests {
         assert!(expanded.contains("Output · src/main.rs"));
         assert!(expanded.contains("1: actual line"));
         assert!(!expanded.contains("Accepted"));
+    }
+
+    #[test]
+    fn model_thinking_uses_a_separate_muted_panel_and_can_be_hidden() {
+        let state = ChatState {
+            answer: "final answer".into(),
+            thinking: "actual server reasoning delta".into(),
+            ..Default::default()
+        };
+        let visible = activity_lines_scrolled(&state, false, None, 24, 80, 0, &[], true).join("\n");
+        let hidden = activity_lines_scrolled(&state, false, None, 24, 80, 0, &[], false).join("\n");
+        assert!(visible.contains("Thinking  actual server reasoning delta"));
+        assert!(visible.contains("Ctrl+T hide thinking"));
+        assert!(!hidden.contains("actual server reasoning delta"));
+        assert!(hidden.contains("Ctrl+T show thinking"));
+        assert!(!visible.contains("final answer"));
+
+        let mut output = Vec::new();
+        render_activity_line(
+            &mut output,
+            "  ◦ Thinking  actual server text",
+            &state,
+            None,
+            false,
+        )
+        .unwrap();
+        let plain = String::from_utf8(output).unwrap();
+        assert!(plain.contains("actual server text"));
+        assert!(!plain.contains('\x1b'));
     }
 
     #[test]
@@ -2607,7 +2912,8 @@ mod editor_tests {
             operations: vec![entry],
             ..Default::default()
         };
-        let older_page = activity_lines_scrolled(&state, true, None, 12, 36, 1, &[]).join("\n");
+        let older_page =
+            activity_lines_scrolled(&state, true, None, 12, 36, 1, &[], true).join("\n");
         assert!(older_page.contains("• Read src/main.rs"));
         assert!(older_page.contains("└ 8 lines"));
         assert!(older_page.contains("Output lines"));

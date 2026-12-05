@@ -165,6 +165,14 @@ An explicit conversation shows its most recent history before the next prompt.
 
 Press Enter to send the prompt. Pasted line breaks stay in the prompt and do not
 send it. Ctrl+O expands or collapses real server activity for this session.
+Type `/` to browse implemented commands; use Up/Down to choose, Tab to
+complete, and Esc to close suggestions. `/help` lists commands, `/status` and
+`/rc` show session state, `/rc on` enables phone control for the current
+signed-in session, `/thinking` toggles the display of thinking text actually
+provided by the server, and `/quit` ends the CLI. Ctrl+T toggles that same
+thinking display. These controls do not change model generation. Phone prompts
+can use the remote-safe commands; unknown commands are reported instead of
+being sent to the model.
 Elapsed time uses the clock. A recent average appears only when the server
 supplies one. Ctrl+D exits an empty prompt. Normal terminal selection and copy
 work without mouse capture or an alternate screen.

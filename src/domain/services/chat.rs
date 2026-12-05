@@ -274,6 +274,8 @@ pub struct ChatState {
     pub output_id: Option<String>,
     pub last_event: u64,
     pub answer: String,
+    /// Exact server-provided thinking deltas, kept out of answer text/history.
+    pub thinking: String,
     pub activity: Vec<String>,
     pub notices: Vec<String>,
     pub operations: Vec<OperationTranscriptEntry>,
@@ -548,11 +550,10 @@ impl ChatState {
                     .unwrap_or_default();
                 self.push_activity(format!("{} ({step}){progress} {detail}", event.message));
             }
-            "thinking" => self.push_activity(
+            "thinking" => self.thinking.push_str(
                 event.data["text"]
                     .as_str()
-                    .ok_or(ChatFailure::InvalidResponse)?
-                    .to_owned(),
+                    .ok_or(ChatFailure::InvalidResponse)?,
             ),
             "notice" => {
                 let number = event.data["notice_number"]

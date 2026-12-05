@@ -3,6 +3,7 @@
 use super::{
     auth::finish_from_input,
     commands::ChatOptions,
+    slash::{self, SlashCommand},
     terminal::{self, Editor, RawTerminal, Surface, clipped},
 };
 use crate::{
@@ -560,6 +561,7 @@ struct InteractiveRuntime {
     mode: ExecutionMode,
     web: bool,
     phone_api: Option<Arc<CortexClient>>,
+    remote_at_start: bool,
     action_api: Option<Arc<CortexClient>>,
 }
 
@@ -1076,6 +1078,12 @@ impl Default for RemoteCommandQueue {
 
 impl RemoteSessionGuard {
     fn start(api: Arc<CortexClient>, out: &mut impl Write) -> io::Result<Self> {
+        let guard = Self::register(api)?;
+        writeln!(out, "Remote control is active for this session.")?;
+        Ok(guard)
+    }
+
+    fn register(api: Arc<CortexClient>) -> io::Result<Self> {
         let session = api.register_remote_session().map_err(failure)?;
         let session_id = session.session_id;
         let (sender, receiver) = mpsc::channel();
@@ -1145,13 +1153,103 @@ impl RemoteSessionGuard {
             })
             .map_err(failure)?;
 
-        writeln!(
-            out,
-            "Remote control is active for session {}.",
-            guard.session_id
-        )?;
         Ok(guard)
     }
+}
+
+fn publish_command_catalog(publisher: &RemotePublisher) {
+    publisher.publish(RemoteEventKind::Progress, command_catalog_payload());
+}
+
+fn command_catalog_payload() -> Value {
+    json!({
+        "stage": "cli_commands_v1",
+        "message": "CLI commands available",
+        "command_catalog": slash::remote_catalog(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_slash(
+    command: SlashCommand,
+    input: &str,
+    remote_request: bool,
+    remote_api: Option<&Arc<CortexClient>>,
+    remote: &mut Option<RemoteSessionGuard>,
+    publisher: &mut Option<RemotePublisher>,
+    thinking_visible: &mut bool,
+    surface: &mut Surface,
+    out: &mut impl Write,
+) -> io::Result<bool> {
+    if remote_request && !slash::remote_safe(input) {
+        surface.error(out, "That command is available only in the local terminal.")?;
+        if let Some(publisher) = publisher.as_ref() {
+            publisher.publish(
+                RemoteEventKind::Progress,
+                json!({"stage":"command_result","message":"Command is local-only"}),
+            );
+        }
+        return Ok(false);
+    }
+    let message = match command {
+        SlashCommand::Help if remote_request => {
+            "Commands: /help, /status, /rc, /rc on, /thinking".to_owned()
+        }
+        SlashCommand::Help => "Commands: /help, /status, /rc, /rc on, /thinking, /quit".to_owned(),
+        SlashCommand::Status => {
+            if remote.is_some() {
+                "CLI session active; phone control is enabled.".to_owned()
+            } else {
+                "CLI session active; phone control is disabled.".to_owned()
+            }
+        }
+        SlashCommand::RemoteStatus => match remote.as_ref() {
+            Some(_) => "Phone control is enabled for this session.".to_owned(),
+            None => "Phone control is disabled. Use /rc on to enable it.".to_owned(),
+        },
+        SlashCommand::RemoteOn => {
+            if remote.is_some() {
+                "Phone control is already enabled.".to_owned()
+            } else if let Some(api) = remote_api {
+                match RemoteSessionGuard::register(api.clone()) {
+                    Ok(session) => {
+                        let next_publisher = session.publisher.clone();
+                        publish_command_catalog(&next_publisher);
+                        *publisher = Some(next_publisher);
+                        *remote = Some(session);
+                        "Phone control is enabled for this session.".to_owned()
+                    }
+                    Err(_) => {
+                        "Phone control could not be enabled; check the connection and try again."
+                            .to_owned()
+                    }
+                }
+            } else {
+                "Phone control is unavailable because no authenticated session is active."
+                    .to_owned()
+            }
+        }
+        SlashCommand::ToggleThinking => {
+            *thinking_visible = !*thinking_visible;
+            if *thinking_visible {
+                "Server-provided thinking is visible.".to_owned()
+            } else {
+                "Server-provided thinking is hidden.".to_owned()
+            }
+        }
+        SlashCommand::Quit => {
+            surface.text(out, "\nEnding this CLI session.\n")?;
+            return Ok(true);
+        }
+    };
+    surface.text(out, &format!("\n{message}\n"))?;
+    if remote_request && let Some(publisher) = publisher.as_ref() {
+        publisher.publish(
+            RemoteEventKind::Progress,
+            json!({"stage":"command_result","message":message}),
+        );
+    }
+    Ok(false)
 }
 
 impl Drop for RemoteSessionGuard {
@@ -3144,7 +3242,7 @@ pub fn execute(options: ChatOptions, out: &mut impl Write) -> io::Result<()> {
         result.map_err(failure)?;
         return writeln!(out);
     }
-    let remote_api = options.remote_control.then(|| api.clone());
+    let remote_api = Some(api.clone());
     let action_api = api.clone();
     interactive(
         api,
@@ -3156,6 +3254,7 @@ pub fn execute(options: ChatOptions, out: &mut impl Write) -> io::Result<()> {
             mode: options.execution_mode,
             web: options.web,
             phone_api: remote_api,
+            remote_at_start: options.remote_control,
             action_api: Some(action_api),
         },
         context,
@@ -3234,12 +3333,21 @@ fn interactive<G: ChatApi + 'static>(
     context: SelectedContext,
 ) -> io::Result<()> {
     let mode = runtime.mode;
+    let web = runtime.web;
     let mut local_actions = LocalActionSession::new(runtime.action_api);
-    let remote = runtime
-        .phone_api
-        .map(|remote_api| RemoteSessionGuard::start(remote_api, out))
-        .transpose()?;
-    let remote_publisher = remote.as_ref().map(|session| session.publisher.clone());
+    let remote_api = runtime.phone_api.clone();
+    let mut remote = if runtime.remote_at_start {
+        remote_api
+            .clone()
+            .map(|remote_api| RemoteSessionGuard::start(remote_api, out))
+            .transpose()?
+    } else {
+        None
+    };
+    let mut remote_publisher = remote.as_ref().map(|session| session.publisher.clone());
+    if let Some(publisher) = remote_publisher.as_ref() {
+        publish_command_catalog(publisher);
+    }
     let _raw = RawTerminal::enter(out)?;
     let reports_key_releases = _raw.reports_key_releases();
     let colour = std::env::var_os("NO_COLOR").is_none();
@@ -3301,6 +3409,8 @@ fn interactive<G: ChatApi + 'static>(
         .as_ref()
         .map(|_| RemoteTurnContext::new(running.as_deref()));
     let mut editor = Editor::default();
+    let mut command_selection = slash::Selection::default();
+    let mut thinking_visible = true;
     let mut context_uploaded = context.text.is_empty();
     let mut pending_context_files: Option<Vec<String>> = None;
     let mut expanded = false;
@@ -3968,6 +4078,42 @@ fn interactive<G: ChatApi + 'static>(
             && Instant::now() >= remote_commands.retry_at
             && let Some((prompt, file_ids)) = remote_commands.prompts.pop_front()
         {
+            let prompt_intent = slash::classify(&prompt);
+            if prompt_intent != slash::InputIntent::Prompt {
+                surface.begin_phone_turn(out)?;
+                surface.text(out, &format!("{}\n", clean(&prompt)))?;
+                match prompt_intent {
+                    slash::InputIntent::Command(command) => {
+                        let should_quit = execute_slash(
+                            command,
+                            &prompt,
+                            true,
+                            remote_api.as_ref(),
+                            &mut remote,
+                            &mut remote_publisher,
+                            &mut thinking_visible,
+                            &mut surface,
+                            out,
+                        )?;
+                        if should_quit {
+                            surface.clear(out)?;
+                            return surface.text(out, "\n");
+                        }
+                    }
+                    slash::InputIntent::UnknownCommand | slash::InputIntent::Prompt => {
+                        let message = "Unknown command. Use /help to see available commands.";
+                        surface.error(out, message)?;
+                        if let Some(publisher) = remote_publisher.as_ref() {
+                            publisher.publish(
+                                RemoteEventKind::Progress,
+                                json!({"stage":"command_result","message":message}),
+                            );
+                        }
+                    }
+                }
+                dirty = true;
+                continue;
+            }
             surface.begin_phone_turn(out)?;
             surface.text(out, &format!("{}\n", clean(&prompt)))?;
             state = ChatState {
@@ -4000,7 +4146,7 @@ fn interactive<G: ChatApi + 'static>(
                 api.clone(),
                 chat.clone(),
                 AgentInput {
-                    needs_web: runtime.web,
+                    needs_web: web,
                     text: prompt,
                     file_ids,
                     workspace_context_file_id: prepared_context.file_id,
@@ -4021,7 +4167,10 @@ fn interactive<G: ChatApi + 'static>(
             surface.set_awaiting_approval(
                 pending_action(&state) || child_state.as_ref().is_some_and(pending_action),
             );
-            surface.paint(
+            command_selection.update(&editor.text);
+            let command_suggestions = slash::suggestions(&editor.text);
+            let visible_suggestions = command_selection.visible(&command_suggestions);
+            surface.paint_with_commands(
                 out,
                 &state,
                 expanded,
@@ -4032,6 +4181,10 @@ fn interactive<G: ChatApi + 'static>(
                     None
                 },
                 voice_status.as_deref(),
+                visible_suggestions,
+                command_selection.selected(visible_suggestions.len()),
+                slash::valid_token(&editor.text),
+                thinking_visible,
             )?;
             dirty = false;
         }
@@ -4100,6 +4253,18 @@ fn interactive<G: ChatApi + 'static>(
                     expanded = !expanded;
                     #[cfg(test)]
                     tests::DETAIL_STATES.lock().unwrap().push(expanded);
+                    continue;
+                }
+                if control && matches!(key.code, KeyCode::Char('t' | 'T')) {
+                    thinking_visible = !thinking_visible;
+                    surface.text(
+                        out,
+                        if thinking_visible {
+                            "\nServer-provided thinking is visible.\n"
+                        } else {
+                            "\nServer-provided thinking is hidden.\n"
+                        },
+                    )?;
                     continue;
                 }
                 if recording.is_some() {
@@ -4278,6 +4443,37 @@ fn interactive<G: ChatApi + 'static>(
                             continue;
                         }
                         let text = editor.text.clone();
+                        match slash::classify(&text) {
+                            slash::InputIntent::Command(command) => {
+                                editor.take();
+                                command_selection.update(&editor.text);
+                                let should_quit = execute_slash(
+                                    command,
+                                    &text,
+                                    false,
+                                    remote_api.as_ref(),
+                                    &mut remote,
+                                    &mut remote_publisher,
+                                    &mut thinking_visible,
+                                    &mut surface,
+                                    out,
+                                )?;
+                                if should_quit {
+                                    surface.clear(out)?;
+                                    return surface.text(out, "\n");
+                                }
+                                dirty = true;
+                                continue;
+                            }
+                            slash::InputIntent::UnknownCommand => {
+                                surface.error(
+                                    out,
+                                    "Unknown command. Use /help to see available commands.",
+                                )?;
+                                continue;
+                            }
+                            slash::InputIntent::Prompt => {}
+                        }
                         let file_ids = if let Some(files) = pending_context_files.as_ref() {
                             files.clone()
                         } else {
@@ -4329,7 +4525,7 @@ fn interactive<G: ChatApi + 'static>(
                             api.clone(),
                             chat.clone(),
                             AgentInput {
-                                needs_web: runtime.web,
+                                needs_web: web,
                                 text,
                                 file_ids,
                                 workspace_context_file_id: prepared_context.file_id,
@@ -4343,11 +4539,28 @@ fn interactive<G: ChatApi + 'static>(
                     KeyCode::Char(c) if !control && !key.modifiers.contains(KeyModifiers::ALT) => {
                         editor.insert(&c.to_string())
                     }
-                    KeyCode::Tab => editor.insert("\t"),
+                    KeyCode::Tab => {
+                        let suggestions = slash::suggestions(&editor.text);
+                        if let Some(suggestion) =
+                            suggestions.get(command_selection.selected(suggestions.len()))
+                        {
+                            editor.text = slash::complete(suggestion);
+                            editor.cursor = editor.text.len();
+                            command_selection.update(&editor.text);
+                        } else {
+                            editor.insert("\t");
+                        }
+                    }
                     KeyCode::Backspace => editor.backspace(),
                     KeyCode::Delete => editor.delete(),
                     KeyCode::Left => editor.left(),
                     KeyCode::Right => editor.right(),
+                    KeyCode::Up if !slash::suggestions(&editor.text).is_empty() => {
+                        command_selection.move_by(-1, slash::suggestions(&editor.text).len());
+                    }
+                    KeyCode::Down if !slash::suggestions(&editor.text).is_empty() => {
+                        command_selection.move_by(1, slash::suggestions(&editor.text).len());
+                    }
                     KeyCode::Up => {
                         let width = crossterm::terminal::size()?.0.saturating_sub(4) as usize;
                         editor.up(width);
@@ -4355,6 +4568,9 @@ fn interactive<G: ChatApi + 'static>(
                     KeyCode::Down => {
                         let width = crossterm::terminal::size()?.0.saturating_sub(4) as usize;
                         editor.down(width);
+                    }
+                    KeyCode::Esc if editor.text.starts_with('/') => {
+                        command_selection.dismiss();
                     }
                     KeyCode::Home => editor.home(),
                     KeyCode::End => editor.end(),
@@ -4381,6 +4597,19 @@ mod tests {
     static CANCELLATIONS: std::sync::Mutex<Vec<(String, String)>> =
         std::sync::Mutex::new(Vec::new());
     type SubmittedToolResult = (String, String, String, String, String);
+
+    #[test]
+    fn command_catalog_uses_typed_progress_payload_with_human_message() {
+        let payload = command_catalog_payload();
+        assert_eq!(payload["stage"], "cli_commands_v1");
+        assert_eq!(payload["message"], "CLI commands available");
+        assert_eq!(payload["command_catalog"]["version"], 1);
+        assert!(payload["command_catalog"]["commands"].is_array());
+        assert_eq!(
+            payload["command_catalog"]["commands"],
+            slash::remote_catalog()["commands"]
+        );
+    }
 
     struct ApprovalProgressFixture {
         states: Mutex<VecDeque<String>>,
