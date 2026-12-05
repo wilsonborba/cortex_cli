@@ -1059,9 +1059,26 @@ impl Drop for ActionWorker {
 struct RemoteCommandQueue {
     pending: VecDeque<RemoteEvent>,
     seen: HashSet<u64>,
-    prompts: VecDeque<(String, Vec<String>)>,
+    prompts: VecDeque<QueuedRemotePrompt>,
     retry_at: Instant,
     retry_attempt: u32,
+}
+
+struct QueuedRemotePrompt {
+    command_id: u64,
+    text: String,
+    file_ids: Vec<String>,
+}
+
+fn queued_remote_prompt(event: &RemoteEvent) -> Option<QueuedRemotePrompt> {
+    event
+        .prompt()
+        .ok()
+        .map(|(text, file_ids)| QueuedRemotePrompt {
+            command_id: event.id,
+            text: text.to_owned(),
+            file_ids,
+        })
 }
 
 impl Default for RemoteCommandQueue {
@@ -1169,11 +1186,21 @@ fn command_catalog_payload() -> Value {
     })
 }
 
+fn command_result_payload(prompt: &QueuedRemotePrompt, status: &str, message: &str) -> Value {
+    json!({
+        "stage": "cli_command_result_v1",
+        "message": message,
+        "command_id": prompt.command_id,
+        "status": status,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_slash(
     command: SlashCommand,
     input: &str,
     remote_request: bool,
+    remote_prompt: Option<&QueuedRemotePrompt>,
     remote_api: Option<&Arc<CortexClient>>,
     remote: &mut Option<RemoteSessionGuard>,
     publisher: &mut Option<RemotePublisher>,
@@ -1182,71 +1209,90 @@ fn execute_slash(
     out: &mut impl Write,
 ) -> io::Result<bool> {
     if remote_request && !slash::remote_safe(input) {
-        surface.error(out, "That command is available only in the local terminal.")?;
-        if let Some(publisher) = publisher.as_ref() {
+        let message = "That command is available only in the local terminal.";
+        surface.error(out, message)?;
+        if let (Some(publisher), Some(prompt)) = (publisher.as_ref(), remote_prompt) {
             publisher.publish(
                 RemoteEventKind::Progress,
-                json!({"stage":"command_result","message":"Command is local-only"}),
+                command_result_payload(prompt, "unsupported", message),
             );
         }
         return Ok(false);
     }
-    let message = match command {
-        SlashCommand::Help if remote_request => {
-            "Commands: /help, /status, /rc, /rc on, /thinking".to_owned()
-        }
-        SlashCommand::Help => "Commands: /help, /status, /rc, /rc on, /thinking, /quit".to_owned(),
-        SlashCommand::Status => {
-            if remote.is_some() {
-                "CLI session active; phone control is enabled.".to_owned()
-            } else {
-                "CLI session active; phone control is disabled.".to_owned()
-            }
-        }
-        SlashCommand::RemoteStatus => match remote.as_ref() {
-            Some(_) => "Phone control is enabled for this session.".to_owned(),
-            None => "Phone control is disabled. Use /rc on to enable it.".to_owned(),
-        },
-        SlashCommand::RemoteOn => {
-            if remote.is_some() {
-                "Phone control is already enabled.".to_owned()
-            } else if let Some(api) = remote_api {
-                match RemoteSessionGuard::register(api.clone()) {
+    let (message, result_status) =
+        match command {
+            SlashCommand::Help if remote_request => (
+                "Commands: /help, /status, /rc, /rc on, /thinking".to_owned(),
+                "completed",
+            ),
+            SlashCommand::Help => (
+                "Commands: /help, /status, /rc, /rc on, /thinking, /quit".to_owned(),
+                "completed",
+            ),
+            SlashCommand::Status => (
+                if remote.is_some() {
+                    "CLI session active; phone control is enabled.".to_owned()
+                } else {
+                    "CLI session active; phone control is disabled.".to_owned()
+                },
+                "completed",
+            ),
+            SlashCommand::RemoteStatus => match remote.as_ref() {
+                Some(_) => (
+                    "Phone control is enabled for this session.".to_owned(),
+                    "completed",
+                ),
+                None => (
+                    "Phone control is disabled. Use /rc on to enable it.".to_owned(),
+                    "completed",
+                ),
+            },
+            SlashCommand::RemoteOn => {
+                if remote.is_some() {
+                    ("Phone control is already enabled.".to_owned(), "completed")
+                } else if let Some(api) = remote_api {
+                    match RemoteSessionGuard::register(api.clone()) {
                     Ok(session) => {
                         let next_publisher = session.publisher.clone();
                         publish_command_catalog(&next_publisher);
                         *publisher = Some(next_publisher);
                         *remote = Some(session);
-                        "Phone control is enabled for this session.".to_owned()
+                        ("Phone control is enabled for this session.".to_owned(), "completed")
                     }
                     Err(_) => {
-                        "Phone control could not be enabled; check the connection and try again."
-                            .to_owned()
+                        ("Phone control could not be enabled; check the connection and try again."
+                            .to_owned(), "failed")
                     }
                 }
-            } else {
-                "Phone control is unavailable because no authenticated session is active."
-                    .to_owned()
+                } else {
+                    (
+                        "Phone control is unavailable because no authenticated session is active."
+                            .to_owned(),
+                        "failed",
+                    )
+                }
             }
-        }
-        SlashCommand::ToggleThinking => {
-            *thinking_visible = !*thinking_visible;
-            if *thinking_visible {
-                "Server-provided thinking is visible.".to_owned()
-            } else {
-                "Server-provided thinking is hidden.".to_owned()
+            SlashCommand::ToggleThinking => {
+                *thinking_visible = !*thinking_visible;
+                (
+                    if *thinking_visible {
+                        "Server-provided thinking is visible.".to_owned()
+                    } else {
+                        "Server-provided thinking is hidden.".to_owned()
+                    },
+                    "completed",
+                )
             }
-        }
-        SlashCommand::Quit => {
-            surface.text(out, "\nEnding this CLI session.\n")?;
-            return Ok(true);
-        }
-    };
+            SlashCommand::Quit => {
+                surface.text(out, "\nEnding this CLI session.\n")?;
+                return Ok(true);
+            }
+        };
     surface.text(out, &format!("\n{message}\n"))?;
-    if remote_request && let Some(publisher) = publisher.as_ref() {
+    if remote_request && let (Some(publisher), Some(prompt)) = (publisher.as_ref(), remote_prompt) {
         publisher.publish(
             RemoteEventKind::Progress,
-            json!({"stage":"command_result","message":message}),
+            command_result_payload(prompt, result_status, &message),
         );
     }
     Ok(false)
@@ -3023,16 +3069,16 @@ impl RemoteCommandQueue {
             let event = event.clone();
             let mut accepted_prompt = None;
             let status = match event.kind {
-                RemoteEventKind::Prompt => match event.prompt() {
-                    Ok((text, file_ids)) => {
-                        accepted_prompt = Some((text.to_owned(), file_ids));
+                RemoteEventKind::Prompt => match queued_remote_prompt(&event) {
+                    Some(prompt) => {
+                        accepted_prompt = Some(prompt);
                         if controls.active {
                             "prompt_queued"
                         } else {
                             "prompt_received"
                         }
                     }
-                    Err(_) => "invalid_prompt",
+                    None => "invalid_prompt",
                 },
                 RemoteEventKind::Cancel => {
                     if controls.active {
@@ -4076,18 +4122,19 @@ fn interactive<G: ChatApi + 'static>(
         }
         if receiver.is_none()
             && Instant::now() >= remote_commands.retry_at
-            && let Some((prompt, file_ids)) = remote_commands.prompts.pop_front()
+            && let Some(prompt) = remote_commands.prompts.pop_front()
         {
-            let prompt_intent = slash::classify(&prompt);
+            let prompt_intent = slash::classify(&prompt.text);
             if prompt_intent != slash::InputIntent::Prompt {
                 surface.begin_phone_turn(out)?;
-                surface.text(out, &format!("{}\n", clean(&prompt)))?;
+                surface.text(out, &format!("{}\n", clean(&prompt.text)))?;
                 match prompt_intent {
                     slash::InputIntent::Command(command) => {
                         let should_quit = execute_slash(
                             command,
-                            &prompt,
+                            &prompt.text,
                             true,
+                            Some(&prompt),
                             remote_api.as_ref(),
                             &mut remote,
                             &mut remote_publisher,
@@ -4106,7 +4153,7 @@ fn interactive<G: ChatApi + 'static>(
                         if let Some(publisher) = remote_publisher.as_ref() {
                             publisher.publish(
                                 RemoteEventKind::Progress,
-                                json!({"stage":"command_result","message":message}),
+                                command_result_payload(&prompt, "unsupported", message),
                             );
                         }
                     }
@@ -4115,7 +4162,7 @@ fn interactive<G: ChatApi + 'static>(
                 continue;
             }
             surface.begin_phone_turn(out)?;
-            surface.text(out, &format!("{}\n", clean(&prompt)))?;
+            surface.text(out, &format!("{}\n", clean(&prompt.text)))?;
             state = ChatState {
                 chat_id: chat.clone(),
                 ..Default::default()
@@ -4129,7 +4176,7 @@ fn interactive<G: ChatApi + 'static>(
                 Ok(context) => context,
                 Err(error) => {
                     surface.error(out, &format!("Phone prompt was not sent: project context could not be prepared: {error}"))?;
-                    remote_commands.prompts.push_front((prompt, file_ids));
+                    remote_commands.prompts.push_front(prompt);
                     started = None;
                     // No chat POST was sent. Back off preflight retries instead
                     // of spinning/re-uploading on every paint.
@@ -4147,8 +4194,8 @@ fn interactive<G: ChatApi + 'static>(
                 chat.clone(),
                 AgentInput {
                     needs_web: web,
-                    text: prompt,
-                    file_ids,
+                    text: prompt.text,
+                    file_ids: prompt.file_ids,
                     workspace_context_file_id: prepared_context.file_id,
                 },
                 remote_publisher.clone(),
@@ -4443,7 +4490,13 @@ fn interactive<G: ChatApi + 'static>(
                             continue;
                         }
                         let text = editor.text.clone();
-                        match slash::classify(&text) {
+                        let suggestions = slash::suggestions(&text);
+                        let visible = command_selection.visible(&suggestions);
+                        match slash::enter_intent(
+                            &text,
+                            visible,
+                            command_selection.selected(visible.len()),
+                        ) {
                             slash::InputIntent::Command(command) => {
                                 editor.take();
                                 command_selection.update(&editor.text);
@@ -4451,6 +4504,7 @@ fn interactive<G: ChatApi + 'static>(
                                     command,
                                     &text,
                                     false,
+                                    None,
                                     remote_api.as_ref(),
                                     &mut remote,
                                     &mut remote_publisher,
@@ -4609,6 +4663,28 @@ mod tests {
             payload["command_catalog"]["commands"],
             slash::remote_catalog()["commands"]
         );
+    }
+
+    #[test]
+    fn remote_slash_results_keep_each_originating_prompt_id_and_terminal_status() {
+        let event = |id, text| RemoteEvent {
+            id,
+            kind: RemoteEventKind::Prompt,
+            payload: json!({"prompt":text,"file_ids":[]}),
+            created_at_ms: 1,
+        };
+        let first = queued_remote_prompt(&event(41, "/help")).unwrap();
+        let second = queued_remote_prompt(&event(42, "/unknown")).unwrap();
+        assert_eq!(first.text, "/help");
+        assert_eq!(second.text, "/unknown");
+        let first_result = command_result_payload(&first, "completed", "help text");
+        let second_result = command_result_payload(&second, "unsupported", "unknown command");
+        assert_eq!(first_result["stage"], "cli_command_result_v1");
+        assert_eq!(first_result["command_id"], 41);
+        assert_eq!(first_result["status"], "completed");
+        assert_eq!(second_result["command_id"], 42);
+        assert_eq!(second_result["status"], "unsupported");
+        assert_eq!(second_result["stage"], "cli_command_result_v1");
     }
 
     struct ApprovalProgressFixture {
@@ -7417,6 +7493,7 @@ mod tests {
     }
 
     struct Fixture;
+    struct PaletteFixture;
     struct SlowFrames {
         frames: VecDeque<Vec<u8>>,
         offset: usize,
@@ -7508,6 +7585,59 @@ mod tests {
             Ok(())
         }
         fn submit_tool_result(&self, _: &str, _: &str, _: &ToolResult) -> Result<(), ChatFailure> {
+            Ok(())
+        }
+    }
+
+    impl ChatApi for PaletteFixture {
+        fn upload_temporary_text(&self, _: &str, _: &str) -> Result<String, ChatFailure> {
+            Ok("10000000-0000-4000-8000-000000000001".into())
+        }
+
+        fn send(&self, _: Option<&str>, _: &str) -> Result<Box<dyn Read + Send>, ChatFailure> {
+            let events = [
+                (
+                    "stage",
+                    json!({"stage":"accept","status":"started","session_id":"10000000-0000-4000-8000-000000000001","output_id":"20000000-0000-4000-8000-000000000002"}),
+                ),
+                (
+                    "thinking",
+                    json!({"text":"synthetic server-provided reasoning"}),
+                ),
+                ("token", json!({"text":"Synthetic final answer."})),
+                (
+                    "done",
+                    json!({"session_id":"10000000-0000-4000-8000-000000000001","output_id":"20000000-0000-4000-8000-000000000002","total_ms":1200}),
+                ),
+            ];
+            let frames = events
+                .into_iter()
+                .enumerate()
+                .map(|(index, (name, data))| {
+                    format!(
+                        "id: {}\nevent: {name}\ndata: {}\n\n",
+                        index + 1,
+                        json!({"message":"Synthetic UI fixture","data":data})
+                    )
+                    .into_bytes()
+                })
+                .collect();
+            Ok(Box::new(SlowFrames { frames, offset: 0 }))
+        }
+
+        fn chats(&self) -> Result<Vec<ChatSummary>, ChatFailure> {
+            Ok(Vec::new())
+        }
+
+        fn history(&self, _: &str) -> Result<ChatPage, ChatFailure> {
+            Err(ChatFailure::InvalidInput)
+        }
+
+        fn reconnect(&self, _: &str, _: &str, _: u64) -> Result<Box<dyn Read + Send>, ChatFailure> {
+            Err(ChatFailure::InvalidInput)
+        }
+
+        fn cancel(&self, _: &str, _: &str) -> Result<(), ChatFailure> {
             Ok(())
         }
     }
@@ -7783,6 +7913,27 @@ mod tests {
         .unwrap();
         assert_eq!(*DETAIL_STATES.lock().unwrap(), vec![true, false]);
         assert!(!crossterm::terminal::is_raw_mode_enabled().unwrap());
+    }
+
+    #[test]
+    #[ignore = "actual interactive UI fixture; synthetic stream only, no account or network"]
+    fn terminal_command_palette_fixture() {
+        assert!(io::stdin().is_terminal());
+        let mut out = io::stdout().lock();
+        write!(out, "\x1b[2J\x1b[H").unwrap();
+        interactive(
+            Arc::new(PaletteFixture),
+            None,
+            None,
+            None,
+            &mut out,
+            InteractiveRuntime::default(),
+            SelectedContext {
+                text: String::new(),
+                omissions: Vec::new(),
+            },
+        )
+        .unwrap();
     }
     #[test]
     #[ignore = "requires an interactive terminal; uses only in-memory fixture events"]

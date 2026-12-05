@@ -79,6 +79,9 @@ pub fn classify(input: &str) -> InputIntent {
 }
 
 pub fn parse(input: &str) -> Result<Option<SlashCommand>, ParseError> {
+    if input.contains('\n') || input.contains('\r') {
+        return Ok(None);
+    }
     let input = input.trim();
     if !input.starts_with('/') {
         return Ok(None);
@@ -95,8 +98,34 @@ pub fn parse(input: &str) -> Result<Option<SlashCommand>, ParseError> {
     Ok(Some(command))
 }
 
+/// Enter dispatches an exact command or the highlighted visible suggestion.
+pub fn enter_intent(
+    input: &str,
+    visible_suggestions: &[&'static CommandSuggestion],
+    selected: usize,
+) -> InputIntent {
+    let select_highlighted = || {
+        visible_suggestions
+            .get(selected.min(visible_suggestions.len().saturating_sub(1)))
+            .and_then(|entry| parse(entry.command).ok().flatten())
+            .map(InputIntent::Command)
+    };
+    match classify(input) {
+        InputIntent::UnknownCommand if !visible_suggestions.is_empty() => {
+            select_highlighted().unwrap_or(InputIntent::UnknownCommand)
+        }
+        InputIntent::Command(_) if selected > 0 && !visible_suggestions.is_empty() => {
+            select_highlighted().unwrap_or_else(|| classify(input))
+        }
+        intent => intent,
+    }
+}
+
 /// The exact first token is colored; partial and unknown tokens stay plain.
 pub fn valid_token(input: &str) -> Option<&'static str> {
+    if input.contains('\n') || input.contains('\r') {
+        return None;
+    }
     let token = input.split_whitespace().next()?;
     COMMANDS
         .iter()
@@ -206,6 +235,8 @@ mod tests {
         assert_eq!(parse("/rc off"), Err(ParseError));
         assert_eq!(classify("ordinary prompt"), InputIntent::Prompt);
         assert_eq!(classify("/not-registered"), InputIntent::UnknownCommand);
+        assert_eq!(classify("/help\nextra text"), InputIntent::Prompt);
+        assert_eq!(valid_token("/help\nextra text"), None);
     }
 
     #[test]
@@ -255,5 +286,32 @@ mod tests {
         assert!(!remote_safe("/quit"));
         assert!(!remote_safe("/exit"));
         assert!(!remote_safe("/unknown"));
+    }
+
+    #[test]
+    fn enter_runs_the_highlighted_prefix_match_but_not_unknown_or_multiline_text() {
+        let help = suggestions("/he");
+        assert_eq!(
+            enter_intent("/he", &help, 0),
+            InputIntent::Command(SlashCommand::Help)
+        );
+        let remote_on = suggestions("/rc o");
+        assert_eq!(
+            enter_intent("/rc o", &remote_on, 0),
+            InputIntent::Command(SlashCommand::RemoteOn)
+        );
+        let remote_prefix = suggestions("/rc");
+        assert_eq!(
+            enter_intent("/rc", &remote_prefix, 1),
+            InputIntent::Command(SlashCommand::RemoteStatus)
+        );
+        assert_eq!(
+            enter_intent("/unknown", &[], 0),
+            InputIntent::UnknownCommand
+        );
+        assert_eq!(
+            enter_intent("/help\npasted prompt", &[], 0),
+            InputIntent::Prompt
+        );
     }
 }
