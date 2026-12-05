@@ -3266,7 +3266,7 @@ fn interactive<G: ChatApi + 'static>(
                 .filter(|o| o.input_id == input.input_id && o.status != "running")
             {
                 surface.begin_assistant_turn(out)?;
-                surface.text(out, &format!("{}\n", clean(&output.text)))?;
+                surface.assistant_text(out, &format!("{}\n", clean(&output.text)))?;
             }
         }
     }
@@ -3496,7 +3496,10 @@ fn interactive<G: ChatApi + 'static>(
                                 surface.begin_child_turn(out)?;
                                 child_answer_started = true;
                             }
-                            surface.text(out, &clean(event.data["text"].as_str().unwrap_or("")))?;
+                            surface.child_text(
+                                out,
+                                &clean(event.data["text"].as_str().unwrap_or("")),
+                            )?;
                         }
                         if !controls.stop_requested
                             && child_state.tool_request.is_some()
@@ -3737,7 +3740,7 @@ fn interactive<G: ChatApi + 'static>(
                                         surface.begin_assistant_turn(out)?;
                                         assistant_started = true;
                                     }
-                                    surface.text(
+                                    surface.assistant_text(
                                         out,
                                         &cleaner.push(event.data["text"].as_str().unwrap_or("")),
                                     )?;
