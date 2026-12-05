@@ -203,8 +203,13 @@ impl Selection {
     pub fn visible<'a>(
         &self,
         suggestions: &'a [&'static CommandSuggestion],
+        terminal_height: usize,
     ) -> &'a [&'static CommandSuggestion] {
-        if self.dismissed { &[] } else { suggestions }
+        if self.dismissed || terminal_height < 8 {
+            &[]
+        } else {
+            suggestions
+        }
     }
 
     pub fn move_by(&mut self, delta: isize, count: usize) {
@@ -256,10 +261,11 @@ mod tests {
         selection.move_by(-1, 3);
         assert_eq!(selection.selected(3), 2);
         selection.dismiss();
-        assert!(selection.visible(&suggestions("/rc")).is_empty());
+        assert!(selection.visible(&suggestions("/rc"), 8).is_empty());
         selection.update("/rc o");
         assert_eq!(selection.selected(2), 0);
-        assert_eq!(selection.visible(&suggestions("/rc o")).len(), 1);
+        assert_eq!(selection.visible(&suggestions("/rc o"), 8).len(), 1);
+        assert!(selection.visible(&suggestions("/rc o"), 5).is_empty());
     }
 
     #[test]

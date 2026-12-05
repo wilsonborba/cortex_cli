@@ -3404,7 +3404,7 @@ fn interactive<G: ChatApi + 'static>(
             "Operations run as your OS account without approval prompts. Risk notices remain visible."
         )?;
     }
-    let (width, height) = crossterm::terminal::size()?;
+    let (width, mut height) = crossterm::terminal::size()?;
     let mut surface = Surface::new(width, height, colour);
     let running = history
         .as_ref()
@@ -4216,7 +4216,8 @@ fn interactive<G: ChatApi + 'static>(
             );
             command_selection.update(&editor.text);
             let command_suggestions = slash::suggestions(&editor.text);
-            let visible_suggestions = command_selection.visible(&command_suggestions);
+            let visible_suggestions =
+                command_selection.visible(&command_suggestions, usize::from(height));
             surface.paint_with_commands(
                 out,
                 &state,
@@ -4244,7 +4245,10 @@ fn interactive<G: ChatApi + 'static>(
         }
         dirty = true;
         match event::read()? {
-            Event::Resize(w, h) => surface.resize(out, w, h)?,
+            Event::Resize(w, h) => {
+                surface.resize(out, w, h)?;
+                height = h;
+            }
             Event::Paste(text) if receiver.is_none() => editor.insert(&text),
             Event::Key(key)
                 if !cfg!(target_os = "android")
@@ -4491,7 +4495,7 @@ fn interactive<G: ChatApi + 'static>(
                         }
                         let text = editor.text.clone();
                         let suggestions = slash::suggestions(&text);
-                        let visible = command_selection.visible(&suggestions);
+                        let visible = command_selection.visible(&suggestions, usize::from(height));
                         match slash::enter_intent(
                             &text,
                             visible,
