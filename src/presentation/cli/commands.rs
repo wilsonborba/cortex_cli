@@ -26,6 +26,8 @@ pub enum ProviderCommand {
 pub struct ChatOptions {
     pub prompt: Option<String>,
     pub conversation: Option<String>,
+    /// Open the owner-scoped CLI conversation picker before entering chat.
+    pub resume_selector: bool,
     pub continue_latest: bool,
     pub remote_control: bool,
     pub note_ids: Vec<String>,
@@ -51,6 +53,17 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, ParseE
         .collect::<Result<_, _>>()?;
     if values.first().is_some_and(|value| value == "provider") {
         return parse_provider(&values[1..]);
+    }
+    if values.first().is_some_and(|value| value == "resume") {
+        let mut options = ChatOptions::default();
+        match &values[1..] {
+            [] => options.resume_selector = true,
+            [id] if crate::domain::models::chat::valid_id(id) => {
+                options.conversation = Some(id.to_ascii_lowercase());
+            }
+            _ => return Err(ParseError),
+        }
+        return Ok(Command::Chat(options));
     }
     if values.len() == 2 && values[0] == "voice" && values[1] == "--remove-model" {
         return Ok(Command::RemoveVoiceModel);
@@ -235,6 +248,29 @@ mod execution_policy_tests {
         ] {
             assert!(parsed(&args).is_err());
         }
+    }
+
+    #[test]
+    fn resume_subcommand_opens_picker_or_validates_an_owned_chat_id() {
+        let Command::Chat(options) = parsed(&["resume"]).unwrap() else {
+            panic!("resume is a chat workflow");
+        };
+        assert!(options.resume_selector);
+        assert!(options.conversation.is_none());
+
+        let id = "10000000-0000-4000-8000-000000000001";
+        let Command::Chat(options) = parsed(&["resume", id]).unwrap() else {
+            panic!("resume with an ID is a chat workflow");
+        };
+        assert!(!options.resume_selector);
+        assert_eq!(options.conversation.as_deref(), Some(id));
+        assert!(parsed(&["resume", "not-a-uuid"]).is_err());
+        assert!(parsed(&["resume", id, "extra"]).is_err());
+
+        let Command::Chat(options) = parsed(&["--resume", id]).unwrap() else {
+            panic!("the existing resume option remains supported");
+        };
+        assert_eq!(options.conversation.as_deref(), Some(id));
     }
 
     #[test]

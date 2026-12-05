@@ -16,6 +16,7 @@ pub enum SlashCommand {
     RemoteOn,
     RemoteStatus,
     ThinkingStatus,
+    Resume(Option<String>),
     Quit,
 }
 
@@ -40,6 +41,11 @@ pub const COMMANDS: &[CommandSuggestion] = &[
     CommandSuggestion {
         command: "/stats",
         description: "show available usage and run metrics",
+        remote_safe: true,
+    },
+    CommandSuggestion {
+        command: "/resume",
+        description: "list saved CLI chats locally; resume an owned chat by UUID",
         remote_safe: true,
     },
     CommandSuggestion {
@@ -191,6 +197,7 @@ pub fn parse(input: &str) -> Result<Option<SlashCommand>, ParseError> {
         "/thinking" => SlashCommand::ThinkingStatus,
         "/thinking on" => SlashCommand::SetThinking(true),
         "/thinking off" => SlashCommand::SetThinking(false),
+        "/resume" => SlashCommand::Resume(None),
         "/rc" | "/rc status" => SlashCommand::RemoteStatus,
         "/rc on" => SlashCommand::RemoteOn,
         "/quit" | "/exit" => SlashCommand::Quit,
@@ -205,6 +212,12 @@ pub fn parse(input: &str) -> Result<Option<SlashCommand>, ParseError> {
             .is_some_and(|topic| !topic.trim().is_empty()) =>
         {
             SlashCommand::SetTopic(Some(input[7..].trim().to_owned()))
+        }
+        _ if input
+            .strip_prefix("/resume ")
+            .is_some_and(|selector| !selector.trim().is_empty()) =>
+        {
+            SlashCommand::Resume(Some(input[8..].trim().to_owned()))
         }
         _ => return Err(ParseError),
     };
@@ -247,6 +260,7 @@ pub fn valid_token(input: &str) -> Option<&'static str> {
             "/help" => "/help",
             "/status" => "/status",
             "/stats" => "/stats",
+            "/resume" => "/resume",
             "/model" => "/model",
             "/web" => "/web",
             "/memory" => "/memory",
@@ -278,6 +292,9 @@ pub fn remote_safe(input: &str) -> bool {
     if input.starts_with("/model ") || input.starts_with("/topic ") {
         return parse(input).is_ok_and(|command| command.is_some());
     }
+    if let Some(id) = input.strip_prefix("/resume ") {
+        return !id.trim().is_empty();
+    }
     COMMANDS
         .iter()
         .any(|entry| entry.remote_safe && entry.command == input)
@@ -289,6 +306,7 @@ pub fn remote_catalog() -> serde_json::Value {
         "/help",
         "/status",
         "/stats",
+        "/resume",
         "/model",
         "/web",
         "/memory",
@@ -371,6 +389,11 @@ mod tests {
         assert_eq!(parse("/unknown"), Err(ParseError));
         assert_eq!(parse("/rc off"), Err(ParseError));
         assert_eq!(parse("/stats"), Ok(Some(SlashCommand::Stats)));
+        assert_eq!(parse("/resume"), Ok(Some(SlashCommand::Resume(None))));
+        assert_eq!(
+            parse("/resume 2"),
+            Ok(Some(SlashCommand::Resume(Some("2".into()))))
+        );
         assert_eq!(parse("/model"), Ok(Some(SlashCommand::Models)));
         assert_eq!(
             parse("/model cortex-t0"),
@@ -417,12 +440,16 @@ mod tests {
 
     #[test]
     fn suggestions_filter_and_complete_only_registered_commands() {
-        assert_eq!(suggestions("/r").len(), 3);
+        assert_eq!(suggestions("/r").len(), 4);
         assert_eq!(suggestions("/rc ").len(), 2);
         assert_eq!(suggestions("/bogus").len(), 0);
         assert_eq!(complete(suggestions("/rc o")[0]), "/rc on ");
         assert_eq!(valid_token("/help extra"), Some("/help"));
         assert_eq!(valid_token("/helpful"), None);
+        assert_eq!(valid_token("/resume 2"), Some("/resume"));
+        assert!(remote_safe("/resume"));
+        assert!(remote_safe("/resume 10000000-0000-4000-8000-000000000001"));
+        assert!(remote_safe("/resume 2"));
     }
 
     #[test]
@@ -453,6 +480,7 @@ mod tests {
                 "/help",
                 "/status",
                 "/stats",
+                "/resume",
                 "/model",
                 "/web",
                 "/memory",
