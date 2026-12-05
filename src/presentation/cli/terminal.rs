@@ -1120,6 +1120,35 @@ fn render_activity_line(
         }
         return Ok(());
     }
+    if let Some(label) = line
+        .strip_prefix("    [Y] ")
+        .or_else(|| line.strip_prefix("    [N] "))
+    {
+        let key = &line[4..7];
+        write!(out, "    ")?;
+        if colour {
+            queue!(out, SetAttribute(Attribute::Bold))?;
+            if let Some(theme) = theme {
+                queue!(out, SetBackgroundColor(theme.composer))?;
+            }
+        }
+        write!(out, "{key}")?;
+        if colour {
+            queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
+        }
+        write!(out, " {label}")?;
+        return Ok(());
+    }
+    if line.trim_start() == "Your choice (Y or N)" {
+        if let Some(color) = fg(|theme| theme.chrome, Color::Reset) {
+            queue!(out, SetForegroundColor(color))?;
+        }
+        write!(out, "{line}")?;
+        if colour {
+            queue!(out, ResetColor)?;
+        }
+        return Ok(());
+    }
     if line.trim_start().starts_with("Ctrl+")
         || line.trim_start().starts_with("Enter send")
         || line.trim_start().starts_with("Hold Space")
@@ -1187,6 +1216,7 @@ pub struct Surface {
     message_band: bool,
     colour: bool,
     detail_page: usize,
+    awaiting_approval: bool,
     committed_operations: Vec<crate::domain::services::chat::OperationTranscriptEntry>,
 }
 impl Surface {
@@ -1205,6 +1235,7 @@ impl Surface {
             message_band: false,
             colour,
             detail_page: 0,
+            awaiting_approval: false,
             committed_operations: Vec::new(),
         }
     }
@@ -1393,17 +1424,17 @@ impl Surface {
             self.message_band = false;
         }
         self.message_indent.clear();
-        let heading = if child {
-            "Child action needs approval"
-        } else {
-            "Action needs approval"
+        let question = match action.request.name {
+            ToolName::RunCommand => "Run this command?",
+            ToolName::ReplaceFileContent => "Apply this file change?",
+            _ => "Allow this action?",
         };
         self.text(
             out,
             if self.has_transcript_block {
-                "\n\n  • "
+                "\n\n  ? "
             } else {
-                "\n  • "
+                "\n  ? "
             },
         )?;
         if self.colour {
@@ -1413,7 +1444,10 @@ impl Surface {
                 SetForegroundColor(terminal_theme().map_or(Color::Yellow, |theme| theme.pending))
             )?;
         }
-        self.text(out, heading)?;
+        if child {
+            self.text(out, "Child · ")?;
+        }
+        self.text(out, question)?;
         if self.colour {
             queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
         }
@@ -1425,14 +1459,12 @@ impl Surface {
                     .cloned()
                     .unwrap_or_default();
                 let argv = serde_json::to_string(&argv).unwrap_or_else(|_| "[]".to_owned());
-                self.text(out, "\n    Working directory: ")?;
-                self.text(out, &visible_literal(cwd))?;
-                self.text(out, "\n    Command argv: ")?;
-                self.text(out, &visible_literal(&argv))?;
+                self.approval_line(out, 4, &format!("Directory: {}", visible_literal(cwd)))?;
+                self.approval_line(out, 4, "Command arguments (exact):")?;
+                self.approval_line(out, 6, &visible_literal(&argv))?;
             }
             ToolName::ReplaceFileContent => {
                 let path = action.request.arguments["path"].as_str().unwrap_or("file");
-                self.text(out, "\n    File: ")?;
                 if self.colour {
                     queue!(
                         out,
@@ -1441,11 +1473,11 @@ impl Surface {
                         )
                     )?;
                 }
-                self.text(out, &visible_literal(path))?;
+                self.approval_line(out, 4, &visible_literal(path))?;
                 if self.colour {
                     queue!(out, ResetColor)?;
                 }
-                self.text(out, "\n    Proposed literal change (\\n marks a newline):")?;
+                self.approval_line(out, 4, "Proposed exact replacement:")?;
                 let before = action.request.arguments["find"].as_str().unwrap_or("");
                 let after = action.request.arguments["replace"].as_str().unwrap_or("");
                 self.approval_fragment(out, '-', before, false)?;
@@ -1453,9 +1485,23 @@ impl Surface {
             }
             _ => self.text(out, "\n    Unsupported action details")?,
         }
-        self.text(out, "\n    Y approve   N deny\n")?;
+        self.text(out, "\n")?;
+        self.awaiting_approval = true;
         self.has_transcript_block = true;
         out.flush()
+    }
+
+    /// A view hint only. The controller still owns the actual Y/N decision.
+    pub fn set_awaiting_approval(&mut self, pending: bool) {
+        self.awaiting_approval = pending;
+    }
+
+    fn approval_line(&mut self, out: &mut impl Write, indent: usize, text: &str) -> io::Result<()> {
+        self.text(out, "\n")?;
+        self.message_indent = " ".repeat(indent.min(self.columns.saturating_sub(2)));
+        let result = self.text(out, text);
+        self.message_indent.clear();
+        result
     }
 
     fn approval_fragment(
@@ -1472,17 +1518,28 @@ impl Surface {
         };
         let lines = fragment.split('\n').collect::<Vec<_>>();
         for (index, line) in lines.iter().enumerate() {
-            self.text(out, "\n      ")?;
             if self.colour {
                 queue!(out, SetForegroundColor(color))?;
             }
-            self.text(out, &format!("{marker} "))?;
-            self.text(out, &visible_literal(line))?;
+            self.approval_line(out, 6, &format!("{marker} {}", visible_literal(line)))?;
             if self.colour {
                 queue!(out, ResetColor)?;
             }
             if index + 1 < lines.len() {
-                self.text(out, "\n        \\n")?;
+                if self.colour {
+                    queue!(
+                        out,
+                        SetForegroundColor(semantic_color(
+                            terminal_theme(),
+                            |theme| theme.chrome,
+                            Color::Reset
+                        ))
+                    )?;
+                }
+                self.text(out, "  \\n")?;
+                if self.colour {
+                    queue!(out, ResetColor)?;
+                }
             }
         }
         if fragment.is_empty() {
@@ -1599,6 +1656,17 @@ impl Surface {
             self.detail_page,
             &self.committed_operations,
         );
+        if self.awaiting_approval {
+            lines.push(String::new());
+            if self.height < 12 {
+                lines.push("    [Y] Allow once".into());
+                lines.push("    [N] Reject".into());
+            } else {
+                lines.push("    Your choice (Y or N)".into());
+                lines.push("    [Y] Yes, allow once".into());
+                lines.push("    [N] No, reject".into());
+            }
+        }
         let mut cursor: Option<(u16, u16)> = None;
         let mut composer_band: Option<std::ops::Range<usize>> = None;
         if let Some(status) = voice_status {
@@ -1950,7 +2018,7 @@ mod editor_tests {
             expires_at: "2030-01-01T00:00:00Z".into(),
             status: "pending".into(),
         };
-        let action = crate::domain::services::chat::PendingOutputAction {
+        let mut action = crate::domain::services::chat::PendingOutputAction {
             request,
             receipt,
             preimage: crate::domain::services::tools::ActionPreimage::File {
@@ -1962,13 +2030,49 @@ mod editor_tests {
         let mut surface = Surface::new(80, 24, false);
         let mut output = Vec::new();
         surface.approval(&mut output, &action, false).unwrap();
+        let preview = String::from_utf8(output.clone()).unwrap();
+        assert!(preview.contains("Apply this file change?"));
+        assert!(
+            !preview.contains("[Y]"),
+            "decisions belong to the live panel, not the diff"
+        );
+        surface
+            .paint(&mut output, &ChatState::default(), false, None, None, None)
+            .unwrap();
         let output = String::from_utf8(output).unwrap();
         assert!(output.contains("src/example.rs\\u{1b}[31m"));
         assert!(output.contains("- old"));
         assert!(output.contains("\\n"));
         assert!(output.contains("+ new"));
         assert!(output.contains("\\u{202e}"));
-        assert!(output.contains("Y approve   N deny"));
+        assert!(output.contains("Your choice (Y or N)"));
+        assert!(output.contains("[Y] Yes, allow once"));
+        assert!(output.contains("[N] No, reject"));
+        assert!(!output.contains("Enter approve"));
+
+        let path = "src/features/conversation/approval_prompt_with_a_long_name.rs";
+        action.request.arguments["path"] = serde_json::json!(path);
+        action.receipt.action_digest = action.request.action_digest();
+        let mut narrow = Surface::new(42, 16, false);
+        let mut output = Vec::new();
+        narrow.approval(&mut output, &action, true).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(!output.contains('\x1b'));
+        assert!(output.contains("Child · Apply this file change?"));
+        let path_rows = output
+            .lines()
+            .skip(2)
+            .take_while(|line| !line.contains("Proposed exact replacement"));
+        let reconstructed = path_rows.map(str::trim).collect::<String>();
+        assert_eq!(reconstructed, path);
+        assert!(
+            output
+                .lines()
+                .skip(2)
+                .filter(|line| !line.trim().is_empty())
+                .all(|line| line.starts_with("    "))
+        );
+        assert!(narrow.message_indent.is_empty());
     }
 
     #[test]
