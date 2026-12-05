@@ -3,6 +3,7 @@
 use super::{
     auth::finish_from_input,
     commands::ChatOptions,
+    slash::{self, SlashCommand},
     terminal::{self, Editor, RawTerminal, Surface, clipped},
 };
 use crate::{
@@ -30,8 +31,8 @@ use crate::{
             annotations::{selected_context, upload_context},
             auth::AuthService,
             chat::{
-                ChatApi, ChatState, follow, follow_transport, latest_chat, owned_history,
-                running_output,
+                AgentOptions, ChatApi, ChatState, follow, follow_transport, latest_chat,
+                owned_history, running_output,
             },
             remote_control::reconnect_delay,
             telemetry::{Telemetry, TrackingApi, establish_consent},
@@ -560,6 +561,7 @@ struct InteractiveRuntime {
     mode: ExecutionMode,
     web: bool,
     phone_api: Option<Arc<CortexClient>>,
+    remote_at_start: bool,
     action_api: Option<Arc<CortexClient>>,
 }
 
@@ -1057,9 +1059,26 @@ impl Drop for ActionWorker {
 struct RemoteCommandQueue {
     pending: VecDeque<RemoteEvent>,
     seen: HashSet<u64>,
-    prompts: VecDeque<(String, Vec<String>)>,
+    prompts: VecDeque<QueuedRemotePrompt>,
     retry_at: Instant,
     retry_attempt: u32,
+}
+
+struct QueuedRemotePrompt {
+    command_id: u64,
+    text: String,
+    file_ids: Vec<String>,
+}
+
+fn queued_remote_prompt(event: &RemoteEvent) -> Option<QueuedRemotePrompt> {
+    event
+        .prompt()
+        .ok()
+        .map(|(text, file_ids)| QueuedRemotePrompt {
+            command_id: event.id,
+            text: text.to_owned(),
+            file_ids,
+        })
 }
 
 impl Default for RemoteCommandQueue {
@@ -1076,6 +1095,12 @@ impl Default for RemoteCommandQueue {
 
 impl RemoteSessionGuard {
     fn start(api: Arc<CortexClient>, out: &mut impl Write) -> io::Result<Self> {
+        let guard = Self::register(api)?;
+        writeln!(out, "Remote control is active for this session.")?;
+        Ok(guard)
+    }
+
+    fn register(api: Arc<CortexClient>) -> io::Result<Self> {
         let session = api.register_remote_session().map_err(failure)?;
         let session_id = session.session_id;
         let (sender, receiver) = mpsc::channel();
@@ -1145,13 +1170,406 @@ impl RemoteSessionGuard {
             })
             .map_err(failure)?;
 
-        writeln!(
-            out,
-            "Remote control is active for session {}.",
-            guard.session_id
-        )?;
         Ok(guard)
     }
+}
+
+fn publish_command_catalog(publisher: &RemotePublisher) {
+    publisher.publish(RemoteEventKind::Progress, command_catalog_payload());
+}
+
+fn command_catalog_payload() -> Value {
+    json!({
+        "stage": "cli_commands_v1",
+        "message": "CLI commands available",
+        "command_catalog": slash::remote_catalog(),
+    })
+}
+
+fn command_result_payload(prompt: &QueuedRemotePrompt, status: &str, message: &str) -> Value {
+    const MAX_TEXT_BYTES: usize = 16 * 1024;
+    const TRUNCATION_MARKER: &str = "\n[Command result truncated at 16 KiB.]";
+    let sanitized = message
+        .chars()
+        .map(|character| {
+            if character == '\n' || character == '\t' || !character.is_control() {
+                character
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>();
+    let mut text = if sanitized.len() <= MAX_TEXT_BYTES {
+        sanitized
+    } else {
+        let prefix_limit = MAX_TEXT_BYTES - TRUNCATION_MARKER.len();
+        let mut prefix = String::with_capacity(prefix_limit);
+        for character in sanitized.chars() {
+            if prefix.len() + character.len_utf8() > prefix_limit {
+                break;
+            }
+            prefix.push(character);
+        }
+        prefix.push_str(TRUNCATION_MARKER);
+        prefix
+    };
+    if text.trim().is_empty() {
+        text = "Command completed with no display text.".into();
+    }
+    let progress_message = match status {
+        "completed" => "Command completed",
+        "failed" => "Command failed",
+        "unsupported" => "Command unavailable",
+        _ => "Command finished",
+    };
+    json!({
+        "stage": "cli_command_result_v1",
+        "message": progress_message,
+        "command_id": prompt.command_id,
+        "status": status,
+        "command_result": {"version":1,"text":text},
+    })
+}
+
+fn model_summary(api: Option<&dyn ChatApi>, selected: Option<&str>) -> String {
+    let Some(api) = api else {
+        return "Model catalog is unavailable without an authenticated Cortex session.".into();
+    };
+    let Ok(value) = api.model_catalog() else {
+        return "Model catalog is unavailable; no model selection changed.".into();
+    };
+    let data = &value["data"];
+    let Some(models) = data["models"].as_array() else {
+        return "Model catalog is unavailable; no model selection changed.".into();
+    };
+    let default = data["default_model_id"].as_str().unwrap_or("unreported");
+    let mut lines = vec![format!(
+        "Available Cortex models (default: {default}; selection applies to the next prompt):"
+    )];
+    for model in models {
+        let (Some(id), Some(name)) = (model["id"].as_str(), model["name"].as_str()) else {
+            continue;
+        };
+        let marker = if selected == Some(id) {
+            " [selected for next prompt]"
+        } else if selected.is_none() && id == default {
+            " [server default]"
+        } else {
+            ""
+        };
+        let tier = model["tier"].as_str().unwrap_or("tier unreported");
+        lines.push(format!("  {id} — {name} ({tier}){marker}"));
+    }
+    if models.is_empty() {
+        lines.push("  No selectable models were reported.".into());
+    }
+    lines.push(
+        "Use /model <id> to select an available profile; this does not claim a model is loaded."
+            .into(),
+    );
+    lines.join("\n")
+}
+
+fn select_model(api: Option<&dyn ChatApi>, requested: &str) -> Result<Option<String>, String> {
+    let api =
+        api.ok_or_else(|| "Model selection needs an authenticated Cortex session.".to_owned())?;
+    let value = api
+        .model_catalog()
+        .map_err(|_| "Model catalog could not be loaded; selection was not changed.".to_owned())?;
+    let data = &value["data"];
+    let default = data["default_model_id"]
+        .as_str()
+        .ok_or_else(|| "Cortex returned an invalid model catalog.".to_owned())?;
+    if requested == "default" {
+        return Ok(Some(default.to_owned()));
+    }
+    let found = data["models"].as_array().is_some_and(|models| {
+        models
+            .iter()
+            .any(|model| model["id"].as_str() == Some(requested))
+    });
+    found.then(|| Some(requested.to_owned())).ok_or_else(|| "That model ID is not in the current Cortex catalog. Run /model to see available IDs; selection was not changed.".to_owned())
+}
+
+fn stats_summary(api: Option<&dyn ChatApi>, chat_id: Option<&str>) -> String {
+    let Some(api) = api else {
+        return "Cortex statistics are unavailable without an authenticated session.".into();
+    };
+    let mut lines = vec!["Cortex usage and run metrics (server-reported):".to_owned()];
+    if let Some(chat_id) = chat_id {
+        match api.history(chat_id) {
+            Ok(page) => {
+                let measured = page
+                    .outputs
+                    .iter()
+                    .filter_map(|output| output.run.as_ref())
+                    .collect::<Vec<_>>();
+                if measured.is_empty() {
+                    lines.push(
+                        "Current conversation: output token and timing metrics unreported.".into(),
+                    );
+                } else {
+                    let total_ms = measured.iter().map(|run| run.total_ms).sum::<u64>();
+                    lines.push(format!(
+                        "Current conversation history page ({} outputs with timing data): {} ms total.",
+                        measured.len(), total_ms
+                    ));
+                    let token_runs = measured
+                        .iter()
+                        .filter_map(|run| run.tokens.as_ref())
+                        .collect::<Vec<_>>();
+                    if !token_runs.is_empty() {
+                        let input = token_runs.iter().map(|tokens| tokens.input).sum::<u64>();
+                        let output = token_runs.iter().map(|tokens| tokens.output).sum::<u64>();
+                        let total = token_runs.iter().map(|tokens| tokens.total).sum::<u64>();
+                        let note = if token_runs.len() == measured.len() {
+                            ""
+                        } else {
+                            " (partial; other outputs unreported)"
+                        };
+                        lines.push(format!("Current conversation tokens: input {input}, output {output}, total {total}{note}."));
+                    } else {
+                        lines.push("Current conversation tokens: unreported.".into());
+                    }
+                }
+            }
+            Err(_) => lines.push(
+                "Current conversation metrics: unreported (history endpoint unavailable).".into(),
+            ),
+        }
+    } else {
+        lines.push("Current conversation metrics: unreported (no conversation selected).".into());
+    }
+    match api.telemetry_data("/telemetry/usage") {
+        Ok(value) => {
+            let data = &value["data"];
+            let hours = data["window_hours"]
+                .as_i64()
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "unreported".into());
+            let tokens = &data["tokens"];
+            let field = |key: &str| {
+                tokens[key]
+                    .as_u64()
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "unreported".into())
+            };
+            lines.push(format!(
+                "Usage window: {hours} hours; tokens input {}, output {}, total {}.",
+                field("input"),
+                field("output"),
+                field("total")
+            ));
+        }
+        Err(_) => lines.push("Usage totals: unreported (usage endpoint unavailable).".into()),
+    }
+    match api.telemetry_data("/telemetry/stats") {
+        Ok(value)
+            if value["data"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty()) =>
+        {
+            for row in value["data"].as_array().into_iter().flatten().take(6) {
+                let kind = &row["kind"];
+                let web = kind["web_mode"].as_str().unwrap_or("unreported");
+                let thinking = kind["thinking"]
+                    .as_bool()
+                    .map(|b| if b { "on" } else { "off" })
+                    .unwrap_or("unreported");
+                let runs = row["total_runs"]
+                    .as_u64()
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "unreported".into());
+                let ms = row["avg_latency_ms"]
+                    .as_f64()
+                    .map(|n| format!("{n:.0} ms"))
+                    .unwrap_or_else(|| "unreported".into());
+                let input = row["avg_input_tokens"]
+                    .as_f64()
+                    .map(|n| format!("{n:.1}"))
+                    .unwrap_or_else(|| "unreported".into());
+                let output = row["avg_output_tokens"]
+                    .as_f64()
+                    .map(|n| format!("{n:.1}"))
+                    .unwrap_or_else(|| "unreported".into());
+                lines.push(format!("Runs web={web}, thinking={thinking}: {runs}; average latency {ms}; average tokens input {input}, output {output}."));
+            }
+        }
+        Ok(_) => lines.push("Run counts and averages: unreported (no rows returned).".into()),
+        Err(_) => {
+            lines.push("Run counts and averages: unreported (stats endpoint unavailable).".into())
+        }
+    }
+    match api.telemetry_data("/telemetry/timing") {
+        Ok(value)
+            if value["data"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty()) =>
+        {
+            let reported = value["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|row| {
+                    let ms = row["expected_ms"].as_u64()?;
+                    let kind = &row["kind"];
+                    Some(format!(
+                        "{} web / thinking {}: {ms} ms",
+                        kind["web_mode"].as_str()?,
+                        kind["thinking"]
+                            .as_bool()
+                            .map(|v| if v { "on" } else { "off" })?
+                    ))
+                })
+                .take(6)
+                .collect::<Vec<_>>();
+            lines.push(if reported.is_empty() {
+                "Timing averages: unreported.".into()
+            } else {
+                format!("Expected timings: {}.", reported.join("; "))
+            });
+        }
+        Ok(_) => lines.push("Expected timings: unreported (no rows returned).".into()),
+        Err(_) => lines.push("Expected timings: unreported (timing endpoint unavailable).".into()),
+    }
+    lines.join("\n")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_slash(
+    command: SlashCommand,
+    input: &str,
+    remote_request: bool,
+    remote_prompt: Option<&QueuedRemotePrompt>,
+    remote_api: Option<&Arc<CortexClient>>,
+    command_api: Option<&dyn ChatApi>,
+    remote: &mut Option<RemoteSessionGuard>,
+    publisher: &mut Option<RemotePublisher>,
+    thinking_visible: &mut bool,
+    agent_options: &mut AgentOptions,
+    chat_id: Option<&str>,
+    surface: &mut Surface,
+    out: &mut impl Write,
+) -> io::Result<bool> {
+    if remote_request && !slash::remote_safe(input) {
+        let message = "That command is available only in the local terminal.";
+        surface.error(out, message)?;
+        if let (Some(publisher), Some(prompt)) = (publisher.as_ref(), remote_prompt) {
+            publisher.publish(
+                RemoteEventKind::Progress,
+                command_result_payload(prompt, "unsupported", message),
+            );
+        }
+        return Ok(false);
+    }
+    let (message, result_status) =
+        match command {
+            SlashCommand::Help if remote_request => (
+                "Commands: /help, /status, /stats, /model, /web on|off|fast|medium|deep, /memory on|off, /topic, /thinking on|off, /rc on".to_owned(),
+                "completed",
+            ),
+            SlashCommand::Help => (
+                "Commands: /help, /status, /stats, /model [id], /web on|off|fast|medium|deep, /memory on|off, /topic [text|clear], /thinking on|off, /rc on, /quit".to_owned(),
+                "completed",
+            ),
+            SlashCommand::Status => (
+                format!("Next prompt settings: model {}; web {}; memory {}; topic {}; thinking {}. Phone control {}.",
+                    agent_options.model_id.as_deref().unwrap_or("server default"),
+                    if agent_options.needs_web { format!("on ({})", agent_options.web_mode) } else { "off".into() },
+                    if agent_options.use_memory { "on" } else { "off" },
+                    if agent_options.use_memory { agent_options.memory_topic.as_deref().filter(|s| !s.is_empty()).unwrap_or("default") } else { "unused" },
+                    if agent_options.thinking { "on" } else { "off" },
+                    if remote.is_some() { "enabled" } else { "disabled" }),
+                "completed",
+            ),
+            SlashCommand::Stats => (stats_summary(command_api, chat_id), "completed"),
+            SlashCommand::Models => (model_summary(command_api, agent_options.model_id.as_deref()), "completed"),
+            SlashCommand::SelectModel(id) => match select_model(command_api, &id) {
+                Ok(selected) => {
+                    agent_options.model_id = selected;
+                    (format!("Selected model for the next prompt: {}.", agent_options.model_id.as_deref().unwrap_or("server default")), "completed")
+                }
+                Err(message) => (message, "failed"),
+            },
+            SlashCommand::WebStatus => (
+                format!("Web search for the next prompt is {}.", if agent_options.needs_web { format!("on ({})", agent_options.web_mode) } else { "off".into() }),
+                "completed",
+            ),
+            SlashCommand::SetWeb { enabled, mode } => {
+                agent_options.needs_web = enabled;
+                if let Some(mode) = mode { agent_options.web_mode = mode; }
+                (format!("Web search for the next prompt is {}.", if enabled { format!("on ({})", agent_options.web_mode) } else { "off".into() }), "completed")
+            }
+            SlashCommand::MemoryStatus => (
+                format!("Memory for the next prompt is {}.", if agent_options.use_memory { "on" } else { "off" }),
+                "completed",
+            ),
+            SlashCommand::SetMemory(on) => {
+                agent_options.use_memory = on;
+                (format!("Memory for the next prompt is {}.", if on { "on" } else { "off" }), "completed")
+            }
+            SlashCommand::SetTopic(topic) => {
+                if let Some(topic) = topic {
+                    agent_options.memory_topic = (!topic.is_empty()).then_some(topic);
+                }
+                (format!("Next prompt memory topic: {}.", agent_options.memory_topic.as_deref().filter(|s| !s.is_empty()).unwrap_or("server default")), "completed")
+            }
+            SlashCommand::SetThinking(on) => {
+                agent_options.thinking = on;
+                (format!("Thinking generation mode for the next prompt is {}.", if on { "on" } else { "off" }), "completed")
+            }
+            SlashCommand::RemoteStatus => match remote.as_ref() {
+                Some(_) => (
+                    "Phone control is enabled for this session.".to_owned(),
+                    "completed",
+                ),
+                None => (
+                    "Phone control is disabled. Use /rc on to enable it.".to_owned(),
+                    "completed",
+                ),
+            },
+            SlashCommand::RemoteOn => {
+                if remote.is_some() {
+                    ("Phone control is already enabled.".to_owned(), "completed")
+                } else if let Some(api) = remote_api {
+                    match RemoteSessionGuard::register(api.clone()) {
+                    Ok(session) => {
+                        let next_publisher = session.publisher.clone();
+                        publish_command_catalog(&next_publisher);
+                        *publisher = Some(next_publisher);
+                        *remote = Some(session);
+                        ("Phone control is enabled for this session.".to_owned(), "completed")
+                    }
+                    Err(_) => {
+                        ("Phone control could not be enabled; check the connection and try again."
+                            .to_owned(), "failed")
+                    }
+                }
+                } else {
+                    (
+                        "Phone control is unavailable because no authenticated session is active."
+                            .to_owned(),
+                        "failed",
+                    )
+                }
+            }
+            SlashCommand::ThinkingStatus => (
+                format!("Thinking generation mode for the next prompt is {}; Ctrl+T controls display of server-provided thinking (currently {}).", if agent_options.thinking { "on" } else { "off" }, if *thinking_visible { "visible" } else { "hidden" }),
+                "completed",
+            ),
+            SlashCommand::Quit => {
+                surface.text(out, "\nEnding this CLI session.\n")?;
+                return Ok(true);
+            }
+        };
+    surface.text(out, &format!("\n{message}\n"))?;
+    if remote_request && let (Some(publisher), Some(prompt)) = (publisher.as_ref(), remote_prompt) {
+        publisher.publish(
+            RemoteEventKind::Progress,
+            command_result_payload(prompt, result_status, &message),
+        );
+    }
+    Ok(false)
 }
 
 impl Drop for RemoteSessionGuard {
@@ -1355,7 +1773,7 @@ fn follow_remote_turn<G: ChatApi>(
 }
 
 struct AgentInput {
-    needs_web: bool,
+    options: AgentOptions,
     text: String,
     file_ids: Vec<String>,
     workspace_context_file_id: Option<String>,
@@ -1410,12 +1828,12 @@ fn spawn_turn<G: ChatApi + 'static>(
             ..Default::default()
         };
         let result = api
-            .send_agent_with_files(
+            .send_agent_with_options(
                 chat_id.as_deref(),
                 &input.text,
                 &input.file_ids,
                 input.workspace_context_file_id.as_deref(),
-                input.needs_web,
+                &input.options,
             )
             .and_then(|stream| {
                 follow_remote_turn(
@@ -1453,7 +1871,7 @@ fn begin_turn_with_context<G: ChatApi + 'static>(
             text: prompt,
             file_ids,
             workspace_context_file_id: None,
-            needs_web: false,
+            options: AgentOptions::default(),
         },
         publisher,
         turn_context,
@@ -2925,16 +3343,16 @@ impl RemoteCommandQueue {
             let event = event.clone();
             let mut accepted_prompt = None;
             let status = match event.kind {
-                RemoteEventKind::Prompt => match event.prompt() {
-                    Ok((text, file_ids)) => {
-                        accepted_prompt = Some((text.to_owned(), file_ids));
+                RemoteEventKind::Prompt => match queued_remote_prompt(&event) {
+                    Some(prompt) => {
+                        accepted_prompt = Some(prompt);
                         if controls.active {
                             "prompt_queued"
                         } else {
                             "prompt_received"
                         }
                     }
-                    Err(_) => "invalid_prompt",
+                    None => "invalid_prompt",
                 },
                 RemoteEventKind::Cancel => {
                     if controls.active {
@@ -3144,7 +3562,7 @@ pub fn execute(options: ChatOptions, out: &mut impl Write) -> io::Result<()> {
         result.map_err(failure)?;
         return writeln!(out);
     }
-    let remote_api = options.remote_control.then(|| api.clone());
+    let remote_api = Some(api.clone());
     let action_api = api.clone();
     interactive(
         api,
@@ -3156,6 +3574,7 @@ pub fn execute(options: ChatOptions, out: &mut impl Write) -> io::Result<()> {
             mode: options.execution_mode,
             web: options.web,
             phone_api: remote_api,
+            remote_at_start: options.remote_control,
             action_api: Some(action_api),
         },
         context,
@@ -3234,12 +3653,30 @@ fn interactive<G: ChatApi + 'static>(
     context: SelectedContext,
 ) -> io::Result<()> {
     let mode = runtime.mode;
+    let mut agent_options = AgentOptions {
+        needs_web: runtime.web,
+        ..AgentOptions::default()
+    };
+    if let Some(model_id) = history
+        .as_ref()
+        .and_then(|page| page.chat.model_id.as_ref())
+    {
+        agent_options.model_id = Some(model_id.clone());
+    }
     let mut local_actions = LocalActionSession::new(runtime.action_api);
-    let remote = runtime
-        .phone_api
-        .map(|remote_api| RemoteSessionGuard::start(remote_api, out))
-        .transpose()?;
-    let remote_publisher = remote.as_ref().map(|session| session.publisher.clone());
+    let remote_api = runtime.phone_api.clone();
+    let mut remote = if runtime.remote_at_start {
+        remote_api
+            .clone()
+            .map(|remote_api| RemoteSessionGuard::start(remote_api, out))
+            .transpose()?
+    } else {
+        None
+    };
+    let mut remote_publisher = remote.as_ref().map(|session| session.publisher.clone());
+    if let Some(publisher) = remote_publisher.as_ref() {
+        publish_command_catalog(publisher);
+    }
     let _raw = RawTerminal::enter(out)?;
     let reports_key_releases = _raw.reports_key_releases();
     let colour = std::env::var_os("NO_COLOR").is_none();
@@ -3250,7 +3687,7 @@ fn interactive<G: ChatApi + 'static>(
             "Operations run as your OS account without approval prompts. Risk notices remain visible."
         )?;
     }
-    let (width, height) = crossterm::terminal::size()?;
+    let (width, mut height) = crossterm::terminal::size()?;
     let mut surface = Surface::new(width, height, colour);
     let running = history
         .as_ref()
@@ -3301,6 +3738,8 @@ fn interactive<G: ChatApi + 'static>(
         .as_ref()
         .map(|_| RemoteTurnContext::new(running.as_deref()));
     let mut editor = Editor::default();
+    let mut command_selection = slash::Selection::default();
+    let mut thinking_visible = true;
     let mut context_uploaded = context.text.is_empty();
     let mut pending_context_files: Option<Vec<String>> = None;
     let mut expanded = false;
@@ -3966,10 +4405,50 @@ fn interactive<G: ChatApi + 'static>(
         }
         if receiver.is_none()
             && Instant::now() >= remote_commands.retry_at
-            && let Some((prompt, file_ids)) = remote_commands.prompts.pop_front()
+            && let Some(prompt) = remote_commands.prompts.pop_front()
         {
+            let prompt_intent = slash::classify(&prompt.text);
+            if prompt_intent != slash::InputIntent::Prompt {
+                surface.begin_phone_turn(out)?;
+                surface.text(out, &format!("{}\n", clean(&prompt.text)))?;
+                match prompt_intent {
+                    slash::InputIntent::Command(command) => {
+                        let should_quit = execute_slash(
+                            command,
+                            &prompt.text,
+                            true,
+                            Some(&prompt),
+                            remote_api.as_ref(),
+                            Some(api.as_ref()),
+                            &mut remote,
+                            &mut remote_publisher,
+                            &mut thinking_visible,
+                            &mut agent_options,
+                            chat.as_deref(),
+                            &mut surface,
+                            out,
+                        )?;
+                        if should_quit {
+                            surface.clear(out)?;
+                            return surface.text(out, "\n");
+                        }
+                    }
+                    slash::InputIntent::UnknownCommand | slash::InputIntent::Prompt => {
+                        let message = "Unknown command. Try /help.";
+                        surface.error(out, message)?;
+                        if let Some(publisher) = remote_publisher.as_ref() {
+                            publisher.publish(
+                                RemoteEventKind::Progress,
+                                command_result_payload(&prompt, "unsupported", message),
+                            );
+                        }
+                    }
+                }
+                dirty = true;
+                continue;
+            }
             surface.begin_phone_turn(out)?;
-            surface.text(out, &format!("{}\n", clean(&prompt)))?;
+            surface.text(out, &format!("{}\n", clean(&prompt.text)))?;
             state = ChatState {
                 chat_id: chat.clone(),
                 ..Default::default()
@@ -3983,7 +4462,7 @@ fn interactive<G: ChatApi + 'static>(
                 Ok(context) => context,
                 Err(error) => {
                     surface.error(out, &format!("Phone prompt was not sent: project context could not be prepared: {error}"))?;
-                    remote_commands.prompts.push_front((prompt, file_ids));
+                    remote_commands.prompts.push_front(prompt);
                     started = None;
                     // No chat POST was sent. Back off preflight retries instead
                     // of spinning/re-uploading on every paint.
@@ -4000,9 +4479,9 @@ fn interactive<G: ChatApi + 'static>(
                 api.clone(),
                 chat.clone(),
                 AgentInput {
-                    needs_web: runtime.web,
-                    text: prompt,
-                    file_ids,
+                    options: agent_options.clone(),
+                    text: prompt.text,
+                    file_ids: prompt.file_ids,
                     workspace_context_file_id: prepared_context.file_id,
                 },
                 remote_publisher.clone(),
@@ -4021,7 +4500,11 @@ fn interactive<G: ChatApi + 'static>(
             surface.set_awaiting_approval(
                 pending_action(&state) || child_state.as_ref().is_some_and(pending_action),
             );
-            surface.paint(
+            command_selection.update(&editor.text);
+            let command_suggestions = slash::suggestions(&editor.text);
+            let visible_suggestions =
+                command_selection.visible(&command_suggestions, usize::from(height));
+            surface.paint_with_commands(
                 out,
                 &state,
                 expanded,
@@ -4032,6 +4515,10 @@ fn interactive<G: ChatApi + 'static>(
                     None
                 },
                 voice_status.as_deref(),
+                visible_suggestions,
+                command_selection.selected(visible_suggestions.len()),
+                slash::valid_token(&editor.text),
+                thinking_visible,
             )?;
             dirty = false;
         }
@@ -4044,7 +4531,10 @@ fn interactive<G: ChatApi + 'static>(
         }
         dirty = true;
         match event::read()? {
-            Event::Resize(w, h) => surface.resize(out, w, h)?,
+            Event::Resize(w, h) => {
+                surface.resize(out, w, h)?;
+                height = h;
+            }
             Event::Paste(text) if receiver.is_none() => editor.insert(&text),
             Event::Key(key)
                 if !cfg!(target_os = "android")
@@ -4100,6 +4590,18 @@ fn interactive<G: ChatApi + 'static>(
                     expanded = !expanded;
                     #[cfg(test)]
                     tests::DETAIL_STATES.lock().unwrap().push(expanded);
+                    continue;
+                }
+                if control && matches!(key.code, KeyCode::Char('t' | 'T')) {
+                    thinking_visible = !thinking_visible;
+                    surface.text(
+                        out,
+                        if thinking_visible {
+                            "\nServer-provided thinking is visible.\n"
+                        } else {
+                            "\nServer-provided thinking is hidden.\n"
+                        },
+                    )?;
                     continue;
                 }
                 if recording.is_some() {
@@ -4278,6 +4780,44 @@ fn interactive<G: ChatApi + 'static>(
                             continue;
                         }
                         let text = editor.text.clone();
+                        let suggestions = slash::suggestions(&text);
+                        let visible = command_selection.visible(&suggestions, usize::from(height));
+                        match slash::enter_intent(
+                            &text,
+                            visible,
+                            command_selection.selected(visible.len()),
+                        ) {
+                            slash::InputIntent::Command(command) => {
+                                editor.take();
+                                command_selection.update(&editor.text);
+                                let should_quit = execute_slash(
+                                    command,
+                                    &text,
+                                    false,
+                                    None,
+                                    remote_api.as_ref(),
+                                    Some(api.as_ref()),
+                                    &mut remote,
+                                    &mut remote_publisher,
+                                    &mut thinking_visible,
+                                    &mut agent_options,
+                                    chat.as_deref(),
+                                    &mut surface,
+                                    out,
+                                )?;
+                                if should_quit {
+                                    surface.clear(out)?;
+                                    return surface.text(out, "\n");
+                                }
+                                dirty = true;
+                                continue;
+                            }
+                            slash::InputIntent::UnknownCommand => {
+                                surface.error(out, "Unknown command. Try /help.")?;
+                                continue;
+                            }
+                            slash::InputIntent::Prompt => {}
+                        }
                         let file_ids = if let Some(files) = pending_context_files.as_ref() {
                             files.clone()
                         } else {
@@ -4329,7 +4869,7 @@ fn interactive<G: ChatApi + 'static>(
                             api.clone(),
                             chat.clone(),
                             AgentInput {
-                                needs_web: runtime.web,
+                                options: agent_options.clone(),
                                 text,
                                 file_ids,
                                 workspace_context_file_id: prepared_context.file_id,
@@ -4343,11 +4883,28 @@ fn interactive<G: ChatApi + 'static>(
                     KeyCode::Char(c) if !control && !key.modifiers.contains(KeyModifiers::ALT) => {
                         editor.insert(&c.to_string())
                     }
-                    KeyCode::Tab => editor.insert("\t"),
+                    KeyCode::Tab => {
+                        let suggestions = slash::suggestions(&editor.text);
+                        if let Some(suggestion) =
+                            suggestions.get(command_selection.selected(suggestions.len()))
+                        {
+                            editor.text = slash::complete(suggestion);
+                            editor.cursor = editor.text.len();
+                            command_selection.update(&editor.text);
+                        } else {
+                            editor.insert("\t");
+                        }
+                    }
                     KeyCode::Backspace => editor.backspace(),
                     KeyCode::Delete => editor.delete(),
                     KeyCode::Left => editor.left(),
                     KeyCode::Right => editor.right(),
+                    KeyCode::Up if !slash::suggestions(&editor.text).is_empty() => {
+                        command_selection.move_by(-1, slash::suggestions(&editor.text).len());
+                    }
+                    KeyCode::Down if !slash::suggestions(&editor.text).is_empty() => {
+                        command_selection.move_by(1, slash::suggestions(&editor.text).len());
+                    }
                     KeyCode::Up => {
                         let width = crossterm::terminal::size()?.0.saturating_sub(4) as usize;
                         editor.up(width);
@@ -4355,6 +4912,9 @@ fn interactive<G: ChatApi + 'static>(
                     KeyCode::Down => {
                         let width = crossterm::terminal::size()?.0.saturating_sub(4) as usize;
                         editor.down(width);
+                    }
+                    KeyCode::Esc if editor.text.starts_with('/') => {
+                        command_selection.dismiss();
                     }
                     KeyCode::Home => editor.home(),
                     KeyCode::End => editor.end(),
@@ -4381,6 +4941,138 @@ mod tests {
     static CANCELLATIONS: std::sync::Mutex<Vec<(String, String)>> =
         std::sync::Mutex::new(Vec::new());
     type SubmittedToolResult = (String, String, String, String, String);
+
+    #[test]
+    fn command_catalog_uses_typed_progress_payload_with_human_message() {
+        let payload = command_catalog_payload();
+        assert_eq!(payload["stage"], "cli_commands_v1");
+        assert_eq!(payload["message"], "CLI commands available");
+        assert_eq!(payload["command_catalog"]["version"], 1);
+        assert!(payload["command_catalog"]["commands"].is_array());
+        assert_eq!(
+            payload["command_catalog"]["commands"],
+            slash::remote_catalog()["commands"]
+        );
+    }
+
+    #[test]
+    fn slash_stats_and_model_selection_use_real_cortex_contract_values() {
+        let fixture = PaletteFixture;
+        let stats = stats_summary(Some(&fixture), Some("10000000-0000-4000-8000-000000000001"));
+        assert!(stats.contains("tokens input 120, output 35, total 155"));
+        assert!(stats.contains("history page (1 outputs with timing data): 1240 ms"));
+        assert!(stats.contains("input 48, output 16, total 64"));
+        assert!(stats.contains("4800 ms"));
+        assert_eq!(
+            select_model(Some(&fixture), "cortex-t0").unwrap(),
+            Some("cortex-t0".into())
+        );
+        assert!(select_model(Some(&fixture), "not-in-catalog").is_err());
+    }
+
+    #[test]
+    fn remote_result_serialization_keeps_model_and_stats_text_in_bounded_typed_field() {
+        let fixture = PaletteFixture;
+        let prompt = QueuedRemotePrompt {
+            command_id: 77,
+            text: "/stats".into(),
+            file_ids: Vec::new(),
+        };
+        for full_text in [
+            model_summary(Some(&fixture), Some("cortex-t0")),
+            stats_summary(Some(&fixture), Some("10000000-0000-4000-8000-000000000001")),
+        ] {
+            assert!(full_text.contains('\n'));
+            let payload = command_result_payload(&prompt, "completed", &full_text);
+            let message = payload["message"].as_str().unwrap();
+            let result = payload["command_result"]["text"].as_str().unwrap();
+            assert!(message.len() <= 256);
+            assert!(!message.chars().any(char::is_control));
+            assert_eq!(payload["command_result"]["version"], 1);
+            assert_eq!(result, full_text);
+            assert_eq!(payload["command_id"], 77);
+            assert_eq!(payload["status"], "completed");
+        }
+        let oversized = format!("{}\0tail", "x".repeat(16 * 1024));
+        let payload = command_result_payload(&prompt, "failed", &oversized);
+        let result = payload["command_result"]["text"].as_str().unwrap();
+        assert!(result.len() <= 16 * 1024);
+        assert!(result.ends_with("[Command result truncated at 16 KiB.]"));
+        assert!(!result.chars().any(|character| character == '\0'));
+        assert_eq!(payload["message"], "Command failed");
+    }
+
+    #[test]
+    fn remote_slash_results_keep_each_originating_prompt_id_and_terminal_status() {
+        let event = |id, text| RemoteEvent {
+            id,
+            kind: RemoteEventKind::Prompt,
+            payload: json!({"prompt":text,"file_ids":[]}),
+            created_at_ms: 1,
+        };
+        let first = queued_remote_prompt(&event(41, "/help")).unwrap();
+        let second = queued_remote_prompt(&event(42, "/unknown")).unwrap();
+        assert_eq!(first.text, "/help");
+        assert_eq!(second.text, "/unknown");
+        let first_result = command_result_payload(&first, "completed", "help text");
+        let second_result = command_result_payload(&second, "unsupported", "unknown command");
+        assert_eq!(first_result["stage"], "cli_command_result_v1");
+        assert_eq!(first_result["command_id"], 41);
+        assert_eq!(first_result["status"], "completed");
+        assert_eq!(second_result["command_id"], 42);
+        assert_eq!(second_result["status"], "unsupported");
+        assert_eq!(second_result["stage"], "cli_command_result_v1");
+    }
+
+    #[test]
+    fn command_result_statuses_match_the_remote_contract_for_all_outcomes() {
+        let prompt = QueuedRemotePrompt {
+            command_id: 101,
+            text: "/help".into(),
+            file_ids: Vec::new(),
+        };
+        let outcomes = [
+            ("completed", "help text", "Command completed"),
+            ("failed", "connection failed", "Command failed"),
+            (
+                "unsupported",
+                "Unknown command. Try /help.",
+                "Command unavailable",
+            ),
+            (
+                "unsupported",
+                "That command is available only in the local terminal.",
+                "Command unavailable",
+            ),
+        ];
+        for (status, text, message) in outcomes {
+            let payload = command_result_payload(&prompt, status, text);
+            assert_eq!(payload["status"], status);
+            assert_eq!(payload["message"], message);
+            assert_eq!(payload["command_result"]["version"], 1);
+            assert_eq!(payload["command_result"]["text"], text);
+            assert_eq!(payload["command_id"], 101);
+            assert_eq!(payload["stage"], "cli_command_result_v1");
+        }
+        let statuses = outcomes
+            .iter()
+            .map(|(status, text, _)| {
+                command_result_payload(&prompt, status, text)["status"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            statuses,
+            ["completed", "failed", "unsupported"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        );
+        assert!(!slash::remote_safe("/unknown"));
+        assert!(!slash::remote_safe("/quit"));
+    }
 
     struct ApprovalProgressFixture {
         states: Mutex<VecDeque<String>>,
@@ -7188,6 +7880,7 @@ mod tests {
     }
 
     struct Fixture;
+    struct PaletteFixture;
     struct SlowFrames {
         frames: VecDeque<Vec<u8>>,
         offset: usize,
@@ -7279,6 +7972,115 @@ mod tests {
             Ok(())
         }
         fn submit_tool_result(&self, _: &str, _: &str, _: &ToolResult) -> Result<(), ChatFailure> {
+            Ok(())
+        }
+    }
+
+    impl ChatApi for PaletteFixture {
+        fn send_agent_with_options(
+            &self,
+            chat: Option<&str>,
+            text: &str,
+            _file_ids: &[String],
+            _workspace_context_file_id: Option<&str>,
+            _options: &AgentOptions,
+        ) -> Result<Box<dyn Read + Send>, ChatFailure> {
+            self.send(chat, text)
+        }
+
+        fn upload_temporary_text(&self, _: &str, _: &str) -> Result<String, ChatFailure> {
+            Ok("10000000-0000-4000-8000-000000000001".into())
+        }
+
+        fn send(&self, _: Option<&str>, _: &str) -> Result<Box<dyn Read + Send>, ChatFailure> {
+            let events = [
+                (
+                    "stage",
+                    json!({"stage":"accept","status":"started","session_id":"10000000-0000-4000-8000-000000000001","output_id":"20000000-0000-4000-8000-000000000002"}),
+                ),
+                (
+                    "thinking",
+                    json!({"text":"synthetic server-provided reasoning"}),
+                ),
+                ("token", json!({"text":"Synthetic final answer."})),
+                (
+                    "done",
+                    json!({"session_id":"10000000-0000-4000-8000-000000000001","output_id":"20000000-0000-4000-8000-000000000002","total_ms":1200}),
+                ),
+            ];
+            let frames = events
+                .into_iter()
+                .enumerate()
+                .map(|(index, (name, data))| {
+                    format!(
+                        "id: {}\nevent: {name}\ndata: {}\n\n",
+                        index + 1,
+                        json!({"message":"Synthetic UI fixture","data":data})
+                    )
+                    .into_bytes()
+                })
+                .collect();
+            Ok(Box::new(SlowFrames { frames, offset: 0 }))
+        }
+
+        fn chats(&self) -> Result<Vec<ChatSummary>, ChatFailure> {
+            Ok(Vec::new())
+        }
+
+        fn history(&self, _: &str) -> Result<ChatPage, ChatFailure> {
+            Ok(ChatPage {
+                chat: ChatSummary {
+                    session_id: "10000000-0000-4000-8000-000000000001".into(),
+                    app_id: "cortex".into(),
+                    title: "Synthetic capture conversation".into(),
+                    updated_at: "2026-12-05T00:00:00Z".into(),
+                    model_id: Some("cortex-t0".into()),
+                },
+                inputs: Vec::new(),
+                outputs: vec![crate::domain::models::chat::ChatOutput {
+                    output_id: "20000000-0000-4000-8000-000000000002".into(),
+                    input_id: "30000000-0000-4000-8000-000000000003".into(),
+                    status: "completed".into(),
+                    text: "Synthetic historical answer".into(),
+                    run: Some(crate::domain::models::chat::ChatRunMetadata {
+                        total_ms: 1240,
+                        tokens: Some(crate::domain::models::chat::ChatRunTokens {
+                            input: 48,
+                            output: 16,
+                            total: 64,
+                        }),
+                    }),
+                }],
+            })
+        }
+
+        fn model_catalog(&self) -> Result<Value, ChatFailure> {
+            Ok(json!({"data": {
+                "models": [{"id":"cortex-t0","tier":"t0","name":"Cortex T0","context_tokens":8192,"capabilities":["text"]}],
+                "default_model_id":"cortex-t0"
+            }}))
+        }
+
+        fn telemetry_data(&self, route: &str) -> Result<Value, ChatFailure> {
+            match route {
+                "/telemetry/usage" => Ok(
+                    json!({"data":{"window_hours":24,"tokens":{"input":120,"output":35,"total":155}}}),
+                ),
+                "/telemetry/stats" => Ok(
+                    json!({"data":[{"kind":{"web_mode":"fast","thinking":false},"total_runs":3,"avg_latency_ms":4800.0,"avg_input_tokens":52.0,"avg_output_tokens":18.0}]}),
+                ),
+                "/telemetry/timing" => Ok(
+                    json!({"data":[{"kind":{"web_mode":"fast","thinking":false},"expected_ms":4800}]}),
+                ),
+                _ => Err(ChatFailure::InvalidInput),
+            }
+        }
+
+        fn reconnect(&self, _: &str, _: &str, _: u64) -> Result<Box<dyn Read + Send>, ChatFailure> {
+            Err(ChatFailure::InvalidInput)
+        }
+
+        fn cancel(&self, _: &str, _: &str) -> Result<(), ChatFailure> {
             Ok(())
         }
     }
@@ -7554,6 +8356,27 @@ mod tests {
         .unwrap();
         assert_eq!(*DETAIL_STATES.lock().unwrap(), vec![true, false]);
         assert!(!crossterm::terminal::is_raw_mode_enabled().unwrap());
+    }
+
+    #[test]
+    #[ignore = "actual interactive UI fixture; synthetic stream only, no account or network"]
+    fn terminal_command_palette_fixture() {
+        assert!(io::stdin().is_terminal());
+        let mut out = io::stdout().lock();
+        write!(out, "\x1b[2J\x1b[H").unwrap();
+        interactive(
+            Arc::new(PaletteFixture),
+            Some("10000000-0000-4000-8000-000000000001".into()),
+            None,
+            None,
+            &mut out,
+            InteractiveRuntime::default(),
+            SelectedContext {
+                text: String::new(),
+                omissions: Vec::new(),
+            },
+        )
+        .unwrap();
     }
     #[test]
     #[ignore = "requires an interactive terminal; uses only in-memory fixture events"]

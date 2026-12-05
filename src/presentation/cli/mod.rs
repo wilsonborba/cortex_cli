@@ -9,5 +9,6 @@ pub mod formatters;
 pub mod handlers;
 mod markdown;
 pub mod providers;
+pub mod slash;
 pub mod terminal;
 pub mod outputs {}
