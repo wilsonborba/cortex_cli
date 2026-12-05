@@ -1688,9 +1688,7 @@ fn select_model(api: Option<&dyn ChatApi>, requested: &str) -> Result<Option<Str
 }
 
 fn stats_display_lines(api: Option<&dyn ChatApi>, chat_id: Option<&str>) -> Vec<StatsDisplayLine> {
-    let mut lines = vec![StatsDisplayLine::Text(
-        "Cortex metrics · values reported by the server".into(),
-    )];
+    let mut lines = vec![StatsDisplayLine::Text("Cortex server metrics".into())];
     let Some(api) = api else {
         lines.push(StatsDisplayLine::Text(
             "No authenticated Cortex session; metrics unavailable.".into(),
@@ -1719,8 +1717,13 @@ fn stats_display_lines(api: Option<&dyn ChatApi>, chat_id: Option<&str>) -> Vec<
                     let output = tokens.iter().map(|v| v.output).sum::<u64>();
                     let total = tokens.iter().map(|v| v.total).sum::<u64>();
                     lines.push(StatsDisplayLine::Text(format!(
-                        "Current chat page · {} outputs",
-                        page.outputs.len()
+                        "Current page · {} {}",
+                        page.outputs.len(),
+                        if page.outputs.len() == 1 {
+                            "output"
+                        } else {
+                            "outputs"
+                        },
                     )));
                     lines.push(StatsDisplayLine::Table {
                         headers: vec!["Metric".into(), "Value".into()],

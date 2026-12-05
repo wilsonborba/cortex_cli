@@ -374,6 +374,33 @@ fn display_wrap(value: &str, width: usize) -> Vec<String> {
     lines
 }
 
+fn display_wrap_words(value: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in value.split_whitespace() {
+        if word.width() > width {
+            if !current.is_empty() {
+                lines.push(std::mem::take(&mut current));
+            }
+            lines.extend(display_wrap(word, width));
+            continue;
+        }
+        let required = word.width() + usize::from(!current.is_empty());
+        if current.width() + required > width {
+            lines.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(word);
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
 fn terminal_theme() -> Option<ThemeColors> {
     let background = env::var("COLORFGBG")
         .ok()?
@@ -1493,7 +1520,9 @@ impl Surface {
         for line in lines {
             match line {
                 StatsDisplayLine::Text(text) => {
-                    self.raw_text(out, &format!("\n{}\n", clean(text)))?;
+                    for part in display_wrap_words(&clean(text), self.columns.saturating_sub(1)) {
+                        self.raw_text(out, &format!("\n{part}\n"))?;
+                    }
                 }
                 StatsDisplayLine::Table { headers, rows } => {
                     self.stats_table(out, headers, rows)?;
@@ -1594,13 +1623,13 @@ impl Surface {
             for row in &rows {
                 if let Some((first_header, first_value)) = headers.first().zip(row.first()) {
                     self.raw_text(out, &format!("\n  {first_header}:\n"))?;
-                    for part in display_wrap(first_value, self.columns.saturating_sub(6)) {
+                    for part in display_wrap_words(first_value, self.columns.saturating_sub(6)) {
                         self.raw_text(out, &format!("      {part}\n"))?;
                     }
                 }
                 for (header, value) in headers.iter().skip(1).zip(row.iter().skip(1)) {
                     self.raw_text(out, &format!("    {header}:\n"))?;
-                    for part in display_wrap(value, self.columns.saturating_sub(6)) {
+                    for part in display_wrap_words(value, self.columns.saturating_sub(6)) {
                         self.raw_text(out, &format!("      {part}\n"))?;
                     }
                 }
@@ -1620,15 +1649,15 @@ impl Surface {
     ) -> io::Result<()> {
         let line_width = self.columns.saturating_sub(1).max(1);
         if self.columns < 32 {
-            for part in display_wrap(&format!("  {label}:"), line_width) {
+            for part in display_wrap_words(&format!("  {label}:"), line_width) {
                 self.raw_text(out, &format!("\n{part}\n"))?;
             }
-            for part in display_wrap(&format!("    {value}"), line_width) {
+            for part in display_wrap_words(&format!("    {value}"), line_width) {
                 self.raw_text(out, &format!("{part}\n"))?;
             }
         } else {
             let heading = format!("  {label}: {value}");
-            for part in display_wrap(&heading, line_width) {
+            for part in display_wrap_words(&heading, line_width) {
                 self.raw_text(out, &format!("\n{part}\n"))?;
             }
         }
@@ -2628,6 +2657,8 @@ mod editor_tests {
         assert!(rendered.contains("  web"));
         assert!(rendered.contains("Input share:"));
         assert!(rendered.contains("12 / 20"));
+        assert!(!rendered.contains("Inpu\nt"));
+        assert!(!rendered.contains("12 /\n20"));
         assert!(rendered.contains("123456789 tokens"));
         assert!(
             rendered
