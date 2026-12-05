@@ -501,6 +501,34 @@ fn wrapped_indented(text: &str, cells: usize) -> Vec<String> {
         .collect()
 }
 
+/// Copyable POSIX argument quoting for printable argv. Controls retain the
+/// explicit JSON preview instead of pretending an escaped string is literal.
+fn command_preview(argv: &[serde_json::Value]) -> Option<String> {
+    if argv.is_empty() {
+        return None;
+    }
+    argv.iter()
+        .map(|argument| {
+            let value = argument.as_str()?;
+            if visible_literal(value) != value {
+                return None;
+            }
+            Some(
+                if !value.is_empty()
+                    && value
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "_-./:@%=+,".contains(c))
+                {
+                    value.to_owned()
+                } else {
+                    format!("'{}'", value.replace('\'', "'\\''"))
+                },
+            )
+        })
+        .collect::<Option<Vec<_>>>()
+        .map(|parts| parts.join(" "))
+}
+
 fn operation_outcome(entry: &crate::domain::services::chat::OperationTranscriptEntry) -> String {
     let first = entry
         .output
@@ -1458,10 +1486,14 @@ impl Surface {
                     .as_array()
                     .cloned()
                     .unwrap_or_default();
-                let argv = serde_json::to_string(&argv).unwrap_or_else(|_| "[]".to_owned());
                 self.approval_line(out, 4, &format!("Directory: {}", visible_literal(cwd)))?;
-                self.approval_line(out, 4, "Command arguments (exact):")?;
-                self.approval_line(out, 6, &visible_literal(&argv))?;
+                if let Some(command) = command_preview(&argv) {
+                    self.approval_line(out, 6, &format!("$ {command}"))?;
+                } else {
+                    self.approval_line(out, 4, "Command arguments (exact JSON):")?;
+                    let argv = serde_json::to_string(&argv).unwrap_or_else(|_| "[]".to_owned());
+                    self.approval_line(out, 6, &visible_literal(&argv))?;
+                }
             }
             ToolName::ReplaceFileContent => {
                 let path = action.request.arguments["path"].as_str().unwrap_or("file");
@@ -1536,7 +1568,10 @@ impl Surface {
                         ))
                     )?;
                 }
-                self.text(out, "  \\n")?;
+                self.message_indent = " ".repeat(8.min(self.columns.saturating_sub(2)));
+                let result = self.text(out, "  \\n");
+                self.message_indent.clear();
+                result?;
                 if self.colour {
                     queue!(out, ResetColor)?;
                 }
@@ -1666,6 +1701,7 @@ impl Surface {
                 lines.push("    [Y] Yes, allow once".into());
                 lines.push("    [N] No, reject".into());
             }
+            lines.push(String::new());
         }
         let mut cursor: Option<(u16, u16)> = None;
         let mut composer_band: Option<std::ops::Range<usize>> = None;
@@ -2073,6 +2109,34 @@ mod editor_tests {
                 .all(|line| line.starts_with("    "))
         );
         assert!(narrow.message_indent.is_empty());
+    }
+
+    #[test]
+    fn command_preview_preserves_literal_arguments_and_refuses_hidden_controls() {
+        use serde_json::json;
+        assert_eq!(
+            command_preview(&[json!("cargo"), json!("test"), json!("--lib")]).unwrap(),
+            "cargo test --lib"
+        );
+        assert_eq!(
+            command_preview(&[
+                json!("printf"),
+                json!(""),
+                json!("two words"),
+                json!("$(touch marker)"),
+                json!("it's literal")
+            ])
+            .unwrap(),
+            "printf '' 'two words' '$(touch marker)' 'it'\\''s literal'"
+        );
+        for unsafe_argument in [
+            "line\nbreak",
+            "tab\tvalue",
+            "hide\u{202e}value",
+            "\u{001b}[31m",
+        ] {
+            assert!(command_preview(&[json!("printf"), json!(unsafe_argument)]).is_none());
+        }
     }
 
     #[test]
