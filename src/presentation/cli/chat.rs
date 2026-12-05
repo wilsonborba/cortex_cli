@@ -1718,37 +1718,47 @@ fn stats_display_lines(api: Option<&dyn ChatApi>, chat_id: Option<&str>) -> Vec<
                     let input = tokens.iter().map(|v| v.input).sum::<u64>();
                     let output = tokens.iter().map(|v| v.output).sum::<u64>();
                     let total = tokens.iter().map(|v| v.total).sum::<u64>();
+                    lines.push(StatsDisplayLine::Text(format!(
+                        "Current chat page · {} outputs",
+                        page.outputs.len()
+                    )));
                     lines.push(StatsDisplayLine::Table {
-                        headers: vec![
-                            "Current chat page".into(),
-                            "Timed coverage".into(),
-                            "Token coverage".into(),
-                            "Time".into(),
-                            "Input tokens".into(),
-                            "Output tokens".into(),
-                            "Total tokens".into(),
+                        headers: vec!["Metric".into(), "Value".into()],
+                        rows: vec![
+                            vec![
+                                "Timed outputs".into(),
+                                format!("{}/{}", runs.len(), page.outputs.len()),
+                            ],
+                            vec![
+                                "Token coverage".into(),
+                                format!("{}/{} outputs", tokens.len(), page.outputs.len()),
+                            ],
+                            vec!["Total time".into(), format!("{total_ms} ms")],
+                            vec![
+                                "Input tokens".into(),
+                                if tokens.is_empty() {
+                                    "unreported".into()
+                                } else {
+                                    input.to_string()
+                                },
+                            ],
+                            vec![
+                                "Output tokens".into(),
+                                if tokens.is_empty() {
+                                    "unreported".into()
+                                } else {
+                                    output.to_string()
+                                },
+                            ],
+                            vec![
+                                "Total tokens".into(),
+                                if tokens.is_empty() {
+                                    "unreported".into()
+                                } else {
+                                    total.to_string()
+                                },
+                            ],
                         ],
-                        rows: vec![vec![
-                            "Reported page".into(),
-                            format!("{}/{} outputs", runs.len(), page.outputs.len()),
-                            format!("{}/{} outputs", tokens.len(), page.outputs.len()),
-                            format!("{total_ms} ms"),
-                            if tokens.is_empty() {
-                                "unreported".into()
-                            } else {
-                                input.to_string()
-                            },
-                            if tokens.is_empty() {
-                                "unreported".into()
-                            } else {
-                                output.to_string()
-                            },
-                            if tokens.is_empty() {
-                                "unreported".into()
-                            } else {
-                                total.to_string()
-                            },
-                        ]],
                     });
                 }
             }
@@ -1761,6 +1771,7 @@ fn stats_display_lines(api: Option<&dyn ChatApi>, chat_id: Option<&str>) -> Vec<
             "Current conversation · no conversation selected".into(),
         ));
     }
+    let mut usage_lines = Vec::new();
     match api.telemetry_data("/telemetry/usage") {
         Ok(value) => {
             let data = &value["data"];
@@ -1771,8 +1782,8 @@ fn stats_display_lines(api: Option<&dyn ChatApi>, chat_id: Option<&str>) -> Vec<
             let input = data["tokens"]["input"].as_u64();
             let output = data["tokens"]["output"].as_u64();
             let total = data["tokens"]["total"].as_u64();
-            lines.push(StatsDisplayLine::Text(format!("Usage · rolling {window}")));
-            lines.push(StatsDisplayLine::Table {
+            usage_lines.push(StatsDisplayLine::Text(format!("Usage · rolling {window}")));
+            usage_lines.push(StatsDisplayLine::Table {
                 headers: vec!["Metric".into(), "Tokens".into()],
                 rows: vec![
                     vec![
@@ -1791,7 +1802,7 @@ fn stats_display_lines(api: Option<&dyn ChatApi>, chat_id: Option<&str>) -> Vec<
             });
             if let Some(total) = total.filter(|n| *n > 0) {
                 if let Some(input) = input {
-                    lines.push(StatsDisplayLine::Bar {
+                    usage_lines.push(StatsDisplayLine::Bar {
                         label: "Input share".into(),
                         value: format!("{input} / {total}"),
                         current: input,
@@ -1800,7 +1811,7 @@ fn stats_display_lines(api: Option<&dyn ChatApi>, chat_id: Option<&str>) -> Vec<
                     });
                 }
                 if let Some(output) = output {
-                    lines.push(StatsDisplayLine::Bar {
+                    usage_lines.push(StatsDisplayLine::Bar {
                         label: "Output share".into(),
                         value: format!("{output} / {total}"),
                         current: output,
@@ -1810,7 +1821,7 @@ fn stats_display_lines(api: Option<&dyn ChatApi>, chat_id: Option<&str>) -> Vec<
                 }
             }
         }
-        Err(_) => lines.push(StatsDisplayLine::Text(
+        Err(_) => usage_lines.push(StatsDisplayLine::Text(
             "Usage · unreported (endpoint unavailable)".into(),
         )),
     }
@@ -1922,6 +1933,7 @@ fn stats_display_lines(api: Option<&dyn ChatApi>, chat_id: Option<&str>) -> Vec<
             "Expected timing · unreported (endpoint unavailable)".into(),
         )),
     }
+    lines.extend(usage_lines);
     lines
 }
 
@@ -6127,11 +6139,46 @@ mod tests {
         assert!(display.iter().any(
             |line| matches!(line, StatsDisplayLine::Text(text) if text.contains("rolling 24 h"))
         ));
+        assert!(display.iter().any(|line| matches!(line,
+            StatsDisplayLine::Table { headers, rows }
+                if headers.len() == 2
+                    && headers[0] == "Metric"
+                    && headers[1] == "Value"
+                    && rows.iter().any(|row| row.len() == 2
+                        && row[0] == "Token coverage"
+                        && row[1] == "1/1 outputs")
+        )));
+        assert!(
+            display
+                .iter()
+                .rev()
+                .take(2)
+                .all(|line| matches!(line, StatsDisplayLine::Bar { .. }))
+        );
         assert_eq!(
             select_model(Some(&fixture), "cortex-t0").unwrap(),
             Some("cortex-t0".into())
         );
         assert!(select_model(Some(&fixture), "not-in-catalog").is_err());
+    }
+
+    #[test]
+    #[ignore = "interactive stats collector fixture; synthetic Cortex telemetry only"]
+    fn terminal_stats_collector_review_fixture() {
+        use std::io::IsTerminal;
+        assert!(std::io::stdin().is_terminal());
+        let mut out = std::io::stdout().lock();
+        let guard = RawTerminal::enter(&mut out).unwrap();
+        write!(out, "\x1b[2J\x1b[H").unwrap();
+        let (width, height) = crossterm::terminal::size().unwrap();
+        let mut surface = Surface::new(width, height, std::env::var_os("NO_COLOR").is_none());
+        let lines = stats_display_lines(
+            Some(&PaletteFixture),
+            Some("10000000-0000-4000-8000-000000000001"),
+        );
+        surface.stats(&mut out, &lines).unwrap();
+        let _ = crossterm::event::read().unwrap();
+        drop(guard);
     }
 
     #[test]
