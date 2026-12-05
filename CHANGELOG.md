@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.3
+
+### Features
+- Add Android Termux adapters
+
+
+### Fixes
+- Expose cortex on PATH and package native Termux targets
+
+
+### Maintenance
+- Synchronize CortexCLI 0.2.2 release
+
 ## 0.2.2
 
 ### Features
@@ -14,11 +27,17 @@
 - Integrate reviewed approval and terminal presentation
 - Format streamed responses and bound compact terminal panels
 - Render chat failures consistently
+- Integrate CortexCLI 0.2.2
 
 
 ### Maintenance
 - Synchronize CLI 0.2.1 release metadata
 - Prepare cortex cli 0.2.2
+- Finalize cli 0.2.2 changelog
+- Validate CortexCLI 0.2.2
+- Stage CortexCLI 0.2.2
+- Prepare CortexCLI 0.2.2 stable release
+- Release CortexCLI v0.2.2
 
 
 ### Tests
@@ -29,6 +48,22 @@
 - Simplify streaming prefix detection
 
 ## 0.2.1
+
+### Documentation
+- Generate CLI 0.2.1 release notes
+
+
+### Features
+- Enable selected notes in chat
+- Activate reviewed selected-note context
+
+
+### Maintenance
+- Integrate CLI 0.2.1
+- Prepare CLI 0.2.1 stable release
+- Release CLI v0.2.1
+
+## 0.2.0
 
 ### Documentation
 - Update 0.2.0 release notes
@@ -47,8 +82,6 @@
 - Bind workspace context deferrals to tool calls
 - Defer scoped actions and track tool deadlines
 - Integrate reviewed agentic harness for 0.2.0
-- Enable selected notes in chat
-- Activate reviewed selected-note context
 
 
 ### Fixes
@@ -70,7 +103,8 @@
 - Merge CLI v0.1.0 back to feature/main
 - Prepare 0.2.0 release
 - Integrate CLI 0.2.0 delivery
-- Integrate CLI 0.2.1
+- Prepare CLI 0.2.0 stable release
+- Release CLI v0.2.0
 
 
 ### Tests
