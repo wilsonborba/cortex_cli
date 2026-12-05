@@ -560,7 +560,12 @@ fn operation_outcome(entry: &crate::domain::services::chat::OperationTranscriptE
         .unwrap_or("No output");
     if matches!(
         entry.status.as_str(),
-        "Failed" | "Denied" | "Not executed" | "Outcome unknown" | "Stopped at time limit"
+        "Failed"
+            | "Denied"
+            | "Not executed"
+            | "Not run"
+            | "Outcome unknown"
+            | "Stopped at time limit"
     ) {
         return format!("{} · {}", entry.status, clipped(first, 64));
     }
@@ -632,6 +637,7 @@ fn operation_outcome_color(
         || entry.status == "Denied"
         || entry.status == "Failed"
         || entry.status == "Not executed"
+        || entry.status == "Not run"
         || entry.status == "Outcome unknown"
         || entry.status == "Stopped at time limit"
         || entry
@@ -990,7 +996,7 @@ fn operation_rows(
 
 fn operation_verb(entry: &crate::domain::services::chat::OperationTranscriptEntry) -> String {
     match (entry.kind.as_str(), entry.status.as_str()) {
-        ("Command", "Denied" | "Not executed") => "Skipped command".to_owned(),
+        ("Command", "Denied" | "Not executed" | "Not run") => "Skipped command".to_owned(),
         ("Command", "Outcome unknown") => "Command outcome unknown".to_owned(),
         ("Command", "Stopped at time limit") => "Stopped command".to_owned(),
         ("File change", "Applied") => "Updated".to_owned(),
@@ -1035,9 +1041,12 @@ fn render_activity_line(
         .find(|entry| operation_header(entry) == line)
     {
         let marker_color = match entry.status.as_str() {
-            "Failed" | "Denied" | "Not executed" | "Outcome unknown" | "Stopped at time limit" => {
-                fg(|theme| theme.failure, Color::Red)
-            }
+            "Failed"
+            | "Denied"
+            | "Not executed"
+            | "Not run"
+            | "Outcome unknown"
+            | "Stopped at time limit" => fg(|theme| theme.failure, Color::Red),
             "pending" | "running" => fg(|theme| theme.pending, Color::Yellow),
             _ => None,
         };
@@ -2214,6 +2223,7 @@ mod editor_tests {
         for status in [
             "Denied",
             "Not executed",
+            "Not run",
             "Outcome unknown",
             "Stopped at time limit",
         ] {
