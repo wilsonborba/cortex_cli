@@ -60,8 +60,8 @@ Release.
 
 The installer is usable only after an owner-authorized release publishes the
 matching archive and `SHA256SUMS` file. It does not edit shell configuration or
-sign in to Asodya. Linux release binaries use the system D-Bus and ALSA runtime
-libraries. A Secret Service session with an unlocked keyring is needed to keep
+sign in to Asodya. Linux release binaries require glibc 2.39 or newer and use the system D-Bus
+and ALSA runtime libraries. A Secret Service session with an unlocked keyring is needed to keep
 credentials between runs; microphone capture uses the system ALSA audio device.
 
 Linux builds also need the D-Bus and ALSA development packages plus `pkg-config`.

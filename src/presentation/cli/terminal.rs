@@ -1,5 +1,6 @@
 //! Inline terminal rendering. No alternate screen and no mouse capture.
 
+use super::markdown::{Markdown, Style as ResponseStyle};
 use crate::{core::terminal_text::clean, domain::services::chat::ChatState};
 use crossterm::{
     cursor::{MoveToColumn, MoveUp, Show},
@@ -501,6 +502,56 @@ fn wrapped_indented(text: &str, cells: usize) -> Vec<String> {
         .collect()
 }
 
+/// POSIX argument quoting for printable argv. Controls retain the
+/// explicit JSON preview instead of pretending an escaped string is literal.
+fn command_preview(argv: &[serde_json::Value]) -> Option<String> {
+    if argv.is_empty() {
+        return None;
+    }
+    argv.iter()
+        .enumerate()
+        .map(|(index, argument)| {
+            let value = argument.as_str()?;
+            if visible_literal(value) != value {
+                return None;
+            }
+            Some(
+                if !value.is_empty()
+                    && !(index == 0
+                        && (value.contains('=')
+                            || matches!(
+                                value,
+                                "if" | "then"
+                                    | "else"
+                                    | "elif"
+                                    | "fi"
+                                    | "for"
+                                    | "while"
+                                    | "until"
+                                    | "do"
+                                    | "done"
+                                    | "case"
+                                    | "esac"
+                                    | "in"
+                                    | "time"
+                                    | "function"
+                                    | "select"
+                                    | "coproc"
+                            )))
+                    && value
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "_-./:@%=+,".contains(c))
+                {
+                    value.to_owned()
+                } else {
+                    format!("'{}'", value.replace('\'', "'\\''"))
+                },
+            )
+        })
+        .collect::<Option<Vec<_>>>()
+        .map(|parts| parts.join(" "))
+}
+
 fn operation_outcome(entry: &crate::domain::services::chat::OperationTranscriptEntry) -> String {
     let first = entry
         .output
@@ -510,7 +561,12 @@ fn operation_outcome(entry: &crate::domain::services::chat::OperationTranscriptE
         .unwrap_or("No output");
     if matches!(
         entry.status.as_str(),
-        "Failed" | "Denied" | "Not executed" | "Outcome unknown" | "Stopped at time limit"
+        "Failed"
+            | "Denied"
+            | "Not executed"
+            | "Not run"
+            | "Outcome unknown"
+            | "Stopped at time limit"
     ) {
         return format!("{} · {}", entry.status, clipped(first, 64));
     }
@@ -582,7 +638,9 @@ fn operation_outcome_color(
         || entry.status == "Denied"
         || entry.status == "Failed"
         || entry.status == "Not executed"
+        || entry.status == "Not run"
         || entry.status == "Outcome unknown"
+        || entry.status == "Stopped at time limit"
         || entry
             .status
             .strip_prefix("exit code ")
@@ -939,6 +997,9 @@ fn operation_rows(
 
 fn operation_verb(entry: &crate::domain::services::chat::OperationTranscriptEntry) -> String {
     match (entry.kind.as_str(), entry.status.as_str()) {
+        ("Command", "Denied" | "Not executed" | "Not run") => "Skipped command".to_owned(),
+        ("Command", "Outcome unknown") => "Command outcome unknown".to_owned(),
+        ("Command", "Stopped at time limit") => "Stopped command".to_owned(),
         ("File change", "Applied") => "Updated".to_owned(),
         ("File change", _) => "Proposed".to_owned(),
         ("Command", _) => "Ran".to_owned(),
@@ -981,9 +1042,12 @@ fn render_activity_line(
         .find(|entry| operation_header(entry) == line)
     {
         let marker_color = match entry.status.as_str() {
-            "Failed" | "Denied" | "Not executed" | "Outcome unknown" | "Stopped at time limit" => {
-                fg(|theme| theme.failure, Color::Red)
-            }
+            "Failed"
+            | "Denied"
+            | "Not executed"
+            | "Not run"
+            | "Outcome unknown"
+            | "Stopped at time limit" => fg(|theme| theme.failure, Color::Red),
             "pending" | "running" => fg(|theme| theme.pending, Color::Yellow),
             _ => None,
         };
@@ -1040,7 +1104,7 @@ fn render_activity_line(
                 operation_outcome_color(entry, theme)
             }
         });
-        if let Some(color) = color {
+        if let Some(color) = color.filter(|_| colour) {
             queue!(out, SetForegroundColor(color))?;
         }
         write!(out, "{outcome}")?;
@@ -1088,7 +1152,19 @@ fn render_activity_line(
         write!(out, "{remainder}")?;
         return Ok(());
     }
-    if line.starts_with("  • Answering") || line.starts_with("  • Working") {
+    if [
+        "  • Answering",
+        "  • Working",
+        "  • Generating response",
+        "  • Loading context",
+        "  • Reasoning",
+        "  • Saving conversation",
+        "  • Returning tool result",
+        "  • Contacting Cortex",
+    ]
+    .iter()
+    .any(|prefix| line.starts_with(prefix))
+    {
         if let Some(color) = fg(|theme| theme.pending, Color::Yellow) {
             queue!(out, SetForegroundColor(color))?;
         }
@@ -1117,6 +1193,35 @@ fn render_activity_line(
         write!(out, "{}", line.strip_prefix("  •").unwrap_or(line))?;
         if colour {
             queue!(out, SetAttribute(Attribute::Reset))?;
+        }
+        return Ok(());
+    }
+    if let Some(label) = line
+        .strip_prefix("    [Y] ")
+        .or_else(|| line.strip_prefix("    [N] "))
+    {
+        let key = &line[4..7];
+        write!(out, "    ")?;
+        if colour {
+            queue!(out, SetAttribute(Attribute::Bold))?;
+            if let Some(theme) = theme {
+                queue!(out, SetBackgroundColor(theme.composer))?;
+            }
+        }
+        write!(out, "{key}")?;
+        if colour {
+            queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
+        }
+        write!(out, " {label}")?;
+        return Ok(());
+    }
+    if line.trim_start() == "Your choice (Y or N)" {
+        if let Some(color) = fg(|theme| theme.chrome, Color::Reset) {
+            queue!(out, SetForegroundColor(color))?;
+        }
+        write!(out, "{line}")?;
+        if colour {
+            queue!(out, ResetColor)?;
         }
         return Ok(());
     }
@@ -1173,6 +1278,30 @@ fn activity_rows(text: &str) -> Vec<String> {
     vec![format!("  {}", activity_summary(text))]
 }
 
+/// Keep the actual physical footer visible. Transcript rows are never erased by
+/// this selection; full tool details remain in the existing details pager.
+fn panel_window(rows: usize, footer: usize, budget: usize, cursor: Option<usize>) -> Vec<usize> {
+    if rows <= budget {
+        return (0..rows).collect();
+    }
+    let footer_rows = rows - footer;
+    if footer_rows >= budget {
+        let start = cursor
+            .map_or(rows - budget, |row| {
+                row.saturating_sub(budget - 1).max(footer)
+            })
+            .min(rows - budget);
+        return (start..start + budget).collect();
+    }
+    let spare = budget - footer_rows;
+    if spare == 0 {
+        return (footer..rows).collect();
+    }
+    let mut keep = vec![0];
+    keep.extend(footer.saturating_sub(spare - 1).max(1)..rows);
+    keep
+}
+
 pub struct Surface {
     columns: usize,
     height: usize,
@@ -1187,6 +1316,9 @@ pub struct Surface {
     message_band: bool,
     colour: bool,
     detail_page: usize,
+    awaiting_approval: bool,
+    response: Markdown,
+    child_response: Markdown,
     committed_operations: Vec<crate::domain::services::chat::OperationTranscriptEntry>,
 }
 impl Surface {
@@ -1205,6 +1337,9 @@ impl Surface {
             message_band: false,
             colour,
             detail_page: 0,
+            awaiting_approval: false,
+            response: Markdown::default(),
+            child_response: Markdown::default(),
             committed_operations: Vec::new(),
         }
     }
@@ -1230,6 +1365,97 @@ impl Surface {
         Ok(())
     }
     pub fn text(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
+        self.flush_responses(out)?;
+        self.raw_text(out, text)
+    }
+
+    pub fn assistant_text(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
+        let chunks = self.response.push(text);
+        self.response_chunks(out, chunks)
+    }
+
+    pub fn child_text(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
+        let chunks = self.child_response.push(text);
+        self.response_chunks(out, chunks)
+    }
+
+    fn flush_responses(&mut self, out: &mut impl Write) -> io::Result<()> {
+        let chunks = self.response.flush();
+        self.response_chunks(out, chunks)?;
+        let chunks = self.child_response.flush();
+        self.response_chunks(out, chunks)
+    }
+
+    fn response_chunks(
+        &mut self,
+        out: &mut impl Write,
+        chunks: Vec<(ResponseStyle, String)>,
+    ) -> io::Result<()> {
+        for (style, text) in chunks {
+            self.clear(out)?;
+            if self.colour {
+                queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
+                match style {
+                    ResponseStyle::Heading => queue!(out, SetAttribute(Attribute::Bold))?,
+                    ResponseStyle::Code => queue!(
+                        out,
+                        SetForegroundColor(semantic_color(
+                            terminal_theme(),
+                            |theme| theme.path,
+                            Color::Cyan
+                        ))
+                    )?,
+                    ResponseStyle::Fence => queue!(
+                        out,
+                        SetForegroundColor(semantic_color(
+                            terminal_theme(),
+                            |theme| theme.chrome,
+                            Color::Reset
+                        ))
+                    )?,
+                    ResponseStyle::Body => {}
+                }
+            }
+            self.raw_text(out, &text)?;
+            if self.colour {
+                queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn error(&mut self, out: &mut impl Write, message: &str) -> io::Result<()> {
+        self.flush_responses(out)?;
+        self.clear(out)?;
+        self.message_indent.clear();
+        self.message_band = false;
+        if self.colour {
+            queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
+        }
+        self.raw_text(out, "\n\n  ! ")?;
+        if self.colour {
+            queue!(
+                out,
+                SetForegroundColor(semantic_color(
+                    terminal_theme(),
+                    |theme| theme.failure,
+                    Color::Red
+                )),
+                SetAttribute(Attribute::Bold)
+            )?;
+        }
+        self.raw_text(out, "Error")?;
+        if self.colour {
+            queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
+        }
+        self.message_indent = "    ".into();
+        let result = self.raw_text(out, &format!("\n{}\n", clean(message).trim()));
+        self.message_indent.clear();
+        self.has_transcript_block = true;
+        result
+    }
+
+    fn raw_text(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
         self.clear(out)?;
         for (offset, c) in text.char_indices() {
             if c == '\t' {
@@ -1393,17 +1619,17 @@ impl Surface {
             self.message_band = false;
         }
         self.message_indent.clear();
-        let heading = if child {
-            "Child action needs approval"
-        } else {
-            "Action needs approval"
+        let question = match action.request.name {
+            ToolName::RunCommand => "Run this command?",
+            ToolName::ReplaceFileContent => "Apply this file change?",
+            _ => "Allow this action?",
         };
         self.text(
             out,
             if self.has_transcript_block {
-                "\n\n  • "
+                "\n\n  ? "
             } else {
-                "\n  • "
+                "\n  ? "
             },
         )?;
         if self.colour {
@@ -1413,7 +1639,10 @@ impl Surface {
                 SetForegroundColor(terminal_theme().map_or(Color::Yellow, |theme| theme.pending))
             )?;
         }
-        self.text(out, heading)?;
+        if child {
+            self.text(out, "Child · ")?;
+        }
+        self.text(out, question)?;
         if self.colour {
             queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
         }
@@ -1424,15 +1653,17 @@ impl Surface {
                     .as_array()
                     .cloned()
                     .unwrap_or_default();
-                let argv = serde_json::to_string(&argv).unwrap_or_else(|_| "[]".to_owned());
-                self.text(out, "\n    Working directory: ")?;
-                self.text(out, &visible_literal(cwd))?;
-                self.text(out, "\n    Command argv: ")?;
-                self.text(out, &visible_literal(&argv))?;
+                self.approval_line(out, 4, &format!("Directory: {}", visible_literal(cwd)))?;
+                if let Some(command) = command_preview(&argv) {
+                    self.approval_line(out, 6, &format!("$ {command}"))?;
+                } else {
+                    self.approval_line(out, 4, "Command arguments (exact JSON):")?;
+                    let argv = serde_json::to_string(&argv).unwrap_or_else(|_| "[]".to_owned());
+                    self.approval_line(out, 6, &visible_literal(&argv))?;
+                }
             }
             ToolName::ReplaceFileContent => {
                 let path = action.request.arguments["path"].as_str().unwrap_or("file");
-                self.text(out, "\n    File: ")?;
                 if self.colour {
                     queue!(
                         out,
@@ -1441,11 +1672,11 @@ impl Surface {
                         )
                     )?;
                 }
-                self.text(out, &visible_literal(path))?;
+                self.approval_line(out, 4, &visible_literal(path))?;
                 if self.colour {
                     queue!(out, ResetColor)?;
                 }
-                self.text(out, "\n    Proposed literal change (\\n marks a newline):")?;
+                self.approval_line(out, 4, "Proposed exact replacement:")?;
                 let before = action.request.arguments["find"].as_str().unwrap_or("");
                 let after = action.request.arguments["replace"].as_str().unwrap_or("");
                 self.approval_fragment(out, '-', before, false)?;
@@ -1453,9 +1684,23 @@ impl Surface {
             }
             _ => self.text(out, "\n    Unsupported action details")?,
         }
-        self.text(out, "\n    Y approve   N deny\n")?;
+        self.text(out, "\n")?;
+        self.awaiting_approval = true;
         self.has_transcript_block = true;
         out.flush()
+    }
+
+    /// A view hint only. The controller still owns the actual Y/N decision.
+    pub fn set_awaiting_approval(&mut self, pending: bool) {
+        self.awaiting_approval = pending;
+    }
+
+    fn approval_line(&mut self, out: &mut impl Write, indent: usize, text: &str) -> io::Result<()> {
+        self.text(out, "\n")?;
+        self.message_indent = " ".repeat(indent.min(self.columns.saturating_sub(2)));
+        let result = self.text(out, text);
+        self.message_indent.clear();
+        result
     }
 
     fn approval_fragment(
@@ -1472,17 +1717,31 @@ impl Surface {
         };
         let lines = fragment.split('\n').collect::<Vec<_>>();
         for (index, line) in lines.iter().enumerate() {
-            self.text(out, "\n      ")?;
             if self.colour {
                 queue!(out, SetForegroundColor(color))?;
             }
-            self.text(out, &format!("{marker} "))?;
-            self.text(out, &visible_literal(line))?;
+            self.approval_line(out, 6, &format!("{marker} {}", visible_literal(line)))?;
             if self.colour {
                 queue!(out, ResetColor)?;
             }
             if index + 1 < lines.len() {
-                self.text(out, "\n        \\n")?;
+                if self.colour {
+                    queue!(
+                        out,
+                        SetForegroundColor(semantic_color(
+                            terminal_theme(),
+                            |theme| theme.chrome,
+                            Color::Reset
+                        ))
+                    )?;
+                }
+                self.message_indent = " ".repeat(8.min(self.columns.saturating_sub(2)));
+                let result = self.text(out, "  \\n");
+                self.message_indent.clear();
+                result?;
+                if self.colour {
+                    queue!(out, ResetColor)?;
+                }
             }
         }
         if fragment.is_empty() {
@@ -1492,6 +1751,8 @@ impl Surface {
     }
 
     pub fn begin_assistant_turn(&mut self, out: &mut impl Write) -> io::Result<()> {
+        self.flush_responses(out)?;
+        self.response = Markdown::default();
         self.begin_turn(out, "•", false, false)
     }
 
@@ -1500,6 +1761,8 @@ impl Surface {
     }
 
     pub fn begin_child_turn(&mut self, out: &mut impl Write) -> io::Result<()> {
+        self.flush_responses(out)?;
+        self.child_response = Markdown::default();
         self.begin_turn(out, "• Child", false, true)
     }
 
@@ -1515,6 +1778,7 @@ impl Surface {
             self.message_band = false;
         }
         self.clear(out)?;
+        self.flush_responses(out)?;
         if self.has_transcript_block {
             write!(out, "\r\n\r\n")?;
         } else {
@@ -1588,6 +1852,9 @@ impl Surface {
         editor: Option<&Editor>,
         voice_status: Option<&str>,
     ) -> io::Result<()> {
+        if state.complete || editor.is_some() {
+            self.flush_responses(out)?;
+        }
         self.clear(out)?;
         let theme = if self.colour { terminal_theme() } else { None };
         let mut lines = activity_lines_scrolled(
@@ -1599,10 +1866,42 @@ impl Surface {
             self.detail_page,
             &self.committed_operations,
         );
+        let controls = lines
+            .last()
+            .filter(|line| line.trim_start().starts_with("Ctrl+"))
+            .cloned();
+        if controls.is_some() {
+            lines.pop();
+        }
+        let footer_start = lines.len();
+        if let Some(controls) = controls {
+            lines.push(clipped(&controls, self.columns.saturating_sub(1)));
+        }
+        if self.awaiting_approval {
+            if self.height >= 8 {
+                lines.push(String::new());
+            }
+            if self.columns < 24 {
+                lines.push("Y yes".into());
+                lines.push("N no".into());
+            } else if self.height < 12 {
+                lines.push("    [Y] Allow once".into());
+                lines.push("    [N] Reject".into());
+            } else {
+                lines.push("    Your choice (Y or N)".into());
+                lines.push("    [Y] Yes, allow once".into());
+                lines.push("    [N] No, reject".into());
+            }
+            lines.push(String::new());
+        }
         let mut cursor: Option<(u16, u16)> = None;
         let mut composer_band: Option<std::ops::Range<usize>> = None;
+        let mut composer_start = None;
         if let Some(status) = voice_status {
-            lines.push(format!("  {status}"));
+            lines.push(clipped(
+                &format!("  {status}"),
+                self.columns.saturating_sub(1),
+            ));
         }
         if let Some(editor) = editor {
             self.panel_composer_start = None;
@@ -1610,6 +1909,7 @@ impl Surface {
             let spacious_empty = editor.text.is_empty() && self.height >= 18 && tinted;
             if tinted {
                 let start = lines.len();
+                composer_start = Some(start);
                 if spacious_empty {
                     lines.push("  ".to_owned());
                 }
@@ -1633,6 +1933,7 @@ impl Surface {
                 composer_band = Some(start..lines.len());
                 cursor = Some((column, row + start as u16 + u16::from(spacious_empty)));
             } else {
+                composer_start = Some(lines.len());
                 let rule_width = self.columns.saturating_sub(4).max(1);
                 lines.push(format!("  {}", "─".repeat(rule_width)));
                 let max_rows = if self.height >= 18 {
@@ -1658,17 +1959,13 @@ impl Surface {
             } else {
                 "    Enter send   Ctrl+J newline   Hold Space dictate"
             };
-            lines.push(hint.to_owned());
+            lines.push(clipped(hint, self.columns.saturating_sub(1)));
         }
         let cursor_logical_row = cursor.map(|(_, row)| usize::from(row));
         let mut physical_widths = Vec::new();
         let mut rendered_rows = Vec::with_capacity(lines.len());
-        let logical_composer_start = self.panel_composer_start;
-        let mut physical_composer_start = None;
+        let mut physical = Vec::new();
         for (index, line) in lines.iter().enumerate() {
-            if Some(index) == logical_composer_start {
-                physical_composer_start = Some(physical_widths.len());
-            }
             let banded = composer_band
                 .as_ref()
                 .is_some_and(|range| range.contains(&index))
@@ -1685,18 +1982,36 @@ impl Surface {
             };
             rendered_rows.push(chunks.len());
             for chunk in chunks {
-                if banded {
-                    self.paint_composer_line(out, &chunk, theme.unwrap())?;
-                    physical_widths.push(self.columns.saturating_sub(1));
-                } else {
-                    write!(out, "\r\n")?;
-                    render_activity_line(out, &chunk, state, theme, self.colour)?;
-                    physical_widths.push(chunk.width());
-                }
+                physical.push((chunk, banded, index));
             }
         }
         let cursor_physical_row =
             cursor_logical_row.map(|row| rendered_rows.iter().take(row).sum::<usize>());
+        let footer_physical = physical
+            .iter()
+            .position(|(_, _, logical)| *logical >= footer_start)
+            .unwrap_or(physical.len());
+        let keep = panel_window(
+            physical.len(),
+            footer_physical,
+            self.height.saturating_sub(1).max(1),
+            cursor_physical_row,
+        );
+        let physical_composer_start = composer_start
+            .and_then(|start| keep.iter().position(|index| physical[*index].2 >= start));
+        for index in &keep {
+            let (chunk, banded, _) = &physical[*index];
+            if *banded {
+                self.paint_composer_line(out, chunk, theme.unwrap())?;
+                physical_widths.push(self.columns.saturating_sub(1));
+            } else {
+                write!(out, "\r\n")?;
+                render_activity_line(out, chunk, state, theme, self.colour)?;
+                physical_widths.push(chunk.width());
+            }
+        }
+        let cursor_physical_row =
+            cursor_physical_row.and_then(|row| keep.iter().position(|index| *index == row));
         if let Some((column, _row)) = cursor
             && let Some(last_row) = cursor_physical_row
         {
@@ -1802,6 +2117,155 @@ pub fn logo_with_metadata(
 #[cfg(test)]
 mod editor_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "interactive renderer fixture; synthetic response and errors only"]
+    fn terminal_polish_review_fixture() {
+        use std::io::IsTerminal;
+        assert!(std::io::stdin().is_terminal());
+        let kind = std::env::var("CORTEX_POLISH_FIXTURE_KIND").unwrap_or_default();
+        let mut out = std::io::stdout().lock();
+        let guard = RawTerminal::enter(&mut out).unwrap();
+        write!(out, "\x1b[2J\x1b[H").unwrap();
+        let (width, height) = crossterm::terminal::size().unwrap();
+        let mut surface = Surface::new(width, height, std::env::var_os("NO_COLOR").is_none());
+        if kind == "error" {
+            surface.begin_assistant_turn(&mut out).unwrap();
+            surface
+                .assistant_text(&mut out, "I will inspect the project files.\n")
+                .unwrap();
+            surface.error(&mut out, "The connection to Cortex was lost.\nYour completed local changes were retained; no command was run again.").unwrap();
+            surface
+                .paint(
+                    &mut out,
+                    &ChatState::default(),
+                    false,
+                    None,
+                    Some(&Editor::default()),
+                    None,
+                )
+                .unwrap();
+        } else if kind == "compact" {
+            surface
+                .text(
+                    &mut out,
+                    "Earlier transcript remains in normal scrollback.\n",
+                )
+                .unwrap();
+            let state = ChatState {
+                stage: "answer".into(),
+                operations: vec![crate::domain::services::chat::OperationTranscriptEntry {
+                    kind: "Read".into(), target: "src/features/conversation/very_long_context_file_name.rs".into(),
+                    status: "Returned".into(), elapsed_ms: 140,
+                    output: "1: This is a long line whose detail must not displace the input controls.\n2: สวัสดี olá".into(),
+                }],
+                ..Default::default()
+            };
+            let mut editor = Editor::default();
+            editor.insert("Explain this code\nสวัสดี olá");
+            surface
+                .paint(&mut out, &state, true, None, Some(&editor), None)
+                .unwrap();
+        } else {
+            surface.begin_assistant_turn(&mut out).unwrap();
+            let text = "## Result\nThe update keeps `file_id` attached to the message.\n\n### Rust example\n```rust\nfn attached(file_id: &str) -> bool {\n    !file_id.is_empty()\n}\n```\n\nสวัสดี · olá · no action was executed.\n";
+            for character in text.chars() {
+                surface
+                    .assistant_text(&mut out, &character.to_string())
+                    .unwrap();
+            }
+            surface
+                .paint(
+                    &mut out,
+                    &ChatState {
+                        complete: true,
+                        ..Default::default()
+                    },
+                    false,
+                    None,
+                    Some(&Editor::default()),
+                    None,
+                )
+                .unwrap();
+        }
+        let _ = crossterm::event::read().unwrap();
+        drop(guard);
+    }
+
+    #[test]
+    fn response_styles_retain_text_across_chunks_and_do_not_leak_into_errors() {
+        let mut surface = Surface::new(100, 24, false);
+        let mut out = Vec::new();
+        surface.begin_assistant_turn(&mut out).unwrap();
+        for chunk in ["#", "# Result\n```", "rust\nlet x = 1;\n```\n", "##"] {
+            surface.assistant_text(&mut out, chunk).unwrap();
+        }
+        surface
+            .error(&mut out, "Request failed.\nTry again.\u{1b}[31m")
+            .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("## Result"));
+        assert!(text.contains("```rust"));
+        assert!(text.contains("let x = 1;"));
+        assert!(text.contains("    ##\r\n\r\n  ! Error"));
+        assert!(text.contains("    Request failed.\r\n    Try again."));
+        assert!(!text.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn physical_panel_budget_keeps_both_decisions_and_editor_cursor_visible() {
+        let state = ChatState {
+            stage: "answer".into(),
+            operations: vec![crate::domain::services::chat::OperationTranscriptEntry {
+                kind: "Command".into(),
+                target: "long/path/".repeat(30),
+                status: "Denied".into(),
+                elapsed_ms: 0,
+                output: "many wrapped result words ".repeat(100),
+            }],
+            ..Default::default()
+        };
+        for (width, height) in [(42, 8), (24, 5), (12, 5), (80, 12)] {
+            let mut surface = Surface::new(width, height, false);
+            surface.set_awaiting_approval(true);
+            let mut out = Vec::new();
+            surface
+                .paint(
+                    &mut out,
+                    &state,
+                    true,
+                    Some(Duration::from_secs(1)),
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert!(surface.panel_rows < height, "{width}x{height}");
+            let rendered = String::from_utf8(out).unwrap();
+            assert!(rendered.contains("[Y]") || rendered.contains("Y yes"));
+            assert!(rendered.contains("[N]") || rendered.contains("N no"));
+            let mut out = Vec::new();
+            surface.set_awaiting_approval(false);
+            let editor = Editor {
+                text: "many lines\nof text\nสวัสดี".into(),
+                cursor: 0,
+                ..Default::default()
+            };
+            surface
+                .paint(
+                    &mut out,
+                    &state,
+                    true,
+                    Some(Duration::from_secs(1)),
+                    Some(&editor),
+                    None,
+                )
+                .unwrap();
+            assert!(surface.panel_rows < height);
+            assert!(surface.panel_cursor_row < surface.panel_rows);
+            surface.clear(&mut out).unwrap();
+            assert_eq!(surface.panel_rows, 0);
+        }
+    }
 
     #[test]
     fn grapheme_edits_preserve_emoji_and_combining_sequences() {
@@ -1950,7 +2414,7 @@ mod editor_tests {
             expires_at: "2030-01-01T00:00:00Z".into(),
             status: "pending".into(),
         };
-        let action = crate::domain::services::chat::PendingOutputAction {
+        let mut action = crate::domain::services::chat::PendingOutputAction {
             request,
             receipt,
             preimage: crate::domain::services::tools::ActionPreimage::File {
@@ -1962,13 +2426,124 @@ mod editor_tests {
         let mut surface = Surface::new(80, 24, false);
         let mut output = Vec::new();
         surface.approval(&mut output, &action, false).unwrap();
+        let preview = String::from_utf8(output.clone()).unwrap();
+        assert!(preview.contains("Apply this file change?"));
+        assert!(
+            !preview.contains("[Y]"),
+            "decisions belong to the live panel, not the diff"
+        );
+        surface
+            .paint(&mut output, &ChatState::default(), false, None, None, None)
+            .unwrap();
         let output = String::from_utf8(output).unwrap();
         assert!(output.contains("src/example.rs\\u{1b}[31m"));
         assert!(output.contains("- old"));
         assert!(output.contains("\\n"));
         assert!(output.contains("+ new"));
         assert!(output.contains("\\u{202e}"));
-        assert!(output.contains("Y approve   N deny"));
+        assert!(output.contains("Your choice (Y or N)"));
+        assert!(output.contains("[Y] Yes, allow once"));
+        assert!(output.contains("[N] No, reject"));
+        assert!(!output.contains("Enter approve"));
+
+        let path = "src/features/conversation/approval_prompt_with_a_long_name.rs";
+        action.request.arguments["path"] = serde_json::json!(path);
+        action.receipt.action_digest = action.request.action_digest();
+        let mut narrow = Surface::new(42, 16, false);
+        let mut output = Vec::new();
+        narrow.approval(&mut output, &action, true).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(!output.contains('\x1b'));
+        assert!(output.contains("Child · Apply this file change?"));
+        let path_rows = output
+            .lines()
+            .skip(2)
+            .take_while(|line| !line.contains("Proposed exact replacement"));
+        let reconstructed = path_rows.map(str::trim).collect::<String>();
+        assert_eq!(reconstructed, path);
+        assert!(
+            output
+                .lines()
+                .skip(2)
+                .filter(|line| !line.trim().is_empty())
+                .all(|line| line.starts_with("    "))
+        );
+        assert!(narrow.message_indent.is_empty());
+    }
+
+    #[test]
+    fn command_preview_preserves_literal_arguments_and_refuses_hidden_controls() {
+        use serde_json::json;
+        assert_eq!(
+            command_preview(&[json!("cargo"), json!("test"), json!("--lib")]).unwrap(),
+            "cargo test --lib"
+        );
+        assert_eq!(
+            command_preview(&[
+                json!("printf"),
+                json!(""),
+                json!("two words"),
+                json!("$(touch marker)"),
+                json!("it's literal")
+            ])
+            .unwrap(),
+            "printf '' 'two words' '$(touch marker)' 'it'\\''s literal'"
+        );
+        for unsafe_argument in [
+            "line\nbreak",
+            "tab\tvalue",
+            "hide\u{202e}value",
+            "\u{001b}[31m",
+        ] {
+            assert!(command_preview(&[json!("printf"), json!(unsafe_argument)]).is_none());
+        }
+        for command_word in ["FOO=bar", "if", "for", "time"] {
+            assert_eq!(
+                command_preview(&[json!(command_word), json!("argument")]).unwrap(),
+                format!("'{command_word}' argument")
+            );
+        }
+    }
+
+    #[test]
+    fn no_color_operation_outcome_does_not_emit_terminal_styles() {
+        let entry = crate::domain::services::chat::OperationTranscriptEntry {
+            kind: "Command".into(),
+            target: "cargo test".into(),
+            status: "Denied".into(),
+            elapsed_ms: 0,
+            output: "Not executed: denied by owner".into(),
+        };
+        let state = ChatState {
+            operations: vec![entry.clone()],
+            ..Default::default()
+        };
+        let line = format!("    └ {}", operation_outcome(&entry));
+        let mut output = Vec::new();
+        render_activity_line(&mut output, &line, &state, None, false).unwrap();
+        assert_eq!(String::from_utf8(output).unwrap(), line);
+    }
+
+    #[test]
+    fn denied_unknown_and_stopped_commands_have_truthful_headers() {
+        let mut entry = crate::domain::services::chat::OperationTranscriptEntry {
+            kind: "Command".into(),
+            target: "cargo test".into(),
+            status: "Denied".into(),
+            elapsed_ms: 0,
+            output: String::new(),
+        };
+        for status in [
+            "Denied",
+            "Not executed",
+            "Not run",
+            "Outcome unknown",
+            "Stopped at time limit",
+        ] {
+            entry.status = status.into();
+            assert!(!operation_header(&entry).contains("Ran"));
+            assert_eq!(operation_outcome_color(&entry, None), Color::Red);
+        }
     }
 
     #[test]
