@@ -8,10 +8,12 @@
 
 ### Fixes
 - Expose cortex on PATH and package native Termux targets
+- Preserve spaces and clarify process-only login
 
 
 ### Maintenance
 - Synchronize CortexCLI 0.2.2 release
+- Prepare CLI 0.2.3
 
 ## 0.2.2
 
