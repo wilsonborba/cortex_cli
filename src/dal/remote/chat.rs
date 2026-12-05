@@ -348,10 +348,11 @@ impl CortexClient {
             input["file_ids"] = json!(file_ids);
         }
         let (path, body) = match chat {
-            Some(id) if valid_id(id) => (format!("/chats/{id}/inputs"), input),
+            Some(id) if valid_id(id) => (format!("/chats/{id}/inputs?chat_origin=cli"), input),
             Some(_) => return Err(ChatFailure::InvalidInput),
             None => {
                 input["app_id"] = json!("cortex");
+                input["chat_origin"] = json!("cli");
                 ("/chats".into(), input)
             }
         };
@@ -908,10 +909,13 @@ impl ChatApi for CortexClient {
     }
 
     fn chats(&self) -> Result<Vec<ChatSummary>, ChatFailure> {
-        let value = self.get("/chats")?;
+        let value = self.get("/chats?chat_origin=cli")?;
         let rows: Vec<ChatSummary> = serde_json::from_value(value["data"].clone())
             .map_err(|_| ChatFailure::InvalidResponse)?;
-        if rows.iter().any(|row| !valid_id(&row.session_id)) {
+        if rows
+            .iter()
+            .any(|row| !valid_id(&row.session_id) || row.chat_origin != "cli")
+        {
             return Err(ChatFailure::InvalidResponse);
         }
         Ok(rows)
@@ -921,10 +925,10 @@ impl ChatApi for CortexClient {
         if !valid_id(id) {
             return Err(ChatFailure::InvalidInput);
         }
-        let value = self.get(&format!("/chats/{id}?limit=20"))?;
+        let value = self.get(&format!("/chats/{id}?limit=20&chat_origin=cli"))?;
         let page: ChatPage = serde_json::from_value(value["data"].clone())
             .map_err(|_| ChatFailure::InvalidResponse)?;
-        if !page.chat.session_id.eq_ignore_ascii_case(id) {
+        if !page.chat.session_id.eq_ignore_ascii_case(id) || page.chat.chat_origin != "cli" {
             return Err(ChatFailure::InvalidResponse);
         }
         Ok(page)
@@ -1097,7 +1101,7 @@ mod tests {
             let request = worker.join().unwrap();
             let (head, body) = request.split_once("\r\n\r\n").unwrap();
             let expected = id
-                .map(|id| format!("/chats/{id}/inputs"))
+                .map(|id| format!("/chats/{id}/inputs?chat_origin=cli"))
                 .unwrap_or("/chats".into());
             assert!(head.starts_with(&format!("POST /apps/cortex/v1{expected} HTTP/1.1")));
             let lower = head.to_lowercase();
@@ -1109,14 +1113,73 @@ mod tests {
             assert_eq!(value["stream"], true);
             if id.is_none() {
                 assert_eq!(value["app_id"], "cortex");
-                assert_eq!(value.as_object().unwrap().len(), 3);
+                assert_eq!(value["chat_origin"], "cli");
+                assert_eq!(value.as_object().unwrap().len(), 4);
             } else {
                 assert!(value.get("app_id").is_none());
+                assert!(value.get("chat_origin").is_none());
                 assert_eq!(value.as_object().unwrap().len(), 2);
             }
             assert!(value.get("session_id").is_none());
             assert!(value.get("user_id").is_none());
         }
+    }
+
+    #[test]
+    fn cli_chat_list_and_resume_are_origin_scoped_and_validate_responses() {
+        let chat = json!({
+            "session_id":CHAT,
+            "app_id":"cortex",
+            "chat_origin":"cli",
+            "title":"CLI conversation",
+            "updated_at":"2026-12-05T00:00:00Z",
+            "model_id":null
+        });
+        let body = json!({"message":"Chats retrieved","data":[chat.clone()]});
+        let (client, worker) = server(200, "application/json", body.to_string());
+        let rows = client.chats().unwrap();
+        let request = worker.join().unwrap();
+        assert!(request.starts_with("GET /apps/cortex/v1/chats?chat_origin=cli HTTP/1.1"));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].chat_origin, "cli");
+
+        let wrong_origin = json!({
+            "message":"Chats retrieved",
+            "data":[{ "session_id":CHAT,"app_id":"cortex","chat_origin":"web","title":"Web","updated_at":"now","model_id":null }]
+        });
+        let (client, worker) = server(200, "application/json", wrong_origin.to_string());
+        assert!(matches!(client.chats(), Err(ChatFailure::InvalidResponse)));
+        let _ = worker.join().unwrap();
+
+        let page = json!({
+            "message":"Conversation retrieved",
+            "data":{
+                "chat":chat,
+                "inputs":[],
+                "outputs":[]
+            }
+        });
+        let (client, worker) = server(200, "application/json", page.to_string());
+        let page = client.history(CHAT).unwrap();
+        let request = worker.join().unwrap();
+        assert!(request.starts_with(&format!(
+            "GET /apps/cortex/v1/chats/{CHAT}?limit=20&chat_origin=cli HTTP/1.1"
+        )));
+        assert_eq!(page.chat.chat_origin, "cli");
+
+        let web_page = json!({
+            "message":"Conversation retrieved",
+            "data":{
+                "chat":{ "session_id":CHAT,"app_id":"cortex","chat_origin":"web","title":"Web","updated_at":"now","model_id":null },
+                "inputs":[],"outputs":[]
+            }
+        });
+        let (client, worker) = server(200, "application/json", web_page.to_string());
+        assert!(matches!(
+            client.history(CHAT),
+            Err(ChatFailure::InvalidResponse)
+        ));
+        let _ = worker.join().unwrap();
     }
 
     #[test]
@@ -1130,7 +1193,7 @@ mod tests {
         let body: Value = serde_json::from_str(body).unwrap();
         assert_eq!(
             body,
-            json!({"app_id":"cortex","text":"inspect","stream":true,"use_memory":true,"needs_web":false})
+            json!({"app_id":"cortex","chat_origin":"cli","text":"inspect","stream":true,"use_memory":true,"needs_web":false})
         );
     }
 
@@ -1787,6 +1850,6 @@ mod tests {
         assert_eq!(body["app_id"], "cortex");
         assert_eq!(body["text"], "look at this");
         assert_eq!(body["stream"], true);
-        assert_eq!(body.as_object().unwrap().len(), 4);
+        assert_eq!(body.as_object().unwrap().len(), 5);
     }
 }
