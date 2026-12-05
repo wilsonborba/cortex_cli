@@ -5024,6 +5024,56 @@ mod tests {
         assert_eq!(second_result["stage"], "cli_command_result_v1");
     }
 
+    #[test]
+    fn command_result_statuses_match_the_remote_contract_for_all_outcomes() {
+        let prompt = QueuedRemotePrompt {
+            command_id: 101,
+            text: "/help".into(),
+            file_ids: Vec::new(),
+        };
+        let outcomes = [
+            ("completed", "help text", "Command completed"),
+            ("failed", "connection failed", "Command failed"),
+            (
+                "unsupported",
+                "Unknown command. Try /help.",
+                "Command unavailable",
+            ),
+            (
+                "unsupported",
+                "That command is available only in the local terminal.",
+                "Command unavailable",
+            ),
+        ];
+        for (status, text, message) in outcomes {
+            let payload = command_result_payload(&prompt, status, text);
+            assert_eq!(payload["status"], status);
+            assert_eq!(payload["message"], message);
+            assert_eq!(payload["command_result"]["version"], 1);
+            assert_eq!(payload["command_result"]["text"], text);
+            assert_eq!(payload["command_id"], 101);
+            assert_eq!(payload["stage"], "cli_command_result_v1");
+        }
+        let statuses = outcomes
+            .iter()
+            .map(|(status, text, _)| {
+                command_result_payload(&prompt, status, text)["status"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            statuses,
+            ["completed", "failed", "unsupported"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        );
+        assert!(!slash::remote_safe("/unknown"));
+        assert!(!slash::remote_safe("/quit"));
+    }
+
     struct ApprovalProgressFixture {
         states: Mutex<VecDeque<String>>,
         calls: std::sync::atomic::AtomicUsize,
