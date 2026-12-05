@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.2.2
+
+### Features
+- Route model text through terminal styles
+
+
+### Fixes
+- Separate approval choices from action previews
+- Polish command previews and approval focus
+- Honor no-color and distinguish skipped operations
+- Label pre-claim cancellation as not run
+- Integrate reviewed approval and terminal presentation
+- Format streamed responses and bound compact terminal panels
+- Render chat failures consistently
+
+
+### Maintenance
+- Synchronize CLI 0.2.1 release metadata
+
+
+### Tests
+- Add terminal fixtures for response errors and compact layout
+
 ## 0.2.1
 
 ### Documentation
