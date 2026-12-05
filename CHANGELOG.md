@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.2.0
+
+### Features
+- Define local execution policy and scoped project context
+- Derive welcome branding from the Asodya image
+- Use the selected dense ASCII brand renditions
+- Improve inline chat and operation transcript
+- Enforce execution modes and replay-safe local tool sessions
+- Reuse Cortex retrieval and parent-bound child streams
+- Compose Codex visual styling with the local harness
+- Integrate operation transcript and safe replay handling
+- Collect bounded instructions for explicit targets
+- Bind workspace context deferrals to tool calls
+- Defer scoped actions and track tool deadlines
+
+
+### Fixes
+- Retire finished approvals and reconcile accepted local outcomes
+- Suppress whisper backend diagnostics
+- Keep expanded output and multiline turns aligned
+- Retain permission mode in compact header
+- Show known command termination signals
+- Bound command output and reject special files
+- Preserve command output edges and safe file handles
+- Preserve contiguous UTF-8 command output
+- Retire accepted context calls and bind resumes
+- Keep pending approvals alive with progress
+- Isolate approval deadlines by action
+
+
+### Maintenance
+- Merge CLI v0.1.0 back to feature/main
+- Prepare 0.2.0 release
+
+
+### Tests
+- Align terminal fixture with accepted-result protocol
+- Add bounded real ASR fixture gate
+
 ## 0.1.0
 
 ### Documentation

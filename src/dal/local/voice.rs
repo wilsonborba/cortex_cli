@@ -464,6 +464,11 @@ fn transcribe_with_model(
     model: &Path,
     cancel: &Arc<AtomicBool>,
 ) -> Result<String, VoiceFailure> {
+    // whisper.cpp emits model diagnostics and decoded token text through its
+    // process-wide C logging callback even when FullParams print flags are off.
+    // With whisper-rs' default no-backend features this hook suppresses those
+    // logs; transcription errors still return through the Result below.
+    whisper_rs::install_logging_hooks();
     let path = model.to_str().ok_or(VoiceFailure::Model)?;
     let context = WhisperContext::new_with_params(path, WhisperContextParameters::default())
         .map_err(|_| VoiceFailure::Transcription)?;
@@ -835,6 +840,50 @@ mod tests {
     fn model_sha256_constants_are_full_length() {
         assert_eq!(SMALL_SHA256.len(), 64);
         assert_eq!(BASE_SHA256.len(), 64);
+    }
+
+    /// Manual offline inference check using an 18-second PCM crop of the JFK
+    /// Library inaugural recording. The source recording is identified and
+    /// marked public domain on the pinned Commons file record
+    /// (https://commons.wikimedia.org/wiki/File:JFK_inaugural_address.ogg?oldid=1302604457);
+    /// its listed source is the John F. Kennedy Presidential Library & Museum.
+    /// The crop is kept outside the repository and is supplied only through
+    /// CORTEX_ASR_PCM_F32LE.
+    #[test]
+    #[ignore = "manual CPU-only real-model gate; requires the pinned local model and public-domain fixture"]
+    fn pinned_small_model_transcribes_public_domain_speech_fixture() {
+        let fixture = std::env::var_os("CORTEX_ASR_PCM_F32LE")
+            .expect("provide the reviewed 16 kHz mono f32le fixture path");
+        let bytes = fs::read(fixture).expect("read ASR fixture");
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&bytes)),
+            "3998036b0be0cf9851bd372f3bd5cce22ea448a0832c1644c9ae0ab9365ad56e",
+            "fixture bytes differ from the reviewed public-domain crop"
+        );
+        assert_eq!(bytes.len() % std::mem::size_of::<f32>(), 0);
+        let samples: Vec<f32> = bytes
+            .chunks_exact(std::mem::size_of::<f32>())
+            .map(|chunk| f32::from_le_bytes(chunk.try_into().expect("f32 sample")))
+            .collect();
+        assert!(samples.iter().all(|sample| sample.is_finite()));
+
+        let model = model_file(SMALL_NAME).expect("resolve the standard voice model cache");
+        assert!(
+            verify_model(&model, SMALL_SHA256),
+            "the pinned model must already be cached; this offline gate will not download it"
+        );
+
+        let started = Instant::now();
+        let text = transcribe(&samples, &Arc::new(AtomicBool::new(false)))
+            .expect("production transcription path should return speech");
+        eprintln!(
+            "ASR elapsed_ms={} transcript={text}",
+            started.elapsed().as_millis()
+        );
+        assert!(
+            text.to_lowercase().contains("vice president johnson"),
+            "unexpected transcript: {text}"
+        );
     }
 
     #[test]

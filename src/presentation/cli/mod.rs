@@ -2,6 +2,7 @@
 //! formatters render, and outputs define machine-facing responses.
 
 pub mod auth;
+pub mod brand;
 pub mod chat;
 pub mod commands;
 pub mod formatters;

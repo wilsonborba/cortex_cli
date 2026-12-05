@@ -140,6 +140,10 @@ cortex --print 'Explain this idea'
 cortex --continue
 cortex --conversation <chat-id>
 cortex --remote-control
+cortex --permissions read-only
+cortex --permissions project
+cortex --dangerously-skip-permissions
+cortex --web
 ```
 
 `-p`, `-c` and `-r` are the short forms. `--resume` also selects a chat by ID.
@@ -155,7 +159,7 @@ work without mouse capture or an alternate screen.
 `--remote-control` keeps the interactive CLI connected to the Cortex phone
 session while it runs. Prompts sent from the phone enter the same chat, and
 existing file IDs attached by the phone are passed through as references; the
-CLI does not upload local files. Progress and answer text are sent back to the
+phone attachment references do not trigger arbitrary local file uploads. Progress and answer text are sent back to the
 phone. The CLI must remain open and signed in for remote control to work. A
 phone cancellation requests the same server cancellation as Ctrl+C. Phone
 approval responses are acknowledged in the terminal.
@@ -169,8 +173,33 @@ connection fails after acceptance, the client reconnects to that exact output
 and continues after the last received event. It never resends a prompt on a
 connection failure. Before acceptance, Ctrl+C disconnects; the remote request
 may continue. Resume a running conversation without a new prompt to replay and
-follow its output. No local commands or filesystem tools run from this chat
-client.
+follow its output. Interactive sessions can read/search project files, propose
+changes, run approved commands and delegate bounded child work. The CLI records
+actual operations and results in the transcript; Ctrl+O expands their details.
+
+The default permission mode is `ask`: project reads run directly; changes,
+commands and child work ask for a decision. `--permissions read-only` denies
+local changes, commands and delegation. `--permissions project` permits verified
+project file changes while arbitrary commands still ask, since a working
+directory alone does not contain a process. `--dangerously-skip-permissions`
+removes these repeated approval prompts for the local session. The selected mode
+is visible and operation notices remain visible; commands use your existing OS
+account permissions. Child operations retain the same local policy.
+
+Local execution does not require `--remote-control`. Its action binding remains
+separate from phone discovery and control. These agent features require a Cortex
+backend that explicitly supports the current agent protocol. Print mode and
+external-provider compatibility remain text-only and do not accept local
+execution or web flags.
+
+Interactive agent requests reuse caller-scoped Cortex memory retrieval.
+`--web` also enables the existing Cortex web-research flow for the session.
+Project instructions come from `AGENTS.md` between the Git project root and the
+invocation directory. Only those instruction files are attached as bounded,
+caller-owned temporary context; this instruction loader does not upload a whole
+repository or include `.env` files. Oversized or unreadable instructions stop submission explicitly
+and keep the draft for correction. Instructions cannot change the selected
+execution mode.
 
 Hold Space to dictate into the prompt, then edit the transcript before pressing
 Enter. Esc cancels recording. Audio is captured in memory and transcribed on the
