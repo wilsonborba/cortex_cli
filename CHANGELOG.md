@@ -18,10 +18,15 @@
 
 ### Maintenance
 - Synchronize CLI 0.2.1 release metadata
+- Prepare cortex cli 0.2.2
 
 
 ### Tests
 - Add terminal fixtures for response errors and compact layout
+
+
+### refactor
+- Simplify streaming prefix detection
 
 ## 0.2.1
 
