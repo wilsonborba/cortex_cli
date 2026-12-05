@@ -3046,7 +3046,7 @@ impl RemoteCommandQueue {
                 surface.text(out, "\nIgnored an invalid remote prompt.\n")?;
             }
             if status == "cancel_failed" {
-                surface.text(out, "\nThe phone cancellation request failed.\n")?;
+                surface.error(out, "The phone cancellation request failed.")?;
             }
             if status == "cancel_pending" {
                 surface.text(
@@ -3266,7 +3266,7 @@ fn interactive<G: ChatApi + 'static>(
                 .filter(|o| o.input_id == input.input_id && o.status != "running")
             {
                 surface.begin_assistant_turn(out)?;
-                surface.text(out, &format!("{}\n", clean(&output.text)))?;
+                surface.assistant_text(out, &format!("{}\n", clean(&output.text)))?;
             }
         }
     }
@@ -3288,9 +3288,9 @@ fn interactive<G: ChatApi + 'static>(
                 state.workspace_context_known = false;
             }
             Err(error) => {
-                surface.text(
+                surface.error(
                     out,
-                    &format!("\nProject instructions could not be prepared; tool actions stay paused: {error}\n"),
+                    &format!("Project instructions could not be prepared; tool actions stay paused: {error}"),
                 )?;
             }
         }
@@ -3342,9 +3342,9 @@ fn interactive<G: ChatApi + 'static>(
     }
     loop {
         if let Err(error) = local_actions.heartbeat() {
-            surface.text(
+            surface.error(
                 out,
-                &format!("\nLocal action session heartbeat failed: {error}\n"),
+                &format!("Local action session heartbeat failed: {error}"),
             )?;
         }
         if let Some(remote) = remote.as_ref() {
@@ -3373,7 +3373,7 @@ fn interactive<G: ChatApi + 'static>(
             )?;
             if remote.publisher.failed.load(Ordering::Relaxed) && !remote_delivery_reported {
                 remote_delivery_reported = true;
-                surface.text(out, "\nPhone updates stopped after a connection error.\n")?;
+                surface.error(out, "Phone updates stopped after a connection error.")?;
                 dirty = true;
             }
         }
@@ -3496,7 +3496,10 @@ fn interactive<G: ChatApi + 'static>(
                                 surface.begin_child_turn(out)?;
                                 child_answer_started = true;
                             }
-                            surface.text(out, &clean(event.data["text"].as_str().unwrap_or("")))?;
+                            surface.child_text(
+                                out,
+                                &clean(event.data["text"].as_str().unwrap_or("")),
+                            )?;
                         }
                         if !controls.stop_requested
                             && child_state.tool_request.is_some()
@@ -3542,8 +3545,7 @@ fn interactive<G: ChatApi + 'static>(
                                 }
                                 Ok(None) => {}
                                 Err(error) => {
-                                    surface
-                                        .text(out, &format!("\nChild tool failed: {error}\n"))?;
+                                    surface.error(out, &format!("Child tool failed: {error}"))?;
                                     child_state.pending_action = None;
                                 }
                             }
@@ -3583,7 +3585,7 @@ fn interactive<G: ChatApi + 'static>(
                             }
                         }
                         "failed" => {
-                            surface.text(out, "\nChild task failed.\n")?;
+                            surface.error(out, "Child task failed.")?;
                             if let Some(tracker) = child_tracker.as_mut() {
                                 observe_child_lifecycle(tracker, &event);
                             }
@@ -3609,7 +3611,7 @@ fn interactive<G: ChatApi + 'static>(
                     dirty = true;
                 }
                 BoundChildMessage::Error(error) => {
-                    surface.text(out, &format!("\nChild stream error: {error}\n"))?;
+                    surface.error(out, &format!("Child stream error: {error}"))?;
                     dirty = true;
                 }
             }
@@ -3687,7 +3689,7 @@ fn interactive<G: ChatApi + 'static>(
                     ParentEventPoll::Disconnected => {
                         if !state.complete {
                             let error = ChatFailure::IncompleteStream;
-                            surface.text(out, &format!("\n{error}\n"))?;
+                            surface.error(out, &error.to_string())?;
                             if let Some(context) = active_remote_turn.as_ref() {
                                 context.record_failure(error);
                                 publish_turn_event(
@@ -3729,7 +3731,7 @@ fn interactive<G: ChatApi + 'static>(
                                         }
                                         Err(error) => {
                                             controls.cancel_pending = false;
-                                            surface.text(out, &format!("\n{error}\n"))?;
+                                            surface.error(out, &error.to_string())?;
                                         }
                                     }
                                 }
@@ -3738,7 +3740,7 @@ fn interactive<G: ChatApi + 'static>(
                                         surface.begin_assistant_turn(out)?;
                                         assistant_started = true;
                                     }
-                                    surface.text(
+                                    surface.assistant_text(
                                         out,
                                         &cleaner.push(event.data["text"].as_str().unwrap_or("")),
                                     )?;
@@ -3788,16 +3790,13 @@ fn interactive<G: ChatApi + 'static>(
                                         Ok(None) => {}
                                         Err(ChatFailure::ExecutionOutcomeUncertain) => {
                                             state.execution_waiting = true;
-                                            surface.text(
+                                            surface.error(
                                                 out,
-                                                &format!(
-                                                    "\n{}\n",
-                                                    ChatFailure::ExecutionOutcomeUncertain
-                                                ),
+                                                &ChatFailure::ExecutionOutcomeUncertain.to_string(),
                                             )?;
                                         }
                                         Err(error) => {
-                                            surface.text(out, &format!("\n{error}\n"))?;
+                                            surface.error(out, &error.to_string())?;
                                             finished = true;
                                             break;
                                         }
@@ -3835,7 +3834,7 @@ fn interactive<G: ChatApi + 'static>(
                                         ));
                                     }
                                     if let Some(request) = state.pending_delegation.as_ref() {
-                                        surface.text(out, &format!("\nStart child agent · {}\n{}\nPress Y to approve or N to deny.\n", clean(request.arguments["role"].as_str().unwrap_or("task")), clean(request.arguments["task"].as_str().unwrap_or(""))))?;
+                                        surface.text(out, &format!("\n  ? Start child agent?\n    Role: {}\n    Task: {}\n", clean(request.arguments["role"].as_str().unwrap_or("task")), clean(request.arguments["task"].as_str().unwrap_or(""))))?;
                                     } else if let Some(action) = state
                                         .pending_action
                                         .as_ref()
@@ -3879,7 +3878,7 @@ fn interactive<G: ChatApi + 'static>(
                             }
                             Ok(false) => {}
                             Err(error) => {
-                                surface.text(out, &format!("\n{error}\n"))?;
+                                surface.error(out, &error.to_string())?;
                                 if let Some(context) = active_remote_turn.as_ref() {
                                     context.record_failure(error);
                                     publish_turn_event(
@@ -3900,7 +3899,7 @@ fn interactive<G: ChatApi + 'static>(
                         }
                     }
                     Err(error) => {
-                        surface.text(out, &format!("\n{error}\n"))?;
+                        surface.error(out, &error.to_string())?;
                         let child_live = child_tracker
                             .as_ref()
                             .is_some_and(|tracker| !tracker.terminal);
@@ -3981,7 +3980,7 @@ fn interactive<G: ChatApi + 'static>(
             let prepared_context = match prepare_workspace_context_for_turn(api.as_ref()) {
                 Ok(context) => context,
                 Err(error) => {
-                    surface.text(out, &format!("\nPhone prompt was not sent: project context could not be prepared: {error}\n"))?;
+                    surface.error(out, &format!("Phone prompt was not sent: project context could not be prepared: {error}"))?;
                     remote_commands.prompts.push_front((prompt, file_ids));
                     started = None;
                     // No chat POST was sent. Back off preflight retries instead
@@ -4012,6 +4011,14 @@ fn interactive<G: ChatApi + 'static>(
             dirty = true;
         }
         if dirty || receiver.is_some() || recording.is_some() || voice_job.is_some() {
+            let pending_action = |state: &ChatState| {
+                state.pending_action.as_ref().is_some_and(|action| {
+                    action.receipt.status == "pending" && action.receipt.matches(&action.request)
+                }) || state.pending_delegation.is_some()
+            };
+            surface.set_awaiting_approval(
+                pending_action(&state) || child_state.as_ref().is_some_and(pending_action),
+            );
             surface.paint(
                 out,
                 &state,
@@ -4197,10 +4204,7 @@ fn interactive<G: ChatApi + 'static>(
                         .map(|remote| remote.session_id.as_str())
                         .or(local_actions.session_id.as_deref());
                     let Some(session) = session else {
-                        surface.text(
-                            out,
-                            "\nApproval session unavailable; action not executed.\n",
-                        )?;
+                        surface.error(out, "Approval session unavailable; action not executed.")?;
                         if let Some(child) = child_state.as_mut()
                             && child.pending_action.is_some()
                         {
@@ -4231,10 +4235,10 @@ fn interactive<G: ChatApi + 'static>(
                             },
                         )?,
                         Err(error) => {
-                            surface.text(
+                            surface.error(
                                 out,
                                 &format!(
-                                    "\n{}: {error}\n",
+                                    "{}: {error}",
                                     if state.pending_action.as_ref().is_some_and(|action| action.completed_result.is_some()) {
                                         "Action result delivery is pending; the action will not run again"
                                     } else {
@@ -4284,7 +4288,7 @@ fn interactive<G: ChatApi + 'static>(
                                     files
                                 }
                                 Err(error) => {
-                                    surface.text(out, &format!("\n{error}\n"))?;
+                                    surface.error(out, &error.to_string())?;
                                     continue;
                                 }
                             }
@@ -4297,7 +4301,7 @@ fn interactive<G: ChatApi + 'static>(
                         ) {
                             Ok(context) => context,
                             Err(error) => {
-                                surface.text(out, &format!("\nProject instructions could not be prepared; no chat request was sent: {error}\n"))?;
+                                surface.error(out, &format!("Project instructions could not be prepared; no chat request was sent: {error}"))?;
                                 continue;
                             }
                         };
@@ -7648,28 +7652,39 @@ mod tests {
     #[ignore = "interactive visual fixture; renders a pending synthetic approval only"]
     fn terminal_approval_review_fixture() {
         assert!(io::stdin().is_terminal());
+        let fixture = std::env::var("CORTEX_APPROVAL_FIXTURE_KIND").unwrap_or_default();
+        let command = fixture == "command";
         let request = crate::domain::models::tools::ToolRequest::from_event(&json!({
             "call_id":"30000000-0000-4000-8000-000000000020",
-            "name":"replace_file_content",
-            "arguments":{"path":"example.txt","find":"old\nvalue","replace":"new\tvalue"}
+            "name":if command { "run_command" } else { "replace_file_content" },
+            "arguments":if command {
+                json!({"cwd":"workspace/packages/cli","argv":["cargo","test","--package","cortex-cli","--test","cli","--","--nocapture"]})
+            } else {
+                json!({"path":"src/features/conversation/approval_prompt.rs","find":"fn label() -> &'static str {\n    \"old\"\n}","replace":"fn label() -> &'static str {\n    \"new\"\n}"})
+            }
         }))
         .unwrap();
         let digest = request.action_digest();
+        let name = request.name.as_str().to_owned();
         let action = crate::domain::services::chat::PendingOutputAction {
             request,
             receipt: crate::domain::models::tools::OutputActionReceipt {
                 action_id: "40000000-0000-4000-8000-000000000020".into(),
                 call_id: "30000000-0000-4000-8000-000000000020".into(),
-                name: "replace_file_content".into(),
-                action_kind: "file_change".into(),
+                name,
+                action_kind: if command { "command" } else { "file_change" }.into(),
                 action_digest: digest,
                 display: "Replace the selected text in example.txt".into(),
                 expires_at: "later".into(),
                 status: "pending".into(),
             },
-            preimage: crate::domain::services::tools::ActionPreimage::File {
-                path: std::path::PathBuf::from("example.txt"),
-                digest: String::new(),
+            preimage: if command {
+                crate::domain::services::tools::ActionPreimage::Command { cwd: ".".into() }
+            } else {
+                crate::domain::services::tools::ActionPreimage::File {
+                    path: std::path::PathBuf::from("example.txt"),
+                    digest: String::new(),
+                }
             },
             completed_result: None,
         };
@@ -7679,9 +7694,38 @@ mod tests {
         let mut surface = Surface::new(
             crossterm::terminal::size().unwrap_or((80, 24)).0,
             crossterm::terminal::size().unwrap_or((80, 24)).1,
-            true,
+            std::env::var_os("NO_COLOR").is_none(),
         );
-        surface.approval(&mut output, &action, false).unwrap();
+        if fixture == "outcome" {
+            let state = ChatState {
+                stage: "answer".into(),
+                operations: vec![crate::domain::services::chat::OperationTranscriptEntry {
+                    kind: "Command".into(),
+                    target: "cargo test".into(),
+                    status: "Denied".into(),
+                    elapsed_ms: 0,
+                    output: "Not executed: command was rejected.".into(),
+                }],
+                ..Default::default()
+            };
+            surface
+                .paint(
+                    &mut output,
+                    &state,
+                    true,
+                    Some(Duration::from_secs(1)),
+                    None,
+                    None,
+                )
+                .unwrap();
+        } else {
+            surface
+                .approval(&mut output, &action, fixture == "child")
+                .unwrap();
+            surface
+                .paint(&mut output, &ChatState::default(), false, None, None, None)
+                .unwrap();
+        }
         let _ = crossterm::event::read().unwrap();
         crossterm::terminal::disable_raw_mode().unwrap();
         std::process::exit(0);

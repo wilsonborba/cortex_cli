@@ -7,6 +7,7 @@ pub mod chat;
 pub mod commands;
 pub mod formatters;
 pub mod handlers;
+mod markdown;
 pub mod providers;
 pub mod terminal;
 pub mod outputs {}
