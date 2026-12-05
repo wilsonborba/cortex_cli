@@ -21,6 +21,12 @@ fn io_error(error: AuthFailure) -> io::Error {
 }
 
 pub fn execute(command: Command, output: &mut impl Write) -> io::Result<()> {
+    if cfg!(target_os = "android") && command == Command::Logout {
+        return writeln!(
+            output,
+            "Termux has no saved session. This does not sign out another running Cortex process."
+        );
+    }
     let gateway = GatewayClient::new(settings::GATEWAY_URL).map_err(io_error)?;
     let mut service = AuthService::new(gateway, OsSessionStore);
     if command == Command::Logout {

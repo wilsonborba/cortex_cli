@@ -1,6 +1,6 @@
 [package]
 name = "cortex-cli"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 rust-version = "1.91.1"
 description = "Cortex command-line client for macOS and Linux"
@@ -8,7 +8,6 @@ publish = false
 
 [dependencies]
 base64 = "=0.22.1"
-cpal = "=0.16.0"
 crossterm = { version = "=0.29.0", default-features = false, features = ["events", "bracketed-paste"] }
 fernet = { version = "=0.2.2", default-features = false, features = ["rustcrypto"] }
 rand = "=0.9.5"
@@ -19,6 +18,9 @@ sha2 = "=0.10.9"
 zeroize = "=1.9.1"
 unicode-width = "=0.2.3"
 unicode-segmentation = "=1.13.3"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+cpal = "=0.16.0"
 whisper-rs = "=0.16.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]

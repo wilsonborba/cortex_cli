@@ -49,8 +49,14 @@ fn invalid_arguments_fail_without_echoing_potential_credentials() {
 fn help_documents_voice_model_removal_and_space_dictation() {
     let output = run(&["--help"]);
     let text = String::from_utf8(output.stdout).unwrap();
-    assert!(text.contains("voice --remove-model"));
-    assert!(text.contains("hold Space to dictate"));
+    if cfg!(target_os = "android") {
+        assert!(!text.contains("voice --remove-model"));
+        assert!(!text.contains("hold Space to dictate"));
+        assert!(text.contains("login in this process only"));
+    } else {
+        assert!(text.contains("voice --remove-model"));
+        assert!(text.contains("hold Space to dictate"));
+    }
 }
 
 #[test]

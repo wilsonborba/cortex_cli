@@ -1,6 +1,6 @@
 # Cortex CLI
 
-Cortex in the terminal for Linux and macOS. Sign in through the normal Asodya
+Cortex in the terminal for Linux, macOS and Termux on Android 8 or newer. Sign in through the normal Asodya
 browser flow, then use an inline conversation or print one answer.
 
 ## Build and install
@@ -21,18 +21,24 @@ installer command:
 curl -fsSL https://cortex.asodya.com/install.sh | bash
 ```
 
-This installs to `~/.local/bin/cortex` by default and does not edit shell
-configuration. The command works only after an owner-authorized stable release
-and its checksum manifest are published.
-The CLI package targets x86_64 and aarch64 Linux, plus Intel and Apple silicon
-macOS; each archive must be built on its matching native platform. Android and
-iOS are not CLI package targets. The installer verifies SHA-256 checksums and
-does not claim or verify a release signature.
+The default installer selects a standard command directory already on your
+`PATH`, so you can run `cortex` immediately. Termux uses `$PREFIX/bin`.
+Linux/macOS prefer a writable user bin directory already on `PATH`; otherwise,
+installation in `/usr/local/bin` can request your normal `sudo` password.
+The installer does not edit shell profiles. If no standard directory is on
+`PATH`, it stops with instructions instead of reporting an unusable installation.
+Use `--install-dir /absolute/path` for an explicit destination; then run the
+printed absolute command if that directory is outside `PATH`.
+
+Packages cover x86_64 and arm64 Linux, Intel and Apple silicon macOS, and native
+x86_64/arm64 Termux. Desktop packages build on their matching native platform;
+Termux packages use the pinned Android NDK and Bionic ABI. iOS is not a CLI
+package target. The installer verifies SHA-256 checksums, archive contents and
+executable startup before atomic replacement. It does not verify a release signature.
 
 Cargo installs `cortex` into its bin directory. Add that directory to your `PATH`.
-No account or provider credential is needed for these commands. A versioned
-release installer is prepared in `scripts/install.sh`; it downloads only the
-requested Linux or macOS build and verifies its SHA-256 entry before installing.
+No account or provider credential is needed for `--help` or `--version`.
+A versioned release installer is available in `scripts/install.sh`.
 Preview the selected asset and destination without network access or writes:
 
 ```sh
@@ -52,9 +58,9 @@ The package script writes a one-file archive and appends its SHA-256 entry to
 `SHA256SUMS`; release upload and tagging remain owner-controlled. A stable
 version tag matching `Cargo.toml` runs the native build matrix. A manual
 workflow run builds the selected ref using its `Cargo.toml` version, so candidate
-assets can be checked before making a release tag. After all four native builds
+assets can be checked before making a release tag. After all four desktop and two Android builds
 pass, the workflow uploads a `cortex-release-v<version>` artifact containing the
-four versioned archives and one complete `SHA256SUMS` file. Per-target build
+six versioned archives and one complete `SHA256SUMS` file. Per-target build
 artifacts are also retained for 14 days. The workflow does not publish a GitHub
 Release.
 
@@ -86,6 +92,13 @@ pending login through the gateway.
 The success message shows the approximate login location when available. A country
 code is used when no localized country name is available. Unknown location shows
 `Logged in`.
+
+On Termux, secure credential persistence is unavailable. Start `cortex` and
+complete login in the same process; each new invocation needs a new login.
+A separate `cortex login` cannot persist a session for the next command.
+Provider key storage, telemetry consent and microphone dictation are unavailable
+on Termux. The CLI does not use mock storage or save tokens in plain files.
+Desktop microphone and keyring support remain available as described below.
 
 The OS keyring stores only this device session. Linux needs an unlocked Secret
 Service keyring; macOS uses Keychain. The CLI never saves credentials in a plain
