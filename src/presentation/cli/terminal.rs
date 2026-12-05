@@ -46,6 +46,7 @@ pub enum StatsDisplayLine {
 
 pub struct RawTerminal {
     keyboard_enhancement: bool,
+    reset_color: bool,
 }
 impl RawTerminal {
     pub fn enter(output: &mut impl Write) -> io::Result<Self> {
@@ -54,6 +55,7 @@ impl RawTerminal {
             crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
         let guard = Self {
             keyboard_enhancement,
+            reset_color: env::var_os("NO_COLOR").is_none(),
         };
         execute!(output, EnableBracketedPaste)?;
         if keyboard_enhancement {
@@ -80,11 +82,13 @@ impl Drop for RawTerminal {
                 io::stdout(),
                 PopKeyboardEnhancementFlags,
                 DisableBracketedPaste,
-                Show,
-                ResetColor
+                Show
             );
         } else {
-            let _ = execute!(io::stdout(), DisableBracketedPaste, Show, ResetColor);
+            let _ = execute!(io::stdout(), DisableBracketedPaste, Show);
+        }
+        if self.reset_color {
+            let _ = execute!(io::stdout(), ResetColor);
         }
     }
 }
