@@ -1618,9 +1618,19 @@ impl Surface {
         total: u64,
         color: StatsBarColor,
     ) -> io::Result<()> {
-        let heading = format!("  {label}: {value}");
-        for part in display_wrap(&heading, self.columns) {
-            self.raw_text(out, &format!("\n{part}\n"))?;
+        let line_width = self.columns.saturating_sub(1).max(1);
+        if self.columns < 32 {
+            for part in display_wrap(&format!("  {label}:"), line_width) {
+                self.raw_text(out, &format!("\n{part}\n"))?;
+            }
+            for part in display_wrap(&format!("    {value}"), line_width) {
+                self.raw_text(out, &format!("{part}\n"))?;
+            }
+        } else {
+            let heading = format!("  {label}: {value}");
+            for part in display_wrap(&heading, line_width) {
+                self.raw_text(out, &format!("\n{part}\n"))?;
+            }
         }
         self.raw_text(out, "  ")?;
         let width = self.columns.saturating_sub(6).clamp(1, 28);
@@ -2616,7 +2626,8 @@ mod editor_tests {
         assert!(!rendered.contains('\u{1b}'));
         assert!(rendered.contains("  Mode  入力"));
         assert!(rendered.contains("  web"));
-        assert!(rendered.contains("Input share: 12 / 20"));
+        assert!(rendered.contains("Input share:"));
+        assert!(rendered.contains("12 / 20"));
         assert!(rendered.contains("123456789 tokens"));
         assert!(
             rendered
