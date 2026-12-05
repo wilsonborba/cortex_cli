@@ -34,15 +34,15 @@ impl Markdown {
                 self.prefix.push(c);
                 let prefix = self.prefix.trim_start_matches(' ');
                 let spaces = self.prefix.len() - prefix.len();
-                if c != '\n' && spaces <= 3 {
-                    if prefix.is_empty()
+                if c != '\n'
+                    && spaces <= 3
+                    && (prefix.is_empty()
                         || (prefix.chars().all(|c| c == '#') && prefix.len() <= 6)
                         || (matches!(prefix.chars().next(), Some('`' | '~'))
-                            && prefix.chars().all(|c| Some(c) == prefix.chars().next())
-                            && prefix.len() < 3)
-                    {
-                        continue;
-                    }
+                            && prefix.chars().all(|c| prefix.starts_with(c))
+                            && prefix.len() < 3))
+                {
+                    continue;
                 }
                 let hashes = prefix.chars().take_while(|c| *c == '#').count();
                 let fence = prefix.chars().next().filter(|c| matches!(c, '`' | '~'));
