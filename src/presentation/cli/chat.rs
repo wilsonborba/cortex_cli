@@ -1187,11 +1187,47 @@ fn command_catalog_payload() -> Value {
 }
 
 fn command_result_payload(prompt: &QueuedRemotePrompt, status: &str, message: &str) -> Value {
+    const MAX_TEXT_BYTES: usize = 16 * 1024;
+    const TRUNCATION_MARKER: &str = "\n[Command result truncated at 16 KiB.]";
+    let sanitized = message
+        .chars()
+        .map(|character| {
+            if character == '\n' || character == '\t' || !character.is_control() {
+                character
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>();
+    let mut text = if sanitized.len() <= MAX_TEXT_BYTES {
+        sanitized
+    } else {
+        let prefix_limit = MAX_TEXT_BYTES - TRUNCATION_MARKER.len();
+        let mut prefix = String::with_capacity(prefix_limit);
+        for character in sanitized.chars() {
+            if prefix.len() + character.len_utf8() > prefix_limit {
+                break;
+            }
+            prefix.push(character);
+        }
+        prefix.push_str(TRUNCATION_MARKER);
+        prefix
+    };
+    if text.trim().is_empty() {
+        text = "Command completed with no display text.".into();
+    }
+    let progress_message = match status {
+        "completed" => "Command completed",
+        "failed" => "Command failed",
+        "unsupported" => "Command unavailable",
+        _ => "Command finished",
+    };
     json!({
         "stage": "cli_command_result_v1",
-        "message": message,
+        "message": progress_message,
         "command_id": prompt.command_id,
         "status": status,
+        "command_result": {"version":1,"text":text},
     })
 }
 
@@ -4932,6 +4968,38 @@ mod tests {
             Some("cortex-t0".into())
         );
         assert!(select_model(Some(&fixture), "not-in-catalog").is_err());
+    }
+
+    #[test]
+    fn remote_result_serialization_keeps_model_and_stats_text_in_bounded_typed_field() {
+        let fixture = PaletteFixture;
+        let prompt = QueuedRemotePrompt {
+            command_id: 77,
+            text: "/stats".into(),
+            file_ids: Vec::new(),
+        };
+        for full_text in [
+            model_summary(Some(&fixture), Some("cortex-t0")),
+            stats_summary(Some(&fixture), Some("10000000-0000-4000-8000-000000000001")),
+        ] {
+            assert!(full_text.contains('\n'));
+            let payload = command_result_payload(&prompt, "completed", &full_text);
+            let message = payload["message"].as_str().unwrap();
+            let result = payload["command_result"]["text"].as_str().unwrap();
+            assert!(message.len() <= 256);
+            assert!(!message.chars().any(char::is_control));
+            assert_eq!(payload["command_result"]["version"], 1);
+            assert_eq!(result, full_text);
+            assert_eq!(payload["command_id"], 77);
+            assert_eq!(payload["status"], "completed");
+        }
+        let oversized = format!("{}\0tail", "x".repeat(16 * 1024));
+        let payload = command_result_payload(&prompt, "failed", &oversized);
+        let result = payload["command_result"]["text"].as_str().unwrap();
+        assert!(result.len() <= 16 * 1024);
+        assert!(result.ends_with("[Command result truncated at 16 KiB.]"));
+        assert!(!result.chars().any(|character| character == '\0'));
+        assert_eq!(payload["message"], "Command failed");
     }
 
     #[test]

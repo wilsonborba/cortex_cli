@@ -53,6 +53,11 @@ pub const COMMANDS: &[CommandSuggestion] = &[
         remote_safe: true,
     },
     CommandSuggestion {
+        command: "/web on",
+        description: "enable web search using the current mode",
+        remote_safe: true,
+    },
+    CommandSuggestion {
         command: "/web off",
         description: "disable web search for the next prompt",
         remote_safe: true,
@@ -471,6 +476,8 @@ mod tests {
             }));
         }
         assert!(commands.iter().all(|entry| entry["name"] != "/quit"));
+        assert!(commands.iter().all(|entry| entry["name"] != "/rc on"));
+        assert!(commands.iter().all(|entry| entry["name"] != "/web on"));
     }
 
     #[test]
@@ -483,6 +490,7 @@ mod tests {
         assert!(remote_safe("/stats"));
         assert!(remote_safe("/model cortex-t0"));
         assert!(remote_safe("/web off"));
+        assert!(remote_safe("/web on"));
         assert!(remote_safe("/web deep"));
         assert!(remote_safe("/memory on"));
         assert!(remote_safe("/topic project notes"));
