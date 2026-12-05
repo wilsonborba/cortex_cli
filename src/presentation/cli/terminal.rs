@@ -501,20 +501,42 @@ fn wrapped_indented(text: &str, cells: usize) -> Vec<String> {
         .collect()
 }
 
-/// Copyable POSIX argument quoting for printable argv. Controls retain the
+/// POSIX argument quoting for printable argv. Controls retain the
 /// explicit JSON preview instead of pretending an escaped string is literal.
 fn command_preview(argv: &[serde_json::Value]) -> Option<String> {
     if argv.is_empty() {
         return None;
     }
     argv.iter()
-        .map(|argument| {
+        .enumerate()
+        .map(|(index, argument)| {
             let value = argument.as_str()?;
             if visible_literal(value) != value {
                 return None;
             }
             Some(
                 if !value.is_empty()
+                    && !(index == 0
+                        && (value.contains('=')
+                            || matches!(
+                                value,
+                                "if" | "then"
+                                    | "else"
+                                    | "elif"
+                                    | "fi"
+                                    | "for"
+                                    | "while"
+                                    | "until"
+                                    | "do"
+                                    | "done"
+                                    | "case"
+                                    | "esac"
+                                    | "in"
+                                    | "time"
+                                    | "function"
+                                    | "select"
+                                    | "coproc"
+                            )))
                     && value
                         .chars()
                         .all(|c| c.is_ascii_alphanumeric() || "_-./:@%=+,".contains(c))
@@ -611,6 +633,7 @@ fn operation_outcome_color(
         || entry.status == "Failed"
         || entry.status == "Not executed"
         || entry.status == "Outcome unknown"
+        || entry.status == "Stopped at time limit"
         || entry
             .status
             .strip_prefix("exit code ")
@@ -967,6 +990,9 @@ fn operation_rows(
 
 fn operation_verb(entry: &crate::domain::services::chat::OperationTranscriptEntry) -> String {
     match (entry.kind.as_str(), entry.status.as_str()) {
+        ("Command", "Denied" | "Not executed") => "Skipped command".to_owned(),
+        ("Command", "Outcome unknown") => "Command outcome unknown".to_owned(),
+        ("Command", "Stopped at time limit") => "Stopped command".to_owned(),
         ("File change", "Applied") => "Updated".to_owned(),
         ("File change", _) => "Proposed".to_owned(),
         ("Command", _) => "Ran".to_owned(),
@@ -1068,7 +1094,7 @@ fn render_activity_line(
                 operation_outcome_color(entry, theme)
             }
         });
-        if let Some(color) = color {
+        if let Some(color) = color.filter(|_| colour) {
             queue!(out, SetForegroundColor(color))?;
         }
         write!(out, "{outcome}")?;
@@ -1116,7 +1142,19 @@ fn render_activity_line(
         write!(out, "{remainder}")?;
         return Ok(());
     }
-    if line.starts_with("  • Answering") || line.starts_with("  • Working") {
+    if [
+        "  • Answering",
+        "  • Working",
+        "  • Generating response",
+        "  • Loading context",
+        "  • Reasoning",
+        "  • Saving conversation",
+        "  • Returning tool result",
+        "  • Contacting Cortex",
+    ]
+    .iter()
+    .any(|prefix| line.starts_with(prefix))
+    {
         if let Some(color) = fg(|theme| theme.pending, Color::Yellow) {
             queue!(out, SetForegroundColor(color))?;
         }
@@ -2136,6 +2174,52 @@ mod editor_tests {
             "\u{001b}[31m",
         ] {
             assert!(command_preview(&[json!("printf"), json!(unsafe_argument)]).is_none());
+        }
+        for command_word in ["FOO=bar", "if", "for", "time"] {
+            assert_eq!(
+                command_preview(&[json!(command_word), json!("argument")]).unwrap(),
+                format!("'{command_word}' argument")
+            );
+        }
+    }
+
+    #[test]
+    fn no_color_operation_outcome_does_not_emit_terminal_styles() {
+        let entry = crate::domain::services::chat::OperationTranscriptEntry {
+            kind: "Command".into(),
+            target: "cargo test".into(),
+            status: "Denied".into(),
+            elapsed_ms: 0,
+            output: "Not executed: denied by owner".into(),
+        };
+        let state = ChatState {
+            operations: vec![entry.clone()],
+            ..Default::default()
+        };
+        let line = format!("    └ {}", operation_outcome(&entry));
+        let mut output = Vec::new();
+        render_activity_line(&mut output, &line, &state, None, false).unwrap();
+        assert_eq!(String::from_utf8(output).unwrap(), line);
+    }
+
+    #[test]
+    fn denied_unknown_and_stopped_commands_have_truthful_headers() {
+        let mut entry = crate::domain::services::chat::OperationTranscriptEntry {
+            kind: "Command".into(),
+            target: "cargo test".into(),
+            status: "Denied".into(),
+            elapsed_ms: 0,
+            output: String::new(),
+        };
+        for status in [
+            "Denied",
+            "Not executed",
+            "Outcome unknown",
+            "Stopped at time limit",
+        ] {
+            entry.status = status.into();
+            assert!(!operation_header(&entry).contains("Ran"));
+            assert_eq!(operation_outcome_color(&entry, None), Color::Red);
         }
     }
 

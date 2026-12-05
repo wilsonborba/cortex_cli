@@ -7700,12 +7700,36 @@ mod tests {
             crossterm::terminal::size().unwrap_or((80, 24)).1,
             std::env::var_os("NO_COLOR").is_none(),
         );
-        surface
-            .approval(&mut output, &action, fixture == "child")
-            .unwrap();
-        surface
-            .paint(&mut output, &ChatState::default(), false, None, None, None)
-            .unwrap();
+        if fixture == "outcome" {
+            let state = ChatState {
+                stage: "answer".into(),
+                operations: vec![crate::domain::services::chat::OperationTranscriptEntry {
+                    kind: "Command".into(),
+                    target: "cargo test".into(),
+                    status: "Denied".into(),
+                    elapsed_ms: 0,
+                    output: "Not executed: command was rejected.".into(),
+                }],
+                ..Default::default()
+            };
+            surface
+                .paint(
+                    &mut output,
+                    &state,
+                    true,
+                    Some(Duration::from_secs(1)),
+                    None,
+                    None,
+                )
+                .unwrap();
+        } else {
+            surface
+                .approval(&mut output, &action, fixture == "child")
+                .unwrap();
+            surface
+                .paint(&mut output, &ChatState::default(), false, None, None, None)
+                .unwrap();
+        }
         let _ = crossterm::event::read().unwrap();
         crossterm::terminal::disable_raw_mode().unwrap();
         std::process::exit(0);
