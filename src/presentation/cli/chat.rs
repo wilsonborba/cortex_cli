@@ -285,9 +285,11 @@ fn session() -> io::Result<Arc<Session>> {
     let mut service = AuthService::new(gateway, OsSessionStore);
     if !service.restore().unwrap_or(false) {
         if !io::stdin().is_terminal() {
-            return Err(failure(
-                "Sign in first with cortex login in an interactive terminal.",
-            ));
+            return Err(failure(if cfg!(target_os = "android") {
+                "Start cortex in an interactive terminal and sign in within that process. Termux does not save login between commands."
+            } else {
+                "Sign in first with cortex login in an interactive terminal."
+            }));
         }
         let pending = service.start().map_err(failure)?;
         let link = login_context::browser_url(pending).map_err(failure)?;
@@ -4045,7 +4047,8 @@ fn interactive<G: ChatApi + 'static>(
             Event::Resize(w, h) => surface.resize(out, w, h)?,
             Event::Paste(text) if receiver.is_none() => editor.insert(&text),
             Event::Key(key)
-                if key.kind == KeyEventKind::Release
+                if !cfg!(target_os = "android")
+                    && key.kind == KeyEventKind::Release
                     && reports_key_releases
                     && key.code == KeyCode::Char(' ') =>
             {
@@ -4062,7 +4065,8 @@ fn interactive<G: ChatApi + 'static>(
                 }
             }
             Event::Key(key)
-                if key.kind != KeyEventKind::Release
+                if !cfg!(target_os = "android")
+                    && key.kind != KeyEventKind::Release
                     && receiver.is_none()
                     && voice_job.is_none()
                     && key.code == KeyCode::Char(' ') =>

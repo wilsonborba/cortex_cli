@@ -4,9 +4,28 @@
 //! Keyring and local persistence adapters belong in `local`.
 
 pub mod local {
+    #[cfg(not(target_os = "android"))]
     pub mod provider_key;
+    #[cfg(target_os = "android")]
+    #[path = "provider_key_android.rs"]
+    pub mod provider_key;
+
+    #[cfg(not(target_os = "android"))]
     pub mod session;
+    #[cfg(target_os = "android")]
+    #[path = "session_android.rs"]
+    pub mod session;
+
+    #[cfg(not(target_os = "android"))]
     pub mod telemetry_consent;
+    #[cfg(target_os = "android")]
+    #[path = "telemetry_consent_android.rs"]
+    pub mod telemetry_consent;
+
+    #[cfg(not(target_os = "android"))]
+    pub mod voice;
+    #[cfg(target_os = "android")]
+    #[path = "voice_android.rs"]
     pub mod voice;
 }
 pub mod remote {
