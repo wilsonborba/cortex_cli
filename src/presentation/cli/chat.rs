@@ -311,6 +311,7 @@ fn session() -> io::Result<Arc<Session>> {
 
 enum PublishMessage {
     Event(RemoteEventKind, Value),
+    Terminal(Value),
     Flush(mpsc::SyncSender<()>),
     Stop,
 }
@@ -470,8 +471,27 @@ fn publish_turn_terminal(publisher: Option<&RemotePublisher>, context: Option<&R
         return;
     };
     if let Some(payload) = context.take_terminal() {
-        publisher.publish(RemoteEventKind::TurnEnd, payload);
+        publisher.publish_terminal(payload);
     }
+}
+
+fn deliver_terminal_with_retry(
+    mut deliver: impl FnMut() -> Result<(), ChatFailure>,
+    mut wait: impl FnMut(Duration),
+) -> bool {
+    const RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(250), Duration::from_millis(750)];
+    for attempt in 0..=RETRY_DELAYS.len() {
+        match deliver() {
+            Ok(()) => return true,
+            Err(ChatFailure::Connection | ChatFailure::IncompleteStream)
+            | Err(ChatFailure::Rejected(Some(500 | 502 | 503 | 504))) => {}
+            Err(_) => return false,
+        }
+        if let Some(delay) = RETRY_DELAYS.get(attempt) {
+            wait(*delay);
+        }
+    }
+    false
 }
 
 fn cleanup_remote_turn(
@@ -516,6 +536,12 @@ impl RemotePublisher {
             .try_send(PublishMessage::Event(kind, payload))
             .is_err()
         {
+            self.failed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn publish_terminal(&self, payload: Value) {
+        if self.sender.send(PublishMessage::Terminal(payload)).is_err() {
             self.failed.store(true, Ordering::Relaxed);
         }
     }
@@ -1158,6 +1184,24 @@ impl RemoteSessionGuard {
                                     .post_remote_event(&publish_session, kind, payload, None)
                                     .is_err()
                             {
+                                publish_failed.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        PublishMessage::Terminal(payload) => {
+                            let delivered = deliver_terminal_with_retry(
+                                || {
+                                    publish_api
+                                        .post_remote_event(
+                                            &publish_session,
+                                            RemoteEventKind::TurnEnd,
+                                            payload.clone(),
+                                            None,
+                                        )
+                                        .map(|_| ())
+                                },
+                                thread::sleep,
+                            );
+                            if !delivered {
                                 publish_failed.store(true, Ordering::Relaxed);
                             }
                         }
@@ -3310,6 +3354,26 @@ fn effective_approval(status: &str, requested: bool) -> Option<bool> {
     }
 }
 
+fn targeted_cancel_status(
+    payload: &Value,
+    active: bool,
+    active_output: Option<&str>,
+) -> Option<&'static str> {
+    match payload.get("turn_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(target)) if !target.is_empty() && valid_id(target) => {
+            if !active {
+                Some("no_active_turn")
+            } else if !active_output.is_some_and(|output| output.eq_ignore_ascii_case(target)) {
+                Some("output_not_active")
+            } else {
+                None
+            }
+        }
+        Some(_) => Some("no_active_turn"),
+    }
+}
+
 impl RemoteCommandQueue {
     fn enqueue(&mut self, event: RemoteEvent, acknowledged_cursor: u64) {
         if event.id > acknowledged_cursor && self.seen.insert(event.id) {
@@ -3355,7 +3419,14 @@ impl RemoteCommandQueue {
                     None => "invalid_prompt",
                 },
                 RemoteEventKind::Cancel => {
-                    if controls.active {
+                    let targeted_status = targeted_cancel_status(
+                        &event.payload,
+                        controls.active,
+                        state.output_id.as_deref(),
+                    );
+                    if let Some(status) = targeted_status {
+                        status
+                    } else if controls.active {
                         if let (Some(chat), Some(output)) =
                             (state.chat_id.as_deref(), state.output_id.as_deref())
                         {
@@ -6544,7 +6615,7 @@ mod tests {
         ));
         assert!(matches!(
             &events[1],
-            PublishMessage::Event(RemoteEventKind::TurnEnd, payload)
+            PublishMessage::Terminal(payload)
                 if payload["turn_id"] == "20000000-0000-4000-8000-000000000002"
                     && payload["status"] == "complete"
         ));
@@ -6556,7 +6627,7 @@ mod tests {
         ));
         assert!(matches!(
             &events[3],
-            PublishMessage::Event(RemoteEventKind::TurnEnd, payload)
+            PublishMessage::Terminal(payload)
                 if payload["turn_id"] == "70000000-0000-4000-8000-000000000007"
                     && payload["status"] == "complete"
         ));
@@ -6654,10 +6725,9 @@ mod tests {
                 if payload["turn_id"] == OUTPUT && payload["text"] == "resumed answer"
         )));
         assert!(
-            progress_and_answer.iter().all(|message| !matches!(
-                message,
-                PublishMessage::Event(RemoteEventKind::TurnEnd, _)
-            ))
+            progress_and_answer
+                .iter()
+                .all(|message| !matches!(message, PublishMessage::Terminal(_payload)))
         );
 
         let mut finish_pending = false;
@@ -6675,7 +6745,7 @@ mod tests {
         ));
         assert!(matches!(
             publish_receiver.try_recv(),
-            Ok(PublishMessage::Event(RemoteEventKind::TurnEnd, payload))
+            Ok(PublishMessage::Terminal(payload))
                 if payload["turn_id"] == OUTPUT && payload["status"] == "complete"
         ));
         assert!(publish_receiver.try_recv().is_err());
@@ -6755,7 +6825,7 @@ mod tests {
         assert!(receiver.is_none());
         assert!(matches!(
             publish_receiver.try_recv(),
-            Ok(PublishMessage::Event(RemoteEventKind::TurnEnd, payload))
+            Ok(PublishMessage::Terminal(payload))
                 if payload["status"] == "incomplete"
                     && payload.get("turn_id").is_none()
         ));
@@ -6849,7 +6919,7 @@ mod tests {
         assert!(receiver.is_none());
         assert!(matches!(
             publish_receiver.try_recv(),
-            Ok(PublishMessage::Event(RemoteEventKind::TurnEnd, payload))
+            Ok(PublishMessage::Terminal(payload))
                 if payload["turn_id"] == OUTPUT && payload["status"] == "incomplete"
         ));
         assert!(publish_receiver.try_recv().is_err());
@@ -7038,7 +7108,7 @@ mod tests {
         assert!(child_state.is_none());
         assert!(matches!(
             publish_receiver.try_recv(),
-            Ok(PublishMessage::Event(RemoteEventKind::TurnEnd, payload))
+            Ok(PublishMessage::Terminal(payload))
                 if payload["turn_id"] == OUTPUT && payload["status"] == "incomplete"
         ));
         assert!(
@@ -7212,10 +7282,9 @@ mod tests {
                 if payload["turn_id"] == PARENT_OUTPUT && payload["stage"] == "parent_error"
         )));
         assert!(
-            early_events.iter().all(|message| !matches!(
-                message,
-                PublishMessage::Event(RemoteEventKind::TurnEnd, _)
-            ))
+            early_events
+                .iter()
+                .all(|message| !matches!(message, PublishMessage::Terminal(_payload)))
         );
         // Exercise the same cleanup seam used by the interactive loop after
         // parent errors. The error is visible, but it cannot release the
@@ -7285,7 +7354,7 @@ mod tests {
         assert!(!finish_pending);
         assert!(matches!(
             publish_receiver.try_recv(),
-            Ok(PublishMessage::Event(RemoteEventKind::TurnEnd, payload))
+            Ok(PublishMessage::Terminal(payload))
                 if payload["turn_id"] == PARENT_OUTPUT
                     && payload["status"] == "incomplete"
         ));
@@ -7443,6 +7512,108 @@ mod tests {
         assert_eq!(effective_approval("cancelled", true), None);
         assert_eq!(effective_approval("expired", true), None);
         assert_eq!(effective_approval("claimed", false), None);
+    }
+
+    #[test]
+    fn remote_cancel_targets_only_the_matching_active_output() {
+        let active = "20000000-0000-4000-8000-000000000002";
+        assert_eq!(targeted_cancel_status(&json!({}), true, Some(active)), None);
+        assert_eq!(
+            targeted_cancel_status(&json!({"turn_id":null}), true, Some(active)),
+            None
+        );
+        assert_eq!(
+            targeted_cancel_status(
+                &json!({"turn_id":"70000000-0000-4000-8000-000000000007"}),
+                true,
+                Some(active),
+            ),
+            Some("output_not_active")
+        );
+        assert_eq!(
+            targeted_cancel_status(&json!({"turn_id":active}), true, Some(active)),
+            None
+        );
+        assert_eq!(
+            targeted_cancel_status(
+                &json!({"turn_id":"20000000-0000-4000-8000-000000000002".to_uppercase()}),
+                true,
+                Some(active),
+            ),
+            None
+        );
+        assert_eq!(
+            targeted_cancel_status(&json!({"turn_id":active}), false, Some(active)),
+            Some("no_active_turn")
+        );
+        assert_eq!(
+            targeted_cancel_status(&json!({"turn_id":"bad-id"}), true, Some(active)),
+            Some("no_active_turn")
+        );
+        assert_eq!(
+            targeted_cancel_status(&json!({"turn_id":""}), true, Some(active)),
+            Some("no_active_turn")
+        );
+        assert_eq!(
+            targeted_cancel_status(&json!({"turn_id":42}), true, Some(active)),
+            Some("no_active_turn")
+        );
+    }
+
+    #[test]
+    fn terminal_event_retries_transient_delivery_with_stable_turn_id() {
+        let payload = json!({
+            "turn_id":"20000000-0000-4000-8000-000000000002",
+            "status":"complete",
+            "output_id":"30000000-0000-4000-8000-000000000003"
+        });
+        let attempts = AtomicU64::new(0);
+        let mut sent = Vec::new();
+        let mut waits = Vec::new();
+        let delivered = deliver_terminal_with_retry(
+            || {
+                sent.push(payload.clone());
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(ChatFailure::Connection)
+                } else {
+                    Ok(())
+                }
+            },
+            |delay| waits.push(delay),
+        );
+        assert!(delivered);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(sent, vec![payload.clone(), payload]);
+        assert_eq!(waits, vec![Duration::from_millis(250)]);
+
+        let attempts = AtomicU64::new(0);
+        let mut waits = Vec::new();
+        let delivered = deliver_terminal_with_retry(
+            || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Err(ChatFailure::Connection)
+            },
+            |delay| waits.push(delay),
+        );
+        assert!(!delivered);
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            waits,
+            vec![Duration::from_millis(250), Duration::from_millis(750)]
+        );
+
+        let attempts = AtomicU64::new(0);
+        let mut waits = Vec::new();
+        let delivered = deliver_terminal_with_retry(
+            || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Err(ChatFailure::Unauthorized)
+            },
+            |delay| waits.push(delay),
+        );
+        assert!(!delivered);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(waits.is_empty());
     }
 
     #[test]
@@ -7723,34 +7894,12 @@ mod tests {
             action_worker.result.is_some(),
             "first approval starts the local worker"
         );
-        queue.retry_at = Instant::now();
-        queue
-            .poll(
-                &remote,
-                &mut replay_state,
-                None,
-                &mut controls,
-                &mut action_worker,
-                &mut screen,
-                &mut surface,
-            )
-            .unwrap();
-        assert_eq!(
-            replay_cursor.load(Ordering::Relaxed),
-            20,
-            "replayed answer is acknowledged"
-        );
-        assert_eq!(
-            replay_api.claims.load(Ordering::SeqCst),
-            1,
-            "replay never claims or starts a second effect"
-        );
-        assert_eq!(replay_api.acknowledgements.load(Ordering::SeqCst), 2);
+        let worker_cancel = Arc::clone(action_worker.cancel.as_ref().unwrap());
         command_tx
             .send(RemoteEvent {
                 id: 21,
                 kind: RemoteEventKind::Cancel,
-                payload: json!({}),
+                payload: json!({"turn_id":"70000000-0000-4000-8000-000000000007"}),
                 created_at_ms: 21,
             })
             .unwrap();
@@ -7767,6 +7916,41 @@ mod tests {
             )
             .unwrap();
         assert_eq!(replay_cursor.load(Ordering::Relaxed), 21);
+        assert_eq!(replay_api.cancellations.load(Ordering::SeqCst), 0);
+        assert!(!worker_cancel.load(Ordering::Relaxed));
+        assert!(controls.active);
+
+        command_tx
+            .send(RemoteEvent {
+                id: 22,
+                kind: RemoteEventKind::Cancel,
+                payload: json!({"turn_id":"20000000-0000-4000-8000-000000000002"}),
+                created_at_ms: 22,
+            })
+            .unwrap();
+        queue.retry_at = Instant::now();
+        queue
+            .poll(
+                &remote,
+                &mut replay_state,
+                None,
+                &mut controls,
+                &mut action_worker,
+                &mut screen,
+                &mut surface,
+            )
+            .unwrap();
+        assert_eq!(
+            replay_cursor.load(Ordering::Relaxed),
+            22,
+            "matching targeted cancellation is acknowledged"
+        );
+        assert_eq!(
+            replay_api.claims.load(Ordering::SeqCst),
+            1,
+            "replay never claims or starts a second effect"
+        );
+        assert_eq!(replay_api.acknowledgements.load(Ordering::SeqCst), 4);
         assert_eq!(replay_api.cancellations.load(Ordering::SeqCst), 1);
         let deadline = Instant::now() + Duration::from_secs(4);
         while replay_state.pending_action.is_some() && Instant::now() < deadline {
@@ -7788,7 +7972,7 @@ mod tests {
             "the post-sleep effect did not run after cancellation"
         );
         assert!(
-            matches!(publish_rx.try_recv(), Ok(PublishMessage::Event(RemoteEventKind::Progress, payload)) if payload["status"] == "cancelled" && payload["command_id"] == 21)
+            matches!(publish_rx.try_recv(), Ok(PublishMessage::Event(RemoteEventKind::Progress, payload)) if payload["status"] == "cancelled" && payload["command_id"] == 22)
         );
         drop(remote);
 
@@ -8032,6 +8216,7 @@ mod tests {
                 chat: ChatSummary {
                     session_id: "10000000-0000-4000-8000-000000000001".into(),
                     app_id: "cortex".into(),
+                    chat_origin: "cli".into(),
                     title: "Synthetic capture conversation".into(),
                     updated_at: "2026-12-05T00:00:00Z".into(),
                     model_id: Some("cortex-t0".into()),
