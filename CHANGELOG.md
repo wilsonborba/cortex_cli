@@ -2,13 +2,9 @@
 
 ## 0.2.1
 
-### Features
-- Enable explicitly selected Annotations notes in Cortex chat through the existing temporary-context flow.
+### Documentation
+- Update 0.2.0 release notes
 
-### Maintenance
-- Prepare CLI 0.2.1 release metadata.
-
-## 0.2.0
 
 ### Features
 - Define local execution policy and scoped project context
@@ -22,6 +18,9 @@
 - Collect bounded instructions for explicit targets
 - Bind workspace context deferrals to tool calls
 - Defer scoped actions and track tool deadlines
+- Integrate reviewed agentic harness for 0.2.0
+- Enable selected notes in chat
+- Activate reviewed selected-note context
 
 
 ### Fixes
@@ -39,8 +38,11 @@
 
 
 ### Maintenance
+- Merge CLI v0.1.0 back to development
 - Merge CLI v0.1.0 back to feature/main
 - Prepare 0.2.0 release
+- Integrate CLI 0.2.0 delivery
+- Integrate CLI 0.2.1
 
 
 ### Tests
@@ -124,6 +126,7 @@
 - Record remote turn lifecycle review
 - Integrate native CLI release artifacts (#8)
 - Integrate reviewed CLI v0.1.0
+- Prepare CLI v0.1.0
 
 
 ### Tests
@@ -153,3 +156,4 @@
 ### refactor
 - Keep chat resume rules in the domain service
 - Share gateway settings with the chat transport
+
