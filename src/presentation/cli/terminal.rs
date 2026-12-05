@@ -501,6 +501,56 @@ fn wrapped_indented(text: &str, cells: usize) -> Vec<String> {
         .collect()
 }
 
+/// POSIX argument quoting for printable argv. Controls retain the
+/// explicit JSON preview instead of pretending an escaped string is literal.
+fn command_preview(argv: &[serde_json::Value]) -> Option<String> {
+    if argv.is_empty() {
+        return None;
+    }
+    argv.iter()
+        .enumerate()
+        .map(|(index, argument)| {
+            let value = argument.as_str()?;
+            if visible_literal(value) != value {
+                return None;
+            }
+            Some(
+                if !value.is_empty()
+                    && !(index == 0
+                        && (value.contains('=')
+                            || matches!(
+                                value,
+                                "if" | "then"
+                                    | "else"
+                                    | "elif"
+                                    | "fi"
+                                    | "for"
+                                    | "while"
+                                    | "until"
+                                    | "do"
+                                    | "done"
+                                    | "case"
+                                    | "esac"
+                                    | "in"
+                                    | "time"
+                                    | "function"
+                                    | "select"
+                                    | "coproc"
+                            )))
+                    && value
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "_-./:@%=+,".contains(c))
+                {
+                    value.to_owned()
+                } else {
+                    format!("'{}'", value.replace('\'', "'\\''"))
+                },
+            )
+        })
+        .collect::<Option<Vec<_>>>()
+        .map(|parts| parts.join(" "))
+}
+
 fn operation_outcome(entry: &crate::domain::services::chat::OperationTranscriptEntry) -> String {
     let first = entry
         .output
@@ -510,7 +560,12 @@ fn operation_outcome(entry: &crate::domain::services::chat::OperationTranscriptE
         .unwrap_or("No output");
     if matches!(
         entry.status.as_str(),
-        "Failed" | "Denied" | "Not executed" | "Outcome unknown" | "Stopped at time limit"
+        "Failed"
+            | "Denied"
+            | "Not executed"
+            | "Not run"
+            | "Outcome unknown"
+            | "Stopped at time limit"
     ) {
         return format!("{} · {}", entry.status, clipped(first, 64));
     }
@@ -582,7 +637,9 @@ fn operation_outcome_color(
         || entry.status == "Denied"
         || entry.status == "Failed"
         || entry.status == "Not executed"
+        || entry.status == "Not run"
         || entry.status == "Outcome unknown"
+        || entry.status == "Stopped at time limit"
         || entry
             .status
             .strip_prefix("exit code ")
@@ -939,6 +996,9 @@ fn operation_rows(
 
 fn operation_verb(entry: &crate::domain::services::chat::OperationTranscriptEntry) -> String {
     match (entry.kind.as_str(), entry.status.as_str()) {
+        ("Command", "Denied" | "Not executed" | "Not run") => "Skipped command".to_owned(),
+        ("Command", "Outcome unknown") => "Command outcome unknown".to_owned(),
+        ("Command", "Stopped at time limit") => "Stopped command".to_owned(),
         ("File change", "Applied") => "Updated".to_owned(),
         ("File change", _) => "Proposed".to_owned(),
         ("Command", _) => "Ran".to_owned(),
@@ -981,9 +1041,12 @@ fn render_activity_line(
         .find(|entry| operation_header(entry) == line)
     {
         let marker_color = match entry.status.as_str() {
-            "Failed" | "Denied" | "Not executed" | "Outcome unknown" | "Stopped at time limit" => {
-                fg(|theme| theme.failure, Color::Red)
-            }
+            "Failed"
+            | "Denied"
+            | "Not executed"
+            | "Not run"
+            | "Outcome unknown"
+            | "Stopped at time limit" => fg(|theme| theme.failure, Color::Red),
             "pending" | "running" => fg(|theme| theme.pending, Color::Yellow),
             _ => None,
         };
@@ -1040,7 +1103,7 @@ fn render_activity_line(
                 operation_outcome_color(entry, theme)
             }
         });
-        if let Some(color) = color {
+        if let Some(color) = color.filter(|_| colour) {
             queue!(out, SetForegroundColor(color))?;
         }
         write!(out, "{outcome}")?;
@@ -1088,7 +1151,19 @@ fn render_activity_line(
         write!(out, "{remainder}")?;
         return Ok(());
     }
-    if line.starts_with("  • Answering") || line.starts_with("  • Working") {
+    if [
+        "  • Answering",
+        "  • Working",
+        "  • Generating response",
+        "  • Loading context",
+        "  • Reasoning",
+        "  • Saving conversation",
+        "  • Returning tool result",
+        "  • Contacting Cortex",
+    ]
+    .iter()
+    .any(|prefix| line.starts_with(prefix))
+    {
         if let Some(color) = fg(|theme| theme.pending, Color::Yellow) {
             queue!(out, SetForegroundColor(color))?;
         }
@@ -1117,6 +1192,35 @@ fn render_activity_line(
         write!(out, "{}", line.strip_prefix("  •").unwrap_or(line))?;
         if colour {
             queue!(out, SetAttribute(Attribute::Reset))?;
+        }
+        return Ok(());
+    }
+    if let Some(label) = line
+        .strip_prefix("    [Y] ")
+        .or_else(|| line.strip_prefix("    [N] "))
+    {
+        let key = &line[4..7];
+        write!(out, "    ")?;
+        if colour {
+            queue!(out, SetAttribute(Attribute::Bold))?;
+            if let Some(theme) = theme {
+                queue!(out, SetBackgroundColor(theme.composer))?;
+            }
+        }
+        write!(out, "{key}")?;
+        if colour {
+            queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
+        }
+        write!(out, " {label}")?;
+        return Ok(());
+    }
+    if line.trim_start() == "Your choice (Y or N)" {
+        if let Some(color) = fg(|theme| theme.chrome, Color::Reset) {
+            queue!(out, SetForegroundColor(color))?;
+        }
+        write!(out, "{line}")?;
+        if colour {
+            queue!(out, ResetColor)?;
         }
         return Ok(());
     }
@@ -1187,6 +1291,7 @@ pub struct Surface {
     message_band: bool,
     colour: bool,
     detail_page: usize,
+    awaiting_approval: bool,
     committed_operations: Vec<crate::domain::services::chat::OperationTranscriptEntry>,
 }
 impl Surface {
@@ -1205,6 +1310,7 @@ impl Surface {
             message_band: false,
             colour,
             detail_page: 0,
+            awaiting_approval: false,
             committed_operations: Vec::new(),
         }
     }
@@ -1393,17 +1499,17 @@ impl Surface {
             self.message_band = false;
         }
         self.message_indent.clear();
-        let heading = if child {
-            "Child action needs approval"
-        } else {
-            "Action needs approval"
+        let question = match action.request.name {
+            ToolName::RunCommand => "Run this command?",
+            ToolName::ReplaceFileContent => "Apply this file change?",
+            _ => "Allow this action?",
         };
         self.text(
             out,
             if self.has_transcript_block {
-                "\n\n  • "
+                "\n\n  ? "
             } else {
-                "\n  • "
+                "\n  ? "
             },
         )?;
         if self.colour {
@@ -1413,7 +1519,10 @@ impl Surface {
                 SetForegroundColor(terminal_theme().map_or(Color::Yellow, |theme| theme.pending))
             )?;
         }
-        self.text(out, heading)?;
+        if child {
+            self.text(out, "Child · ")?;
+        }
+        self.text(out, question)?;
         if self.colour {
             queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
         }
@@ -1424,15 +1533,17 @@ impl Surface {
                     .as_array()
                     .cloned()
                     .unwrap_or_default();
-                let argv = serde_json::to_string(&argv).unwrap_or_else(|_| "[]".to_owned());
-                self.text(out, "\n    Working directory: ")?;
-                self.text(out, &visible_literal(cwd))?;
-                self.text(out, "\n    Command argv: ")?;
-                self.text(out, &visible_literal(&argv))?;
+                self.approval_line(out, 4, &format!("Directory: {}", visible_literal(cwd)))?;
+                if let Some(command) = command_preview(&argv) {
+                    self.approval_line(out, 6, &format!("$ {command}"))?;
+                } else {
+                    self.approval_line(out, 4, "Command arguments (exact JSON):")?;
+                    let argv = serde_json::to_string(&argv).unwrap_or_else(|_| "[]".to_owned());
+                    self.approval_line(out, 6, &visible_literal(&argv))?;
+                }
             }
             ToolName::ReplaceFileContent => {
                 let path = action.request.arguments["path"].as_str().unwrap_or("file");
-                self.text(out, "\n    File: ")?;
                 if self.colour {
                     queue!(
                         out,
@@ -1441,11 +1552,11 @@ impl Surface {
                         )
                     )?;
                 }
-                self.text(out, &visible_literal(path))?;
+                self.approval_line(out, 4, &visible_literal(path))?;
                 if self.colour {
                     queue!(out, ResetColor)?;
                 }
-                self.text(out, "\n    Proposed literal change (\\n marks a newline):")?;
+                self.approval_line(out, 4, "Proposed exact replacement:")?;
                 let before = action.request.arguments["find"].as_str().unwrap_or("");
                 let after = action.request.arguments["replace"].as_str().unwrap_or("");
                 self.approval_fragment(out, '-', before, false)?;
@@ -1453,9 +1564,23 @@ impl Surface {
             }
             _ => self.text(out, "\n    Unsupported action details")?,
         }
-        self.text(out, "\n    Y approve   N deny\n")?;
+        self.text(out, "\n")?;
+        self.awaiting_approval = true;
         self.has_transcript_block = true;
         out.flush()
+    }
+
+    /// A view hint only. The controller still owns the actual Y/N decision.
+    pub fn set_awaiting_approval(&mut self, pending: bool) {
+        self.awaiting_approval = pending;
+    }
+
+    fn approval_line(&mut self, out: &mut impl Write, indent: usize, text: &str) -> io::Result<()> {
+        self.text(out, "\n")?;
+        self.message_indent = " ".repeat(indent.min(self.columns.saturating_sub(2)));
+        let result = self.text(out, text);
+        self.message_indent.clear();
+        result
     }
 
     fn approval_fragment(
@@ -1472,17 +1597,31 @@ impl Surface {
         };
         let lines = fragment.split('\n').collect::<Vec<_>>();
         for (index, line) in lines.iter().enumerate() {
-            self.text(out, "\n      ")?;
             if self.colour {
                 queue!(out, SetForegroundColor(color))?;
             }
-            self.text(out, &format!("{marker} "))?;
-            self.text(out, &visible_literal(line))?;
+            self.approval_line(out, 6, &format!("{marker} {}", visible_literal(line)))?;
             if self.colour {
                 queue!(out, ResetColor)?;
             }
             if index + 1 < lines.len() {
-                self.text(out, "\n        \\n")?;
+                if self.colour {
+                    queue!(
+                        out,
+                        SetForegroundColor(semantic_color(
+                            terminal_theme(),
+                            |theme| theme.chrome,
+                            Color::Reset
+                        ))
+                    )?;
+                }
+                self.message_indent = " ".repeat(8.min(self.columns.saturating_sub(2)));
+                let result = self.text(out, "  \\n");
+                self.message_indent.clear();
+                result?;
+                if self.colour {
+                    queue!(out, ResetColor)?;
+                }
             }
         }
         if fragment.is_empty() {
@@ -1599,6 +1738,18 @@ impl Surface {
             self.detail_page,
             &self.committed_operations,
         );
+        if self.awaiting_approval {
+            lines.push(String::new());
+            if self.height < 12 {
+                lines.push("    [Y] Allow once".into());
+                lines.push("    [N] Reject".into());
+            } else {
+                lines.push("    Your choice (Y or N)".into());
+                lines.push("    [Y] Yes, allow once".into());
+                lines.push("    [N] No, reject".into());
+            }
+            lines.push(String::new());
+        }
         let mut cursor: Option<(u16, u16)> = None;
         let mut composer_band: Option<std::ops::Range<usize>> = None;
         if let Some(status) = voice_status {
@@ -1950,7 +2101,7 @@ mod editor_tests {
             expires_at: "2030-01-01T00:00:00Z".into(),
             status: "pending".into(),
         };
-        let action = crate::domain::services::chat::PendingOutputAction {
+        let mut action = crate::domain::services::chat::PendingOutputAction {
             request,
             receipt,
             preimage: crate::domain::services::tools::ActionPreimage::File {
@@ -1962,13 +2113,124 @@ mod editor_tests {
         let mut surface = Surface::new(80, 24, false);
         let mut output = Vec::new();
         surface.approval(&mut output, &action, false).unwrap();
+        let preview = String::from_utf8(output.clone()).unwrap();
+        assert!(preview.contains("Apply this file change?"));
+        assert!(
+            !preview.contains("[Y]"),
+            "decisions belong to the live panel, not the diff"
+        );
+        surface
+            .paint(&mut output, &ChatState::default(), false, None, None, None)
+            .unwrap();
         let output = String::from_utf8(output).unwrap();
         assert!(output.contains("src/example.rs\\u{1b}[31m"));
         assert!(output.contains("- old"));
         assert!(output.contains("\\n"));
         assert!(output.contains("+ new"));
         assert!(output.contains("\\u{202e}"));
-        assert!(output.contains("Y approve   N deny"));
+        assert!(output.contains("Your choice (Y or N)"));
+        assert!(output.contains("[Y] Yes, allow once"));
+        assert!(output.contains("[N] No, reject"));
+        assert!(!output.contains("Enter approve"));
+
+        let path = "src/features/conversation/approval_prompt_with_a_long_name.rs";
+        action.request.arguments["path"] = serde_json::json!(path);
+        action.receipt.action_digest = action.request.action_digest();
+        let mut narrow = Surface::new(42, 16, false);
+        let mut output = Vec::new();
+        narrow.approval(&mut output, &action, true).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(!output.contains('\x1b'));
+        assert!(output.contains("Child · Apply this file change?"));
+        let path_rows = output
+            .lines()
+            .skip(2)
+            .take_while(|line| !line.contains("Proposed exact replacement"));
+        let reconstructed = path_rows.map(str::trim).collect::<String>();
+        assert_eq!(reconstructed, path);
+        assert!(
+            output
+                .lines()
+                .skip(2)
+                .filter(|line| !line.trim().is_empty())
+                .all(|line| line.starts_with("    "))
+        );
+        assert!(narrow.message_indent.is_empty());
+    }
+
+    #[test]
+    fn command_preview_preserves_literal_arguments_and_refuses_hidden_controls() {
+        use serde_json::json;
+        assert_eq!(
+            command_preview(&[json!("cargo"), json!("test"), json!("--lib")]).unwrap(),
+            "cargo test --lib"
+        );
+        assert_eq!(
+            command_preview(&[
+                json!("printf"),
+                json!(""),
+                json!("two words"),
+                json!("$(touch marker)"),
+                json!("it's literal")
+            ])
+            .unwrap(),
+            "printf '' 'two words' '$(touch marker)' 'it'\\''s literal'"
+        );
+        for unsafe_argument in [
+            "line\nbreak",
+            "tab\tvalue",
+            "hide\u{202e}value",
+            "\u{001b}[31m",
+        ] {
+            assert!(command_preview(&[json!("printf"), json!(unsafe_argument)]).is_none());
+        }
+        for command_word in ["FOO=bar", "if", "for", "time"] {
+            assert_eq!(
+                command_preview(&[json!(command_word), json!("argument")]).unwrap(),
+                format!("'{command_word}' argument")
+            );
+        }
+    }
+
+    #[test]
+    fn no_color_operation_outcome_does_not_emit_terminal_styles() {
+        let entry = crate::domain::services::chat::OperationTranscriptEntry {
+            kind: "Command".into(),
+            target: "cargo test".into(),
+            status: "Denied".into(),
+            elapsed_ms: 0,
+            output: "Not executed: denied by owner".into(),
+        };
+        let state = ChatState {
+            operations: vec![entry.clone()],
+            ..Default::default()
+        };
+        let line = format!("    └ {}", operation_outcome(&entry));
+        let mut output = Vec::new();
+        render_activity_line(&mut output, &line, &state, None, false).unwrap();
+        assert_eq!(String::from_utf8(output).unwrap(), line);
+    }
+
+    #[test]
+    fn denied_unknown_and_stopped_commands_have_truthful_headers() {
+        let mut entry = crate::domain::services::chat::OperationTranscriptEntry {
+            kind: "Command".into(),
+            target: "cargo test".into(),
+            status: "Denied".into(),
+            elapsed_ms: 0,
+            output: String::new(),
+        };
+        for status in [
+            "Denied",
+            "Not executed",
+            "Not run",
+            "Outcome unknown",
+            "Stopped at time limit",
+        ] {
+            entry.status = status.into();
+            assert!(!operation_header(&entry).contains("Ran"));
+            assert_eq!(operation_outcome_color(&entry, None), Color::Red);
+        }
     }
 
     #[test]

@@ -3835,7 +3835,7 @@ fn interactive<G: ChatApi + 'static>(
                                         ));
                                     }
                                     if let Some(request) = state.pending_delegation.as_ref() {
-                                        surface.text(out, &format!("\nStart child agent · {}\n{}\nPress Y to approve or N to deny.\n", clean(request.arguments["role"].as_str().unwrap_or("task")), clean(request.arguments["task"].as_str().unwrap_or(""))))?;
+                                        surface.text(out, &format!("\n  ? Start child agent?\n    Role: {}\n    Task: {}\n", clean(request.arguments["role"].as_str().unwrap_or("task")), clean(request.arguments["task"].as_str().unwrap_or(""))))?;
                                     } else if let Some(action) = state
                                         .pending_action
                                         .as_ref()
@@ -4012,6 +4012,14 @@ fn interactive<G: ChatApi + 'static>(
             dirty = true;
         }
         if dirty || receiver.is_some() || recording.is_some() || voice_job.is_some() {
+            let pending_action = |state: &ChatState| {
+                state.pending_action.as_ref().is_some_and(|action| {
+                    action.receipt.status == "pending" && action.receipt.matches(&action.request)
+                }) || state.pending_delegation.is_some()
+            };
+            surface.set_awaiting_approval(
+                pending_action(&state) || child_state.as_ref().is_some_and(pending_action),
+            );
             surface.paint(
                 out,
                 &state,
@@ -7648,28 +7656,39 @@ mod tests {
     #[ignore = "interactive visual fixture; renders a pending synthetic approval only"]
     fn terminal_approval_review_fixture() {
         assert!(io::stdin().is_terminal());
+        let fixture = std::env::var("CORTEX_APPROVAL_FIXTURE_KIND").unwrap_or_default();
+        let command = fixture == "command";
         let request = crate::domain::models::tools::ToolRequest::from_event(&json!({
             "call_id":"30000000-0000-4000-8000-000000000020",
-            "name":"replace_file_content",
-            "arguments":{"path":"example.txt","find":"old\nvalue","replace":"new\tvalue"}
+            "name":if command { "run_command" } else { "replace_file_content" },
+            "arguments":if command {
+                json!({"cwd":"workspace/packages/cli","argv":["cargo","test","--package","cortex-cli","--test","cli","--","--nocapture"]})
+            } else {
+                json!({"path":"src/features/conversation/approval_prompt.rs","find":"fn label() -> &'static str {\n    \"old\"\n}","replace":"fn label() -> &'static str {\n    \"new\"\n}"})
+            }
         }))
         .unwrap();
         let digest = request.action_digest();
+        let name = request.name.as_str().to_owned();
         let action = crate::domain::services::chat::PendingOutputAction {
             request,
             receipt: crate::domain::models::tools::OutputActionReceipt {
                 action_id: "40000000-0000-4000-8000-000000000020".into(),
                 call_id: "30000000-0000-4000-8000-000000000020".into(),
-                name: "replace_file_content".into(),
-                action_kind: "file_change".into(),
+                name,
+                action_kind: if command { "command" } else { "file_change" }.into(),
                 action_digest: digest,
                 display: "Replace the selected text in example.txt".into(),
                 expires_at: "later".into(),
                 status: "pending".into(),
             },
-            preimage: crate::domain::services::tools::ActionPreimage::File {
-                path: std::path::PathBuf::from("example.txt"),
-                digest: String::new(),
+            preimage: if command {
+                crate::domain::services::tools::ActionPreimage::Command { cwd: ".".into() }
+            } else {
+                crate::domain::services::tools::ActionPreimage::File {
+                    path: std::path::PathBuf::from("example.txt"),
+                    digest: String::new(),
+                }
             },
             completed_result: None,
         };
@@ -7679,9 +7698,38 @@ mod tests {
         let mut surface = Surface::new(
             crossterm::terminal::size().unwrap_or((80, 24)).0,
             crossterm::terminal::size().unwrap_or((80, 24)).1,
-            true,
+            std::env::var_os("NO_COLOR").is_none(),
         );
-        surface.approval(&mut output, &action, false).unwrap();
+        if fixture == "outcome" {
+            let state = ChatState {
+                stage: "answer".into(),
+                operations: vec![crate::domain::services::chat::OperationTranscriptEntry {
+                    kind: "Command".into(),
+                    target: "cargo test".into(),
+                    status: "Denied".into(),
+                    elapsed_ms: 0,
+                    output: "Not executed: command was rejected.".into(),
+                }],
+                ..Default::default()
+            };
+            surface
+                .paint(
+                    &mut output,
+                    &state,
+                    true,
+                    Some(Duration::from_secs(1)),
+                    None,
+                    None,
+                )
+                .unwrap();
+        } else {
+            surface
+                .approval(&mut output, &action, fixture == "child")
+                .unwrap();
+            surface
+                .paint(&mut output, &ChatState::default(), false, None, None, None)
+                .unwrap();
+        }
         let _ = crossterm::event::read().unwrap();
         crossterm::terminal::disable_raw_mode().unwrap();
         std::process::exit(0);
