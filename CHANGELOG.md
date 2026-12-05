@@ -27,10 +27,12 @@
 - Preserve contiguous UTF-8 command output
 - Retire accepted context calls and bind resumes
 - Keep pending approvals alive with progress
+- Isolate approval deadlines by action
 
 
 ### Maintenance
 - Merge CLI v0.1.0 back to feature/main
+- Prepare 0.2.0 release
 
 
 ### Tests
