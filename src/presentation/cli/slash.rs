@@ -1,0 +1,526 @@
+//! Small, truthful command registry for the inline prompt.
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SlashCommand {
+    Help,
+    Status,
+    Stats,
+    Models,
+    SelectModel(String),
+    WebStatus,
+    SetWeb { enabled: bool, mode: Option<String> },
+    MemoryStatus,
+    SetMemory(bool),
+    SetTopic(Option<String>),
+    SetThinking(bool),
+    RemoteOn,
+    RemoteStatus,
+    ThinkingStatus,
+    Quit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommandSuggestion {
+    pub command: &'static str,
+    pub description: &'static str,
+    pub remote_safe: bool,
+}
+
+pub const COMMANDS: &[CommandSuggestion] = &[
+    CommandSuggestion {
+        command: "/help",
+        description: "show available commands",
+        remote_safe: true,
+    },
+    CommandSuggestion {
+        command: "/status",
+        description: "show this CLI session status",
+        remote_safe: true,
+    },
+    CommandSuggestion {
+        command: "/stats",
+        description: "show available usage and run metrics",
+        remote_safe: true,
+    },
+    CommandSuggestion {
+        command: "/model",
+        description: "show available model profiles",
+        remote_safe: true,
+    },
+    CommandSuggestion {
+        command: "/web",
+        description: "show web search setting; accepts on, off, fast, medium, or deep",
+        remote_safe: true,
+    },
+    CommandSuggestion {
+        command: "/web on",
+        description: "enable web search using the current mode",
+        remote_safe: true,
+    },
+    CommandSuggestion {
+        command: "/web off",
+        description: "disable web search for the next prompt",
+        remote_safe: true,
+    },
+    CommandSuggestion {
+        command: "/web fast",
+        description: "enable fast web search for the next prompt",
+        remote_safe: true,
+    },
+    CommandSuggestion {
+        command: "/web medium",
+        description: "enable medium web search for the next prompt",
+        remote_safe: true,
+    },
+    CommandSuggestion {
+        command: "/web deep",
+        description: "enable deep web search for the next prompt",
+        remote_safe: true,
+    },
+    CommandSuggestion {
+        command: "/memory on",
+        description: "enable memory for the next prompt",
+        remote_safe: true,
+    },
+    CommandSuggestion {
+        command: "/memory",
+        description: "show the current memory setting",
+        remote_safe: true,
+    },
+    CommandSuggestion {
+        command: "/memory off",
+        description: "disable memory for the next prompt",
+        remote_safe: true,
+    },
+    CommandSuggestion {
+        command: "/topic",
+        description: "show the current memory topic",
+        remote_safe: true,
+    },
+    CommandSuggestion {
+        command: "/thinking",
+        description: "show the current generation setting",
+        remote_safe: true,
+    },
+    CommandSuggestion {
+        command: "/thinking on",
+        description: "enable thinking for the next prompt",
+        remote_safe: true,
+    },
+    CommandSuggestion {
+        command: "/thinking off",
+        description: "disable thinking for the next prompt",
+        remote_safe: true,
+    },
+    CommandSuggestion {
+        command: "/rc",
+        description: "show remote-control status; use /rc on to enable phone control",
+        remote_safe: true,
+    },
+    CommandSuggestion {
+        command: "/rc status",
+        description: "show remote-control status",
+        remote_safe: true,
+    },
+    CommandSuggestion {
+        command: "/rc on",
+        description: "enable phone control for this session",
+        remote_safe: true,
+    },
+    CommandSuggestion {
+        command: "/quit",
+        description: "end this CLI session",
+        remote_safe: false,
+    },
+    CommandSuggestion {
+        command: "/exit",
+        description: "end this CLI session",
+        remote_safe: false,
+    },
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParseError;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InputIntent {
+    Prompt,
+    Command(SlashCommand),
+    UnknownCommand,
+}
+
+pub fn classify(input: &str) -> InputIntent {
+    match parse(input) {
+        Ok(Some(command)) => InputIntent::Command(command),
+        Ok(None) => InputIntent::Prompt,
+        Err(_) => InputIntent::UnknownCommand,
+    }
+}
+
+pub fn parse(input: &str) -> Result<Option<SlashCommand>, ParseError> {
+    if input.contains('\n') || input.contains('\r') {
+        return Ok(None);
+    }
+    let input = input.trim();
+    if !input.starts_with('/') {
+        return Ok(None);
+    }
+    let command = match input {
+        "/help" => SlashCommand::Help,
+        "/status" => SlashCommand::Status,
+        "/stats" => SlashCommand::Stats,
+        "/model" => SlashCommand::Models,
+        "/web" => SlashCommand::WebStatus,
+        "/web on" => SlashCommand::SetWeb {
+            enabled: true,
+            mode: None,
+        },
+        "/web off" => SlashCommand::SetWeb {
+            enabled: false,
+            mode: None,
+        },
+        "/web fast" | "/web medium" | "/web deep" => SlashCommand::SetWeb {
+            enabled: true,
+            mode: Some(input[5..].trim().to_owned()),
+        },
+        "/memory on" => SlashCommand::SetMemory(true),
+        "/memory off" => SlashCommand::SetMemory(false),
+        "/memory" => SlashCommand::MemoryStatus,
+        "/topic" => SlashCommand::SetTopic(None),
+        "/topic clear" => SlashCommand::SetTopic(Some(String::new())),
+        "/thinking" => SlashCommand::ThinkingStatus,
+        "/thinking on" => SlashCommand::SetThinking(true),
+        "/thinking off" => SlashCommand::SetThinking(false),
+        "/rc" | "/rc status" => SlashCommand::RemoteStatus,
+        "/rc on" => SlashCommand::RemoteOn,
+        "/quit" | "/exit" => SlashCommand::Quit,
+        _ if input
+            .strip_prefix("/model ")
+            .is_some_and(|id| !id.trim().is_empty()) =>
+        {
+            SlashCommand::SelectModel(input[7..].trim().to_owned())
+        }
+        _ if input
+            .strip_prefix("/topic ")
+            .is_some_and(|topic| !topic.trim().is_empty()) =>
+        {
+            SlashCommand::SetTopic(Some(input[7..].trim().to_owned()))
+        }
+        _ => return Err(ParseError),
+    };
+    Ok(Some(command))
+}
+
+/// Enter dispatches an exact command or the highlighted visible suggestion.
+pub fn enter_intent(
+    input: &str,
+    visible_suggestions: &[&'static CommandSuggestion],
+    selected: usize,
+) -> InputIntent {
+    let select_highlighted = || {
+        visible_suggestions
+            .get(selected.min(visible_suggestions.len().saturating_sub(1)))
+            .and_then(|entry| parse(entry.command).ok().flatten())
+            .map(InputIntent::Command)
+    };
+    match classify(input) {
+        InputIntent::UnknownCommand if !visible_suggestions.is_empty() => {
+            select_highlighted().unwrap_or(InputIntent::UnknownCommand)
+        }
+        InputIntent::Command(_) if selected > 0 && !visible_suggestions.is_empty() => {
+            select_highlighted().unwrap_or_else(|| classify(input))
+        }
+        intent => intent,
+    }
+}
+
+/// The exact first token is colored; partial and unknown tokens stay plain.
+pub fn valid_token(input: &str) -> Option<&'static str> {
+    if input.contains('\n') || input.contains('\r') {
+        return None;
+    }
+    let token = input.split_whitespace().next()?;
+    COMMANDS
+        .iter()
+        .any(|entry| entry.command.split_whitespace().next() == Some(token))
+        .then_some(match token {
+            "/help" => "/help",
+            "/status" => "/status",
+            "/stats" => "/stats",
+            "/model" => "/model",
+            "/web" => "/web",
+            "/memory" => "/memory",
+            "/topic" => "/topic",
+            "/rc" => "/rc",
+            "/thinking" => "/thinking",
+            "/quit" => "/quit",
+            "/exit" => "/exit",
+            _ => return None,
+        })
+}
+
+pub fn suggestions(input: &str) -> Vec<&'static CommandSuggestion> {
+    if !input.starts_with('/') || input.contains('\n') || input.contains('\r') {
+        return Vec::new();
+    }
+    COMMANDS
+        .iter()
+        .filter(|entry| entry.command.starts_with(input))
+        .collect()
+}
+
+pub fn complete(suggestion: &CommandSuggestion) -> String {
+    format!("{} ", suggestion.command)
+}
+
+pub fn remote_safe(input: &str) -> bool {
+    let input = input.trim();
+    if input.starts_with("/model ") || input.starts_with("/topic ") {
+        return parse(input).is_ok_and(|command| command.is_some());
+    }
+    COMMANDS
+        .iter()
+        .any(|entry| entry.remote_safe && entry.command == input)
+}
+
+/// The phone command picker receives the same registry used by local dispatch.
+pub fn remote_catalog() -> serde_json::Value {
+    const CATALOG_COMMANDS: &[&str] = &[
+        "/help",
+        "/status",
+        "/stats",
+        "/model",
+        "/web",
+        "/memory",
+        "/topic",
+        "/thinking",
+        "/rc",
+    ];
+    serde_json::json!({
+        "version": 1,
+        "commands": COMMANDS
+            .iter()
+            .filter(|entry| entry.remote_safe && CATALOG_COMMANDS.contains(&entry.command))
+            .take(16)
+            .map(|entry| serde_json::json!({
+                "name": entry.command,
+                "description": entry.description,
+                "remote_safe": entry.remote_safe,
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+#[derive(Default)]
+pub struct Selection {
+    selected: usize,
+    dismissed: bool,
+    last_input: String,
+}
+
+impl Selection {
+    pub fn update(&mut self, input: &str) {
+        if self.last_input != input {
+            self.last_input.clear();
+            self.last_input.push_str(input);
+            self.selected = 0;
+            self.dismissed = false;
+        }
+    }
+
+    pub fn selected(&self, count: usize) -> usize {
+        self.selected.min(count.saturating_sub(1))
+    }
+
+    pub fn visible<'a>(
+        &self,
+        suggestions: &'a [&'static CommandSuggestion],
+        terminal_height: usize,
+    ) -> &'a [&'static CommandSuggestion] {
+        if self.dismissed || terminal_height < 8 {
+            &[]
+        } else {
+            suggestions
+        }
+    }
+
+    pub fn move_by(&mut self, delta: isize, count: usize) {
+        if count == 0 {
+            self.selected = 0;
+        } else {
+            self.selected = (self.selected as isize + delta).rem_euclid(count as isize) as usize;
+        }
+    }
+
+    pub fn dismiss(&mut self) {
+        self.dismissed = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_exact_implemented_commands_parse() {
+        assert_eq!(parse("/help"), Ok(Some(SlashCommand::Help)));
+        assert_eq!(parse(" /rc on "), Ok(Some(SlashCommand::RemoteOn)));
+        assert_eq!(parse("/exit"), Ok(Some(SlashCommand::Quit)));
+        assert_eq!(parse("ordinary prompt"), Ok(None));
+        assert_eq!(parse("/helpful"), Err(ParseError));
+        assert_eq!(parse("/unknown"), Err(ParseError));
+        assert_eq!(parse("/rc off"), Err(ParseError));
+        assert_eq!(parse("/stats"), Ok(Some(SlashCommand::Stats)));
+        assert_eq!(parse("/model"), Ok(Some(SlashCommand::Models)));
+        assert_eq!(
+            parse("/model cortex-t0"),
+            Ok(Some(SlashCommand::SelectModel("cortex-t0".into())))
+        );
+        assert_eq!(
+            parse("/web on"),
+            Ok(Some(SlashCommand::SetWeb {
+                enabled: true,
+                mode: None
+            }))
+        );
+        assert_eq!(
+            parse("/web medium"),
+            Ok(Some(SlashCommand::SetWeb {
+                enabled: true,
+                mode: Some("medium".into())
+            }))
+        );
+        assert_eq!(parse("/web"), Ok(Some(SlashCommand::WebStatus)));
+        assert_eq!(parse("/memory"), Ok(Some(SlashCommand::MemoryStatus)));
+        assert_eq!(
+            parse("/memory off"),
+            Ok(Some(SlashCommand::SetMemory(false)))
+        );
+        assert_eq!(
+            parse("/topic clear"),
+            Ok(Some(SlashCommand::SetTopic(Some(String::new()))))
+        );
+        assert_eq!(
+            parse("/topic project notes"),
+            Ok(Some(SlashCommand::SetTopic(Some("project notes".into()))))
+        );
+        assert_eq!(
+            parse("/thinking on"),
+            Ok(Some(SlashCommand::SetThinking(true)))
+        );
+        assert_eq!(parse("/thinking"), Ok(Some(SlashCommand::ThinkingStatus)));
+        assert_eq!(classify("ordinary prompt"), InputIntent::Prompt);
+        assert_eq!(classify("/not-registered"), InputIntent::UnknownCommand);
+        assert_eq!(classify("/help\nextra text"), InputIntent::Prompt);
+        assert_eq!(valid_token("/help\nextra text"), None);
+    }
+
+    #[test]
+    fn suggestions_filter_and_complete_only_registered_commands() {
+        assert_eq!(suggestions("/r").len(), 3);
+        assert_eq!(suggestions("/rc ").len(), 2);
+        assert_eq!(suggestions("/bogus").len(), 0);
+        assert_eq!(complete(suggestions("/rc o")[0]), "/rc on ");
+        assert_eq!(valid_token("/help extra"), Some("/help"));
+        assert_eq!(valid_token("/helpful"), None);
+    }
+
+    #[test]
+    fn selection_cycles_and_dismisses_until_the_editor_changes() {
+        let mut selection = Selection::default();
+        selection.update("/rc");
+        selection.move_by(-1, 3);
+        assert_eq!(selection.selected(3), 2);
+        selection.dismiss();
+        assert!(selection.visible(&suggestions("/rc"), 8).is_empty());
+        selection.update("/rc o");
+        assert_eq!(selection.selected(2), 0);
+        assert_eq!(selection.visible(&suggestions("/rc o"), 8).len(), 1);
+        assert!(selection.visible(&suggestions("/rc o"), 5).is_empty());
+    }
+
+    #[test]
+    fn remote_catalog_is_bounded_and_derived_from_remote_safe_registry_entries() {
+        let catalog = remote_catalog();
+        let commands = catalog["commands"].as_array().unwrap();
+        assert_eq!(catalog["version"], 1);
+        assert_eq!(
+            commands
+                .iter()
+                .filter_map(|command| command["name"].as_str())
+                .collect::<Vec<_>>(),
+            [
+                "/help",
+                "/status",
+                "/stats",
+                "/model",
+                "/web",
+                "/memory",
+                "/topic",
+                "/thinking",
+                "/rc",
+            ]
+        );
+        assert!(commands.len() <= 16);
+        let mut names = std::collections::HashSet::new();
+        for command in commands {
+            assert_eq!(command["remote_safe"], true);
+            let name = command["name"].as_str().unwrap();
+            let description = command["description"].as_str().unwrap();
+            assert!(!name.chars().any(char::is_whitespace));
+            assert!(name.len() <= 32);
+            assert!(description.len() <= 120);
+            assert!(names.insert(name));
+            assert!(COMMANDS.iter().any(|entry| {
+                entry.remote_safe && name == entry.command && description == entry.description
+            }));
+        }
+        assert!(commands.iter().all(|entry| entry["name"] != "/quit"));
+        assert!(commands.iter().all(|entry| entry["name"] != "/rc on"));
+        assert!(commands.iter().all(|entry| entry["name"] != "/web on"));
+    }
+
+    #[test]
+    fn remote_command_allowlist_excludes_local_exit_controls() {
+        assert!(remote_safe("/help"));
+        assert!(remote_safe("/rc on"));
+        assert!(!remote_safe("/quit"));
+        assert!(!remote_safe("/exit"));
+        assert!(!remote_safe("/unknown"));
+        assert!(remote_safe("/stats"));
+        assert!(remote_safe("/model cortex-t0"));
+        assert!(remote_safe("/web off"));
+        assert!(remote_safe("/web on"));
+        assert!(remote_safe("/web deep"));
+        assert!(remote_safe("/memory on"));
+        assert!(remote_safe("/topic project notes"));
+        assert!(remote_safe("/thinking on"));
+    }
+
+    #[test]
+    fn enter_runs_the_highlighted_prefix_match_but_not_unknown_or_multiline_text() {
+        let help = suggestions("/he");
+        assert_eq!(
+            enter_intent("/he", &help, 0),
+            InputIntent::Command(SlashCommand::Help)
+        );
+        let remote_on = suggestions("/rc o");
+        assert_eq!(
+            enter_intent("/rc o", &remote_on, 0),
+            InputIntent::Command(SlashCommand::RemoteOn)
+        );
+        let remote_prefix = suggestions("/rc");
+        assert_eq!(
+            enter_intent("/rc", &remote_prefix, 1),
+            InputIntent::Command(SlashCommand::RemoteStatus)
+        );
+        assert_eq!(
+            enter_intent("/unknown", &[], 0),
+            InputIntent::UnknownCommand
+        );
+        assert_eq!(
+            enter_intent("/help\npasted prompt", &[], 0),
+            InputIntent::Prompt
+        );
+    }
+}
