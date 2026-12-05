@@ -697,6 +697,20 @@ struct ActionWorker {
     result_elapsed: Option<Duration>,
     progress_stop: Option<Arc<AtomicBool>>,
     progress_failed: Option<Arc<AtomicBool>>,
+    progress_deadline: Option<Arc<std::sync::Mutex<Option<Instant>>>>,
+}
+
+fn progress_state_is_live(state: &str) -> bool {
+    matches!(state, "awaiting_approval" | "running")
+}
+
+fn tighten_progress_deadline(
+    prior: Option<Instant>,
+    now: Instant,
+    remaining_ms: u64,
+) -> Option<Instant> {
+    let candidate = now.checked_add(Duration::from_millis(remaining_ms))?;
+    Some(prior.map_or(candidate, |deadline| deadline.min(candidate)))
 }
 
 impl Default for ActionWorker {
@@ -715,11 +729,122 @@ impl Default for ActionWorker {
             result_elapsed: None,
             progress_stop: None,
             progress_failed: None,
+            progress_deadline: None,
         }
     }
 }
 
 impl ActionWorker {
+    fn start_approval_progress(
+        &mut self,
+        api: Arc<dyn ChatApi>,
+        chat: String,
+        output: String,
+        request: crate::domain::models::tools::ToolRequest,
+        action_id: String,
+    ) {
+        self.start_approval_progress_with_interval(
+            api,
+            chat,
+            output,
+            request,
+            action_id,
+            Duration::from_secs(10),
+        );
+    }
+
+    fn start_approval_progress_with_interval(
+        &mut self,
+        api: Arc<dyn ChatApi>,
+        chat: String,
+        output: String,
+        request: crate::domain::models::tools::ToolRequest,
+        action_id: String,
+        interval: Duration,
+    ) {
+        if self.progress_thread.is_some() {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(AtomicBool::new(false));
+        let deadline: Arc<std::sync::Mutex<Option<Instant>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let worker_cancel = cancel.clone();
+        let worker_stop = stop.clone();
+        let worker_failed = failed.clone();
+        let worker_deadline = deadline.clone();
+        let owned_call_id = request.call_id.clone();
+        let handle = thread::spawn(move || {
+            loop {
+                if worker_stop.load(Ordering::Acquire) {
+                    return;
+                }
+                let receipt = match api.report_tool_progress(&chat, &output, &request) {
+                    Ok(receipt)
+                        if receipt.protocol_version == 1
+                            && receipt.session_id == chat
+                            && receipt.output_id == output
+                            && receipt.call_id == request.call_id
+                            && receipt.name == request.name.as_str()
+                            && progress_state_is_live(&receipt.state)
+                            && receipt.remaining_ms > 0 =>
+                    {
+                        receipt
+                    }
+                    _ => {
+                        worker_failed.store(true, Ordering::Release);
+                        worker_cancel.store(true, Ordering::Release);
+                        return;
+                    }
+                };
+                let Some(candidate) = worker_deadline.lock().ok().and_then(|prior| {
+                    tighten_progress_deadline(*prior, Instant::now(), receipt.remaining_ms)
+                }) else {
+                    worker_failed.store(true, Ordering::Release);
+                    worker_cancel.store(true, Ordering::Release);
+                    return;
+                };
+                if let Ok(mut saved) = worker_deadline.lock() {
+                    *saved = Some(candidate);
+                } else {
+                    worker_failed.store(true, Ordering::Release);
+                    worker_cancel.store(true, Ordering::Release);
+                    return;
+                }
+                let wake_at = Instant::now() + interval;
+                while Instant::now() < wake_at {
+                    if worker_stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    thread::sleep(
+                        wake_at
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(50)),
+                    );
+                }
+                if worker_deadline
+                    .lock()
+                    .ok()
+                    .and_then(|saved| *saved)
+                    .is_some_and(|deadline| Instant::now() >= deadline)
+                {
+                    worker_failed.store(true, Ordering::Release);
+                    worker_cancel.store(true, Ordering::Release);
+                    return;
+                }
+            }
+        });
+        self.cancel = Some(cancel);
+        self.progress_stop = Some(stop);
+        self.progress_failed = Some(failed);
+        self.progress_deadline = Some(deadline);
+        self.progress_thread = Some(handle);
+        self.owned_action_id = Some(action_id);
+        self.owned_call_id = Some(owned_call_id);
+        self.owned_approval = None;
+    }
+
     fn start(
         &mut self,
         request: crate::domain::models::tools::ToolRequest,
@@ -734,10 +859,27 @@ impl ActionWorker {
             crate::domain::models::tools::ToolRequest,
         )>,
     ) {
-        self.cancel();
-        self.join();
+        let reuse_progress = self.progress_thread.is_some()
+            && self.owned_action_id.as_deref() == Some(action_id.as_str())
+            && self.owned_call_id.as_deref() == Some(request.call_id.as_str());
+        let prior_deadline = self
+            .progress_deadline
+            .as_ref()
+            .and_then(|saved| saved.lock().ok().and_then(|value| *value));
+        if !reuse_progress {
+            self.cancel();
+            self.join();
+        }
+        let deadline = prior_deadline.map_or(deadline, |prior| prior.min(deadline));
         let owned_call_id = request.call_id.clone();
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = if reuse_progress {
+            self.cancel
+                .as_ref()
+                .cloned()
+                .unwrap_or_else(|| Arc::new(AtomicBool::new(false)))
+        } else {
+            Arc::new(AtomicBool::new(false))
+        };
         let worker_cancel = cancel.clone();
         let (sender, receiver) = mpsc::channel();
         let progress_stop = Arc::new(AtomicBool::new(false));
@@ -745,29 +887,34 @@ impl ActionWorker {
         let heartbeat_stop = progress_stop.clone();
         let heartbeat_failed = progress_failed.clone();
         let heartbeat_cancel = cancel.clone();
-        let heartbeat = progress.map(|(api, chat, output, request)| {
-            thread::spawn(move || {
-                while !heartbeat_stop.load(Ordering::Acquire) {
-                    for _ in 0..20 {
-                        if heartbeat_stop.load(Ordering::Acquire) {
-                            return;
+        let heartbeat =
+            (!reuse_progress)
+                .then_some(progress)
+                .flatten()
+                .map(|(api, chat, output, request)| {
+                    thread::spawn(move || {
+                        while !heartbeat_stop.load(Ordering::Acquire) {
+                            for _ in 0..20 {
+                                if heartbeat_stop.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                thread::sleep(Duration::from_millis(500));
+                            }
+                            if heartbeat_stop.load(Ordering::Acquire) {
+                                return;
+                            }
+                            match api.report_tool_progress(&chat, &output, &request) {
+                                Ok(receipt)
+                                    if receipt.state == "running" && receipt.remaining_ms > 0 => {}
+                                _ => {
+                                    heartbeat_failed.store(true, Ordering::Release);
+                                    heartbeat_cancel.store(true, Ordering::Release);
+                                    return;
+                                }
+                            }
                         }
-                        thread::sleep(Duration::from_millis(500));
-                    }
-                    if heartbeat_stop.load(Ordering::Acquire) {
-                        return;
-                    }
-                    match api.report_tool_progress(&chat, &output, &request) {
-                        Ok(receipt) if receipt.state == "running" && receipt.remaining_ms > 0 => {}
-                        _ => {
-                            heartbeat_failed.store(true, Ordering::Release);
-                            heartbeat_cancel.store(true, Ordering::Release);
-                            return;
-                        }
-                    }
-                }
-            })
-        });
+                    })
+                });
         let handle = thread::spawn(move || {
             let result = crate::domain::services::tools::execute_approved_action_with_deadline(
                 &request,
@@ -784,8 +931,11 @@ impl ActionWorker {
             // Join the progress loop during the same bounded worker cleanup.
             self.progress_thread = Some(heartbeat);
         }
-        self.progress_stop = Some(progress_stop);
-        self.progress_failed = Some(progress_failed);
+        if !reuse_progress {
+            self.progress_stop = Some(progress_stop);
+            self.progress_failed = Some(progress_failed);
+            self.progress_deadline = None;
+        }
         self.retry_at = Instant::now();
         self.owned_action_id = Some(action_id);
         self.owned_call_id = Some(owned_call_id);
@@ -2425,6 +2575,45 @@ fn answer_pending_action(
     if !current.matches(&pending.request) {
         return Err(ChatFailure::InvalidResponse);
     }
+    if approved
+        && current.status == "pending"
+        && worker
+            .progress_failed
+            .as_ref()
+            .is_some_and(|failed| failed.load(Ordering::Acquire))
+    {
+        let denied = api.answer_output_action(
+            remote_session,
+            &chat,
+            &output,
+            &pending.receipt.action_id,
+            false,
+        )?;
+        if !denied.matches(&pending.request) || denied.status != "denied" {
+            return Err(ChatFailure::ExecutionOutcomeUncertain);
+        }
+        let result = "Not executed: the server stopped confirming this approval before the action was claimed.".to_owned();
+        api.submit_tool_result(
+            &chat,
+            &output,
+            &ToolResult {
+                call_id: pending.request.call_id.clone(),
+                name: pending.request.name,
+                output: result.clone(),
+            },
+        )?;
+        record_cli_operation_status(
+            state,
+            &pending.request,
+            &result,
+            Duration::ZERO,
+            Some("Not run"),
+        );
+        state.pending_action = None;
+        worker.cancel();
+        worker.join();
+        return Ok(());
+    }
     if current.status == "claimed"
         && worker.owns_approval(
             &pending.receipt.action_id,
@@ -3133,6 +3322,36 @@ fn interactive<G: ChatApi + 'static>(
                 surface.text(out, "\nPhone updates stopped after a connection error.\n")?;
                 dirty = true;
             }
+        }
+        let pending_progress = child_state
+            .as_ref()
+            .filter(|child| child.pending_action.is_some())
+            .unwrap_or(&state);
+        if action_worker.progress_thread.is_some()
+            && action_worker.result.is_none()
+            && pending_progress.pending_action.is_none()
+        {
+            action_worker.cancel();
+            action_worker.join();
+        }
+        if action_worker.progress_thread.is_none()
+            && let Some(action) = pending_progress
+                .pending_action
+                .as_ref()
+                .filter(|action| action.completed_result.is_none())
+            && let (Some(chat), Some(output), Some(progress_api)) = (
+                pending_progress.chat_id.clone(),
+                pending_progress.output_id.clone(),
+                api.clone_for_progress(),
+            )
+        {
+            action_worker.start_approval_progress(
+                progress_api,
+                chat,
+                output,
+                action.request.clone(),
+                action.receipt.action_id.clone(),
+            );
         }
         let active_turn_id = active_remote_turn
             .as_ref()
@@ -4100,6 +4319,142 @@ mod tests {
     static CANCELLATIONS: std::sync::Mutex<Vec<(String, String)>> =
         std::sync::Mutex::new(Vec::new());
     type SubmittedToolResult = (String, String, String, String, String);
+
+    struct ApprovalProgressFixture {
+        states: Mutex<VecDeque<String>>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ChatApi for ApprovalProgressFixture {
+        fn report_tool_progress(
+            &self,
+            chat: &str,
+            output: &str,
+            request: &crate::domain::models::tools::ToolRequest,
+        ) -> Result<crate::domain::services::chat::ToolProgressReceipt, ChatFailure> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let state = self
+                .states
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| "awaiting_approval".into());
+            Ok(crate::domain::services::chat::ToolProgressReceipt {
+                protocol_version: 1,
+                session_id: chat.into(),
+                output_id: output.into(),
+                call_id: request.call_id.clone(),
+                name: request.name.as_str().into(),
+                state,
+                remaining_ms: 300_000,
+            })
+        }
+
+        fn send(&self, _: Option<&str>, _: &str) -> Result<Box<dyn Read + Send>, ChatFailure> {
+            unreachable!()
+        }
+        fn chats(&self) -> Result<Vec<ChatSummary>, ChatFailure> {
+            unreachable!()
+        }
+        fn history(&self, _: &str) -> Result<crate::domain::models::chat::ChatPage, ChatFailure> {
+            unreachable!()
+        }
+        fn reconnect(&self, _: &str, _: &str, _: u64) -> Result<Box<dyn Read + Send>, ChatFailure> {
+            unreachable!()
+        }
+        fn cancel(&self, _: &str, _: &str) -> Result<(), ChatFailure> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn approval_progress_keeps_waiting_and_running_alive_then_stops_at_terminal() {
+        let baseline = Instant::now();
+        assert!(progress_state_is_live("awaiting_approval"));
+        assert!(progress_state_is_live("running"));
+        let original_deadline = tighten_progress_deadline(None, baseline, 300_000).unwrap();
+        let after_idle_timeout = baseline + Duration::from_secs(121);
+        let preserved_deadline =
+            tighten_progress_deadline(Some(original_deadline), after_idle_timeout, 179_000)
+                .unwrap();
+        assert_eq!(preserved_deadline, original_deadline);
+        assert!(!progress_state_is_live("completed"));
+        let api = Arc::new(ApprovalProgressFixture {
+            states: Mutex::new(VecDeque::from([
+                "awaiting_approval".into(),
+                "awaiting_approval".into(),
+                "running".into(),
+                "completed".into(),
+            ])),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let request = crate::domain::models::tools::ToolRequest::from_event(&json!({
+            "call_id":"30000000-0000-4000-8000-000000000003",
+            "name":"run_command",
+            "arguments":{"cwd":".","argv":["printf","x"]}
+        }))
+        .unwrap();
+        let mut worker = ActionWorker::default();
+        worker.start_approval_progress_with_interval(
+            api.clone(),
+            "10000000-0000-4000-8000-000000000001".into(),
+            "20000000-0000-4000-8000-000000000002".into(),
+            request,
+            "50000000-0000-4000-8000-000000000005".into(),
+            Duration::from_millis(2),
+        );
+        let cutoff = Instant::now() + Duration::from_secs(1);
+        while !worker
+            .progress_failed
+            .as_ref()
+            .is_some_and(|failed| failed.load(Ordering::Acquire))
+            && Instant::now() < cutoff
+        {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            worker
+                .progress_failed
+                .as_ref()
+                .is_some_and(|failed| failed.load(Ordering::Acquire))
+        );
+        assert!(api.calls.load(Ordering::SeqCst) >= 4);
+        worker.cancel();
+        worker.join();
+
+        let cancel_api = Arc::new(ApprovalProgressFixture {
+            states: Mutex::new(VecDeque::new()),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let cancel_request = crate::domain::models::tools::ToolRequest::from_event(&json!({
+            "call_id":"30000000-0000-4000-8000-000000000003",
+            "name":"run_command",
+            "arguments":{"cwd":".","argv":["printf","x"]}
+        }))
+        .unwrap();
+        let mut cancelled = ActionWorker::default();
+        cancelled.start_approval_progress_with_interval(
+            cancel_api.clone(),
+            "10000000-0000-4000-8000-000000000001".into(),
+            "20000000-0000-4000-8000-000000000002".into(),
+            cancel_request,
+            "50000000-0000-4000-8000-000000000005".into(),
+            Duration::from_secs(10),
+        );
+        let cutoff = Instant::now() + Duration::from_secs(1);
+        while cancel_api.calls.load(Ordering::SeqCst) == 0 && Instant::now() < cutoff {
+            thread::sleep(Duration::from_millis(1));
+        }
+        cancelled.cancel();
+        cancelled.join();
+        assert_eq!(cancel_api.calls.load(Ordering::SeqCst), 1);
+        assert!(
+            !cancelled
+                .progress_failed
+                .as_ref()
+                .is_some_and(|failed| failed.load(Ordering::Acquire))
+        );
+    }
 
     #[derive(Default)]
     struct PolicyFixture {
