@@ -176,3 +176,26 @@ fn package_archive_records_neutral_owner_metadata() {
         "archive owner must use neutral metadata, not the source file identity"
     );
 }
+
+#[test]
+fn android_packages_reject_desktop_binaries_before_writing_an_archive() {
+    let root = TestDir::new();
+    let binary = root.path().join("cortex");
+    make_executable(&binary, "#!/bin/sh\necho desktop\n");
+    for target in ["aarch64-linux-android", "x86_64-linux-android"] {
+        let output_dir = root.path().join(target);
+        let result = Command::new("bash")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/scripts/package-release.sh"
+            ))
+            .args(["--version", "1.2.3", "--target", target, "--binary"])
+            .arg(&binary)
+            .arg("--output-dir")
+            .arg(&output_dir)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(!output_dir.exists());
+    }
+}

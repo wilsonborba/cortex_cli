@@ -1954,11 +1954,12 @@ impl Surface {
                 cursor = Some((column, row + draft_start as u16));
                 lines.push(format!("  {}", "─".repeat(rule_width)));
             }
-            let hint = if editor.text.contains('\n') || self.columns < 64 {
-                "    Enter send   Ctrl+J newline"
-            } else {
-                "    Enter send   Ctrl+J newline   Hold Space dictate"
-            };
+            let hint =
+                if editor.text.contains('\n') || self.columns < 64 || cfg!(target_os = "android") {
+                    "    Enter send   Ctrl+J newline"
+                } else {
+                    "    Enter send   Ctrl+J newline   Hold Space dictate"
+                };
             lines.push(clipped(hint, self.columns.saturating_sub(1)));
         }
         let cursor_logical_row = cursor.map(|(_, row)| usize::from(row));
