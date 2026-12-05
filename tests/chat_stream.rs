@@ -102,6 +102,46 @@ fn actual_tokens_and_actual_estimates_drive_state() {
 }
 
 #[test]
+fn native_notice_is_typed_bounded_and_keeps_its_message() {
+    let event = StreamEvent::from_payload(
+        Some(1),
+        "notice".into(),
+        json!({
+            "message":"The response was shortened to fit the selected context.",
+            "data":{"notice_number":1201}
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+    let mut state = ChatState::default();
+    state.apply(&event).unwrap();
+    assert_eq!(
+        state.notices,
+        ["1201 · The response was shortened to fit the selected context."]
+    );
+    assert!(state.activity.is_empty());
+}
+
+#[test]
+fn native_notice_rejects_invalid_number_or_missing_message() {
+    for (number, message) in [(0, "valid"), (u16::MAX as u64 + 1, "valid"), (1201, " ")] {
+        let event = StreamEvent::from_payload(
+            Some(1),
+            "notice".into(),
+            json!({"message":message,"data":{"notice_number":number}})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            ChatState::default().apply(&event),
+            Err(ChatFailure::InvalidResponse)
+        );
+    }
+}
+
+#[test]
 fn typed_tool_call_is_validated_and_bound_to_its_server_id() {
     let mut state = ChatState::default();
     let request = StreamEvent::from_payload(
