@@ -14,13 +14,13 @@ use crate::domain::{
         remote_control::{RemoteEvent, RemoteEventKind, RemoteSession},
         tools::{MAX_TOOL_RESULT_BYTES, OutputActionReceipt, ToolRequest, ToolResult},
     },
-    services::chat::{ChatApi, ContextRequiredReceipt, ToolProgressReceipt},
+    services::chat::{AgentOptions, ChatApi, ContextRequiredReceipt, ToolProgressReceipt},
 };
 
 #[derive(Default)]
-struct AgentRequest<'a> {
-    workspace_context_file_id: Option<&'a str>,
-    needs_web: bool,
+struct AgentRequest {
+    workspace_context_file_id: Option<String>,
+    options: AgentOptions,
 }
 
 #[derive(Clone)]
@@ -112,6 +112,45 @@ impl CortexClient {
             .send()
             .map_err(|_| ChatFailure::Connection)?;
         Self::json(Self::checked(response)?)
+    }
+
+    pub fn model_catalog(&self) -> Result<Value, ChatFailure> {
+        let value = self.get("/models")?;
+        let data = value
+            .get("data")
+            .and_then(Value::as_object)
+            .ok_or(ChatFailure::InvalidResponse)?;
+        let models = data
+            .get("models")
+            .and_then(Value::as_array)
+            .ok_or(ChatFailure::InvalidResponse)?;
+        let default_id = data
+            .get("default_model_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or(ChatFailure::InvalidResponse)?;
+        let mut ids = std::collections::HashSet::new();
+        if models.iter().any(|model| {
+            let id = model.get("id").and_then(Value::as_str);
+            let name = model.get("name").and_then(Value::as_str);
+            id.is_none_or(str::is_empty)
+                || name.is_none_or(str::is_empty)
+                || id.is_some_and(|id| !ids.insert(id))
+        }) || !ids.contains(default_id)
+        {
+            return Err(ChatFailure::InvalidResponse);
+        }
+        Ok(value)
+    }
+
+    pub fn telemetry_data(&self, route: &str) -> Result<Value, ChatFailure> {
+        if !matches!(
+            route,
+            "/telemetry/usage" | "/telemetry/stats" | "/telemetry/timing"
+        ) {
+            return Err(ChatFailure::InvalidInput);
+        }
+        self.get(route)
     }
 
     fn output_action(response: Response) -> Result<OutputActionReceipt, ChatFailure> {
@@ -271,7 +310,7 @@ impl CortexClient {
         chat: Option<&str>,
         text: &str,
         file_ids: &[String],
-        agent: Option<AgentRequest<'_>>,
+        agent: Option<AgentRequest>,
     ) -> Result<Box<dyn Read + Send>, ChatFailure> {
         if text.trim().is_empty() {
             return Err(ChatFailure::InvalidInput);
@@ -279,10 +318,27 @@ impl CortexClient {
         let mut input = json!({"text":text,"stream":true});
         let tools = agent.is_some();
         if let Some(agent) = agent.as_ref() {
-            input["use_memory"] = json!(true);
-            input["needs_web"] = json!(agent.needs_web);
+            input["use_memory"] = json!(agent.options.use_memory);
+            input["needs_web"] = json!(agent.options.needs_web);
+            if agent.options.needs_web && agent.options.web_mode != "fast" {
+                input["web_mode"] = json!(agent.options.web_mode);
+            }
+            if agent.options.thinking {
+                input["thinking"] = json!(true);
+            }
+            if let Some(model_id) = agent.options.model_id.as_deref() {
+                input["model_id"] = json!(model_id);
+            }
+            if agent.options.use_memory
+                && let Some(topic) = agent.options.memory_topic.as_deref()
+            {
+                input["memory_topic"] = json!(topic);
+            }
         }
-        if let Some(id) = agent.as_ref().and_then(|a| a.workspace_context_file_id) {
+        if let Some(id) = agent
+            .as_ref()
+            .and_then(|a| a.workspace_context_file_id.as_deref())
+        {
             if !valid_id(id) {
                 return Err(ChatFailure::InvalidInput);
             }
@@ -439,8 +495,30 @@ impl ChatApi for CortexClient {
             text,
             file_ids,
             Some(AgentRequest {
-                workspace_context_file_id,
-                needs_web,
+                workspace_context_file_id: workspace_context_file_id.map(str::to_owned),
+                options: AgentOptions {
+                    needs_web,
+                    ..AgentOptions::default()
+                },
+            }),
+        )
+    }
+
+    fn send_agent_with_options(
+        &self,
+        chat: Option<&str>,
+        text: &str,
+        file_ids: &[String],
+        workspace_context_file_id: Option<&str>,
+        options: &AgentOptions,
+    ) -> Result<Box<dyn Read + Send>, ChatFailure> {
+        self.send_request(
+            chat,
+            text,
+            file_ids,
+            Some(AgentRequest {
+                workspace_context_file_id: workspace_context_file_id.map(str::to_owned),
+                options: options.clone(),
             }),
         )
     }
@@ -852,6 +930,14 @@ impl ChatApi for CortexClient {
         Ok(page)
     }
 
+    fn model_catalog(&self) -> Result<Value, ChatFailure> {
+        CortexClient::model_catalog(self)
+    }
+
+    fn telemetry_data(&self, route: &str) -> Result<Value, ChatFailure> {
+        CortexClient::telemetry_data(self, route)
+    }
+
     fn reconnect(
         &self,
         chat: &str,
@@ -1046,6 +1132,51 @@ mod tests {
             body,
             json!({"app_id":"cortex","text":"inspect","stream":true,"use_memory":true,"needs_web":false})
         );
+    }
+
+    #[test]
+    fn cli_generation_options_use_only_canonical_next_input_fields() {
+        let (client, worker) = server(200, "text/event-stream", String::new());
+        let options = AgentOptions {
+            model_id: Some("cortex-t0".into()),
+            needs_web: true,
+            web_mode: "deep".into(),
+            use_memory: true,
+            memory_topic: Some("release notes".into()),
+            thinking: true,
+        };
+        drop(
+            client
+                .send_agent_with_options(None, "inspect", &[], None, &options)
+                .unwrap(),
+        );
+        let request = worker.join().unwrap();
+        let (head, body) = request.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("POST /apps/cortex/v1/chats HTTP/1.1"));
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["model_id"], "cortex-t0");
+        assert_eq!(body["needs_web"], true);
+        assert_eq!(body["web_mode"], "deep");
+        assert_eq!(body["use_memory"], true);
+        assert_eq!(body["memory_topic"], "release notes");
+        assert_eq!(body["thinking"], true);
+        assert_eq!(body["text"], "inspect");
+        assert_eq!(body["stream"], true);
+        assert!(body.get("persona_id").is_none());
+    }
+
+    #[test]
+    fn model_catalog_reads_and_validates_the_canonical_profiles_endpoint() {
+        let response = json!({"message":"Active model","data":{
+            "models":[{"id":"cortex-t0","name":"Cortex T0"}],
+            "default_model_id":"cortex-t0"
+        }})
+        .to_string();
+        let (client, worker) = server(200, "application/json", response);
+        let catalog = client.model_catalog().unwrap();
+        assert_eq!(catalog["data"]["models"][0]["id"], "cortex-t0");
+        let request = worker.join().unwrap();
+        assert!(request.starts_with("GET /apps/cortex/v1/models HTTP/1.1"));
     }
 
     #[test]

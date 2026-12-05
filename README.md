@@ -166,13 +166,18 @@ An explicit conversation shows its most recent history before the next prompt.
 Press Enter to send the prompt. Pasted line breaks stay in the prompt and do not
 send it. Ctrl+O expands or collapses real server activity for this session.
 Type `/` to browse implemented commands; use Up/Down to choose, Tab to
-complete, and Esc to close suggestions. `/help` lists commands, `/status` and
-`/rc` show session state, `/rc on` enables phone control for the current
-signed-in session, `/thinking` toggles the display of thinking text actually
-provided by the server, and `/quit` ends the CLI. Ctrl+T toggles that same
-thinking display. These controls do not change model generation. Phone prompts
-can use the remote-safe commands; unknown commands are reported instead of
-being sent to the model.
+complete, and Esc to close suggestions. `/help` lists commands. `/status`
+shows next-prompt settings, and `/stats` reads server-reported usage, run,
+token, and timing metrics; unavailable values stay marked unreported. `/model`
+lists the current Cortex model catalog and `/model <id>` selects an available
+profile for the next prompt. `/web on|off|fast|medium|deep`, `/memory on|off`,
+and `/thinking on|off` set canonical next-input options; `/topic <text>` sets
+the memory topic and `/topic clear` clears it. Bare `/web`, `/memory`, and
+`/thinking` show their settings. `/rc on` enables phone control for the current
+signed-in session, and `/quit` ends the CLI. Ctrl+T only shows or hides thinking
+text actually provided by the server; it does not change generation mode.
+Phone prompts use the same remote-safe commands; unknown commands are reported
+instead of being sent to the model.
 Elapsed time uses the clock. A recent average appears only when the server
 supplies one. Ctrl+D exits an empty prompt. Normal terminal selection and copy
 work without mouse capture or an alternate screen.

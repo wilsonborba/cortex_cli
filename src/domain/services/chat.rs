@@ -87,6 +87,30 @@ pub trait ChatApi: Send + Sync {
         }
         self.send_tools_with_files(chat, text, file_ids)
     }
+    fn send_agent_with_options(
+        &self,
+        chat: Option<&str>,
+        text: &str,
+        file_ids: &[String],
+        workspace_context_file_id: Option<&str>,
+        options: &AgentOptions,
+    ) -> Result<Box<dyn Read + Send>, ChatFailure> {
+        if options.model_id.is_some()
+            || options.thinking
+            || options.memory_topic.is_some()
+            || !options.use_memory
+            || options.web_mode != "fast"
+        {
+            return Err(ChatFailure::AgentProtocolUnavailable);
+        }
+        self.send_agent_with_files(
+            chat,
+            text,
+            file_ids,
+            workspace_context_file_id,
+            options.needs_web,
+        )
+    }
     fn submit_tool_result(
         &self,
         _chat: &str,
@@ -195,6 +219,12 @@ pub trait ChatApi: Send + Sync {
     }
     fn chats(&self) -> Result<Vec<ChatSummary>, ChatFailure>;
     fn history(&self, id: &str) -> Result<ChatPage, ChatFailure>;
+    fn model_catalog(&self) -> Result<Value, ChatFailure> {
+        Err(ChatFailure::SourceUnavailable)
+    }
+    fn telemetry_data(&self, _route: &str) -> Result<Value, ChatFailure> {
+        Err(ChatFailure::SourceUnavailable)
+    }
     fn reconnect(
         &self,
         chat: &str,
@@ -210,6 +240,29 @@ pub trait ChatApi: Send + Sync {
         self.reconnect(chat, output, after)
     }
     fn cancel(&self, chat: &str, output: &str) -> Result<(), ChatFailure>;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentOptions {
+    pub model_id: Option<String>,
+    pub needs_web: bool,
+    pub web_mode: String,
+    pub use_memory: bool,
+    pub memory_topic: Option<String>,
+    pub thinking: bool,
+}
+
+impl Default for AgentOptions {
+    fn default() -> Self {
+        Self {
+            model_id: None,
+            needs_web: false,
+            web_mode: "fast".into(),
+            use_memory: true,
+            memory_topic: None,
+            thinking: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

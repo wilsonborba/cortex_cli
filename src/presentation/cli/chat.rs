@@ -31,8 +31,8 @@ use crate::{
             annotations::{selected_context, upload_context},
             auth::AuthService,
             chat::{
-                ChatApi, ChatState, follow, follow_transport, latest_chat, owned_history,
-                running_output,
+                AgentOptions, ChatApi, ChatState, follow, follow_transport, latest_chat,
+                owned_history, running_output,
             },
             remote_control::reconnect_delay,
             telemetry::{Telemetry, TrackingApi, establish_consent},
@@ -1195,6 +1195,210 @@ fn command_result_payload(prompt: &QueuedRemotePrompt, status: &str, message: &s
     })
 }
 
+fn model_summary(api: Option<&dyn ChatApi>, selected: Option<&str>) -> String {
+    let Some(api) = api else {
+        return "Model catalog is unavailable without an authenticated Cortex session.".into();
+    };
+    let Ok(value) = api.model_catalog() else {
+        return "Model catalog is unavailable; no model selection changed.".into();
+    };
+    let data = &value["data"];
+    let Some(models) = data["models"].as_array() else {
+        return "Model catalog is unavailable; no model selection changed.".into();
+    };
+    let default = data["default_model_id"].as_str().unwrap_or("unreported");
+    let mut lines = vec![format!(
+        "Available Cortex models (default: {default}; selection applies to the next prompt):"
+    )];
+    for model in models {
+        let (Some(id), Some(name)) = (model["id"].as_str(), model["name"].as_str()) else {
+            continue;
+        };
+        let marker = if selected == Some(id) {
+            " [selected for next prompt]"
+        } else if selected.is_none() && id == default {
+            " [server default]"
+        } else {
+            ""
+        };
+        let tier = model["tier"].as_str().unwrap_or("tier unreported");
+        lines.push(format!("  {id} — {name} ({tier}){marker}"));
+    }
+    if models.is_empty() {
+        lines.push("  No selectable models were reported.".into());
+    }
+    lines.push(
+        "Use /model <id> to select an available profile; this does not claim a model is loaded."
+            .into(),
+    );
+    lines.join("\n")
+}
+
+fn select_model(api: Option<&dyn ChatApi>, requested: &str) -> Result<Option<String>, String> {
+    let api =
+        api.ok_or_else(|| "Model selection needs an authenticated Cortex session.".to_owned())?;
+    let value = api
+        .model_catalog()
+        .map_err(|_| "Model catalog could not be loaded; selection was not changed.".to_owned())?;
+    let data = &value["data"];
+    let default = data["default_model_id"]
+        .as_str()
+        .ok_or_else(|| "Cortex returned an invalid model catalog.".to_owned())?;
+    if requested == "default" {
+        return Ok(Some(default.to_owned()));
+    }
+    let found = data["models"].as_array().is_some_and(|models| {
+        models
+            .iter()
+            .any(|model| model["id"].as_str() == Some(requested))
+    });
+    found.then(|| Some(requested.to_owned())).ok_or_else(|| "That model ID is not in the current Cortex catalog. Run /model to see available IDs; selection was not changed.".to_owned())
+}
+
+fn stats_summary(api: Option<&dyn ChatApi>, chat_id: Option<&str>) -> String {
+    let Some(api) = api else {
+        return "Cortex statistics are unavailable without an authenticated session.".into();
+    };
+    let mut lines = vec!["Cortex usage and run metrics (server-reported):".to_owned()];
+    if let Some(chat_id) = chat_id {
+        match api.history(chat_id) {
+            Ok(page) => {
+                let measured = page
+                    .outputs
+                    .iter()
+                    .filter_map(|output| output.run.as_ref())
+                    .collect::<Vec<_>>();
+                if measured.is_empty() {
+                    lines.push(
+                        "Current conversation: output token and timing metrics unreported.".into(),
+                    );
+                } else {
+                    let total_ms = measured.iter().map(|run| run.total_ms).sum::<u64>();
+                    lines.push(format!(
+                        "Current conversation history page ({} outputs with timing data): {} ms total.",
+                        measured.len(), total_ms
+                    ));
+                    let token_runs = measured
+                        .iter()
+                        .filter_map(|run| run.tokens.as_ref())
+                        .collect::<Vec<_>>();
+                    if !token_runs.is_empty() {
+                        let input = token_runs.iter().map(|tokens| tokens.input).sum::<u64>();
+                        let output = token_runs.iter().map(|tokens| tokens.output).sum::<u64>();
+                        let total = token_runs.iter().map(|tokens| tokens.total).sum::<u64>();
+                        let note = if token_runs.len() == measured.len() {
+                            ""
+                        } else {
+                            " (partial; other outputs unreported)"
+                        };
+                        lines.push(format!("Current conversation tokens: input {input}, output {output}, total {total}{note}."));
+                    } else {
+                        lines.push("Current conversation tokens: unreported.".into());
+                    }
+                }
+            }
+            Err(_) => lines.push(
+                "Current conversation metrics: unreported (history endpoint unavailable).".into(),
+            ),
+        }
+    } else {
+        lines.push("Current conversation metrics: unreported (no conversation selected).".into());
+    }
+    match api.telemetry_data("/telemetry/usage") {
+        Ok(value) => {
+            let data = &value["data"];
+            let hours = data["window_hours"]
+                .as_i64()
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "unreported".into());
+            let tokens = &data["tokens"];
+            let field = |key: &str| {
+                tokens[key]
+                    .as_u64()
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "unreported".into())
+            };
+            lines.push(format!(
+                "Usage window: {hours} hours; tokens input {}, output {}, total {}.",
+                field("input"),
+                field("output"),
+                field("total")
+            ));
+        }
+        Err(_) => lines.push("Usage totals: unreported (usage endpoint unavailable).".into()),
+    }
+    match api.telemetry_data("/telemetry/stats") {
+        Ok(value)
+            if value["data"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty()) =>
+        {
+            for row in value["data"].as_array().into_iter().flatten().take(6) {
+                let kind = &row["kind"];
+                let web = kind["web_mode"].as_str().unwrap_or("unreported");
+                let thinking = kind["thinking"]
+                    .as_bool()
+                    .map(|b| if b { "on" } else { "off" })
+                    .unwrap_or("unreported");
+                let runs = row["total_runs"]
+                    .as_u64()
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "unreported".into());
+                let ms = row["avg_latency_ms"]
+                    .as_f64()
+                    .map(|n| format!("{n:.0} ms"))
+                    .unwrap_or_else(|| "unreported".into());
+                let input = row["avg_input_tokens"]
+                    .as_f64()
+                    .map(|n| format!("{n:.1}"))
+                    .unwrap_or_else(|| "unreported".into());
+                let output = row["avg_output_tokens"]
+                    .as_f64()
+                    .map(|n| format!("{n:.1}"))
+                    .unwrap_or_else(|| "unreported".into());
+                lines.push(format!("Runs web={web}, thinking={thinking}: {runs}; average latency {ms}; average tokens input {input}, output {output}."));
+            }
+        }
+        Ok(_) => lines.push("Run counts and averages: unreported (no rows returned).".into()),
+        Err(_) => {
+            lines.push("Run counts and averages: unreported (stats endpoint unavailable).".into())
+        }
+    }
+    match api.telemetry_data("/telemetry/timing") {
+        Ok(value)
+            if value["data"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty()) =>
+        {
+            let reported = value["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|row| {
+                    let ms = row["expected_ms"].as_u64()?;
+                    let kind = &row["kind"];
+                    Some(format!(
+                        "{} web / thinking {}: {ms} ms",
+                        kind["web_mode"].as_str()?,
+                        kind["thinking"]
+                            .as_bool()
+                            .map(|v| if v { "on" } else { "off" })?
+                    ))
+                })
+                .take(6)
+                .collect::<Vec<_>>();
+            lines.push(if reported.is_empty() {
+                "Timing averages: unreported.".into()
+            } else {
+                format!("Expected timings: {}.", reported.join("; "))
+            });
+        }
+        Ok(_) => lines.push("Expected timings: unreported (no rows returned).".into()),
+        Err(_) => lines.push("Expected timings: unreported (timing endpoint unavailable).".into()),
+    }
+    lines.join("\n")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_slash(
     command: SlashCommand,
@@ -1202,9 +1406,12 @@ fn execute_slash(
     remote_request: bool,
     remote_prompt: Option<&QueuedRemotePrompt>,
     remote_api: Option<&Arc<CortexClient>>,
+    command_api: Option<&dyn ChatApi>,
     remote: &mut Option<RemoteSessionGuard>,
     publisher: &mut Option<RemotePublisher>,
     thinking_visible: &mut bool,
+    agent_options: &mut AgentOptions,
+    chat_id: Option<&str>,
     surface: &mut Surface,
     out: &mut impl Write,
 ) -> io::Result<bool> {
@@ -1222,21 +1429,59 @@ fn execute_slash(
     let (message, result_status) =
         match command {
             SlashCommand::Help if remote_request => (
-                "Commands: /help, /status, /rc, /rc on, /thinking".to_owned(),
+                "Commands: /help, /status, /stats, /model, /web on|off|fast|medium|deep, /memory on|off, /topic, /thinking on|off, /rc on".to_owned(),
                 "completed",
             ),
             SlashCommand::Help => (
-                "Commands: /help, /status, /rc, /rc on, /thinking, /quit".to_owned(),
+                "Commands: /help, /status, /stats, /model [id], /web on|off|fast|medium|deep, /memory on|off, /topic [text|clear], /thinking on|off, /rc on, /quit".to_owned(),
                 "completed",
             ),
             SlashCommand::Status => (
-                if remote.is_some() {
-                    "CLI session active; phone control is enabled.".to_owned()
-                } else {
-                    "CLI session active; phone control is disabled.".to_owned()
-                },
+                format!("Next prompt settings: model {}; web {}; memory {}; topic {}; thinking {}. Phone control {}.",
+                    agent_options.model_id.as_deref().unwrap_or("server default"),
+                    if agent_options.needs_web { format!("on ({})", agent_options.web_mode) } else { "off".into() },
+                    if agent_options.use_memory { "on" } else { "off" },
+                    if agent_options.use_memory { agent_options.memory_topic.as_deref().filter(|s| !s.is_empty()).unwrap_or("default") } else { "unused" },
+                    if agent_options.thinking { "on" } else { "off" },
+                    if remote.is_some() { "enabled" } else { "disabled" }),
                 "completed",
             ),
+            SlashCommand::Stats => (stats_summary(command_api, chat_id), "completed"),
+            SlashCommand::Models => (model_summary(command_api, agent_options.model_id.as_deref()), "completed"),
+            SlashCommand::SelectModel(id) => match select_model(command_api, &id) {
+                Ok(selected) => {
+                    agent_options.model_id = selected;
+                    (format!("Selected model for the next prompt: {}.", agent_options.model_id.as_deref().unwrap_or("server default")), "completed")
+                }
+                Err(message) => (message, "failed"),
+            },
+            SlashCommand::WebStatus => (
+                format!("Web search for the next prompt is {}.", if agent_options.needs_web { format!("on ({})", agent_options.web_mode) } else { "off".into() }),
+                "completed",
+            ),
+            SlashCommand::SetWeb { enabled, mode } => {
+                agent_options.needs_web = enabled;
+                if let Some(mode) = mode { agent_options.web_mode = mode; }
+                (format!("Web search for the next prompt is {}.", if enabled { format!("on ({})", agent_options.web_mode) } else { "off".into() }), "completed")
+            }
+            SlashCommand::MemoryStatus => (
+                format!("Memory for the next prompt is {}.", if agent_options.use_memory { "on" } else { "off" }),
+                "completed",
+            ),
+            SlashCommand::SetMemory(on) => {
+                agent_options.use_memory = on;
+                (format!("Memory for the next prompt is {}.", if on { "on" } else { "off" }), "completed")
+            }
+            SlashCommand::SetTopic(topic) => {
+                if let Some(topic) = topic {
+                    agent_options.memory_topic = (!topic.is_empty()).then_some(topic);
+                }
+                (format!("Next prompt memory topic: {}.", agent_options.memory_topic.as_deref().filter(|s| !s.is_empty()).unwrap_or("server default")), "completed")
+            }
+            SlashCommand::SetThinking(on) => {
+                agent_options.thinking = on;
+                (format!("Thinking generation mode for the next prompt is {}.", if on { "on" } else { "off" }), "completed")
+            }
             SlashCommand::RemoteStatus => match remote.as_ref() {
                 Some(_) => (
                     "Phone control is enabled for this session.".to_owned(),
@@ -1272,17 +1517,10 @@ fn execute_slash(
                     )
                 }
             }
-            SlashCommand::ToggleThinking => {
-                *thinking_visible = !*thinking_visible;
-                (
-                    if *thinking_visible {
-                        "Server-provided thinking is visible.".to_owned()
-                    } else {
-                        "Server-provided thinking is hidden.".to_owned()
-                    },
-                    "completed",
-                )
-            }
+            SlashCommand::ThinkingStatus => (
+                format!("Thinking generation mode for the next prompt is {}; Ctrl+T controls display of server-provided thinking (currently {}).", if agent_options.thinking { "on" } else { "off" }, if *thinking_visible { "visible" } else { "hidden" }),
+                "completed",
+            ),
             SlashCommand::Quit => {
                 surface.text(out, "\nEnding this CLI session.\n")?;
                 return Ok(true);
@@ -1499,7 +1737,7 @@ fn follow_remote_turn<G: ChatApi>(
 }
 
 struct AgentInput {
-    needs_web: bool,
+    options: AgentOptions,
     text: String,
     file_ids: Vec<String>,
     workspace_context_file_id: Option<String>,
@@ -1554,12 +1792,12 @@ fn spawn_turn<G: ChatApi + 'static>(
             ..Default::default()
         };
         let result = api
-            .send_agent_with_files(
+            .send_agent_with_options(
                 chat_id.as_deref(),
                 &input.text,
                 &input.file_ids,
                 input.workspace_context_file_id.as_deref(),
-                input.needs_web,
+                &input.options,
             )
             .and_then(|stream| {
                 follow_remote_turn(
@@ -1597,7 +1835,7 @@ fn begin_turn_with_context<G: ChatApi + 'static>(
             text: prompt,
             file_ids,
             workspace_context_file_id: None,
-            needs_web: false,
+            options: AgentOptions::default(),
         },
         publisher,
         turn_context,
@@ -3379,7 +3617,16 @@ fn interactive<G: ChatApi + 'static>(
     context: SelectedContext,
 ) -> io::Result<()> {
     let mode = runtime.mode;
-    let web = runtime.web;
+    let mut agent_options = AgentOptions {
+        needs_web: runtime.web,
+        ..AgentOptions::default()
+    };
+    if let Some(model_id) = history
+        .as_ref()
+        .and_then(|page| page.chat.model_id.as_ref())
+    {
+        agent_options.model_id = Some(model_id.clone());
+    }
     let mut local_actions = LocalActionSession::new(runtime.action_api);
     let remote_api = runtime.phone_api.clone();
     let mut remote = if runtime.remote_at_start {
@@ -4136,9 +4383,12 @@ fn interactive<G: ChatApi + 'static>(
                             true,
                             Some(&prompt),
                             remote_api.as_ref(),
+                            Some(api.as_ref()),
                             &mut remote,
                             &mut remote_publisher,
                             &mut thinking_visible,
+                            &mut agent_options,
+                            chat.as_deref(),
                             &mut surface,
                             out,
                         )?;
@@ -4148,7 +4398,7 @@ fn interactive<G: ChatApi + 'static>(
                         }
                     }
                     slash::InputIntent::UnknownCommand | slash::InputIntent::Prompt => {
-                        let message = "Unknown command. Use /help to see available commands.";
+                        let message = "Unknown command. Try /help.";
                         surface.error(out, message)?;
                         if let Some(publisher) = remote_publisher.as_ref() {
                             publisher.publish(
@@ -4193,7 +4443,7 @@ fn interactive<G: ChatApi + 'static>(
                 api.clone(),
                 chat.clone(),
                 AgentInput {
-                    needs_web: web,
+                    options: agent_options.clone(),
                     text: prompt.text,
                     file_ids: prompt.file_ids,
                     workspace_context_file_id: prepared_context.file_id,
@@ -4510,9 +4760,12 @@ fn interactive<G: ChatApi + 'static>(
                                     false,
                                     None,
                                     remote_api.as_ref(),
+                                    Some(api.as_ref()),
                                     &mut remote,
                                     &mut remote_publisher,
                                     &mut thinking_visible,
+                                    &mut agent_options,
+                                    chat.as_deref(),
                                     &mut surface,
                                     out,
                                 )?;
@@ -4524,10 +4777,7 @@ fn interactive<G: ChatApi + 'static>(
                                 continue;
                             }
                             slash::InputIntent::UnknownCommand => {
-                                surface.error(
-                                    out,
-                                    "Unknown command. Use /help to see available commands.",
-                                )?;
+                                surface.error(out, "Unknown command. Try /help.")?;
                                 continue;
                             }
                             slash::InputIntent::Prompt => {}
@@ -4583,7 +4833,7 @@ fn interactive<G: ChatApi + 'static>(
                             api.clone(),
                             chat.clone(),
                             AgentInput {
-                                needs_web: web,
+                                options: agent_options.clone(),
                                 text,
                                 file_ids,
                                 workspace_context_file_id: prepared_context.file_id,
@@ -4667,6 +4917,21 @@ mod tests {
             payload["command_catalog"]["commands"],
             slash::remote_catalog()["commands"]
         );
+    }
+
+    #[test]
+    fn slash_stats_and_model_selection_use_real_cortex_contract_values() {
+        let fixture = PaletteFixture;
+        let stats = stats_summary(Some(&fixture), Some("10000000-0000-4000-8000-000000000001"));
+        assert!(stats.contains("tokens input 120, output 35, total 155"));
+        assert!(stats.contains("history page (1 outputs with timing data): 1240 ms"));
+        assert!(stats.contains("input 48, output 16, total 64"));
+        assert!(stats.contains("4800 ms"));
+        assert_eq!(
+            select_model(Some(&fixture), "cortex-t0").unwrap(),
+            Some("cortex-t0".into())
+        );
+        assert!(select_model(Some(&fixture), "not-in-catalog").is_err());
     }
 
     #[test]
@@ -7594,6 +7859,17 @@ mod tests {
     }
 
     impl ChatApi for PaletteFixture {
+        fn send_agent_with_options(
+            &self,
+            chat: Option<&str>,
+            text: &str,
+            _file_ids: &[String],
+            _workspace_context_file_id: Option<&str>,
+            _options: &AgentOptions,
+        ) -> Result<Box<dyn Read + Send>, ChatFailure> {
+            self.send(chat, text)
+        }
+
         fn upload_temporary_text(&self, _: &str, _: &str) -> Result<String, ChatFailure> {
             Ok("10000000-0000-4000-8000-000000000001".into())
         }
@@ -7634,7 +7910,52 @@ mod tests {
         }
 
         fn history(&self, _: &str) -> Result<ChatPage, ChatFailure> {
-            Err(ChatFailure::InvalidInput)
+            Ok(ChatPage {
+                chat: ChatSummary {
+                    session_id: "10000000-0000-4000-8000-000000000001".into(),
+                    app_id: "cortex".into(),
+                    title: "Synthetic capture conversation".into(),
+                    updated_at: "2026-12-05T00:00:00Z".into(),
+                    model_id: Some("cortex-t0".into()),
+                },
+                inputs: Vec::new(),
+                outputs: vec![crate::domain::models::chat::ChatOutput {
+                    output_id: "20000000-0000-4000-8000-000000000002".into(),
+                    input_id: "30000000-0000-4000-8000-000000000003".into(),
+                    status: "completed".into(),
+                    text: "Synthetic historical answer".into(),
+                    run: Some(crate::domain::models::chat::ChatRunMetadata {
+                        total_ms: 1240,
+                        tokens: Some(crate::domain::models::chat::ChatRunTokens {
+                            input: 48,
+                            output: 16,
+                            total: 64,
+                        }),
+                    }),
+                }],
+            })
+        }
+
+        fn model_catalog(&self) -> Result<Value, ChatFailure> {
+            Ok(json!({"data": {
+                "models": [{"id":"cortex-t0","tier":"t0","name":"Cortex T0","context_tokens":8192,"capabilities":["text"]}],
+                "default_model_id":"cortex-t0"
+            }}))
+        }
+
+        fn telemetry_data(&self, route: &str) -> Result<Value, ChatFailure> {
+            match route {
+                "/telemetry/usage" => Ok(
+                    json!({"data":{"window_hours":24,"tokens":{"input":120,"output":35,"total":155}}}),
+                ),
+                "/telemetry/stats" => Ok(
+                    json!({"data":[{"kind":{"web_mode":"fast","thinking":false},"total_runs":3,"avg_latency_ms":4800.0,"avg_input_tokens":52.0,"avg_output_tokens":18.0}]}),
+                ),
+                "/telemetry/timing" => Ok(
+                    json!({"data":[{"kind":{"web_mode":"fast","thinking":false},"expected_ms":4800}]}),
+                ),
+                _ => Err(ChatFailure::InvalidInput),
+            }
         }
 
         fn reconnect(&self, _: &str, _: &str, _: u64) -> Result<Box<dyn Read + Send>, ChatFailure> {
@@ -7927,7 +8248,7 @@ mod tests {
         write!(out, "\x1b[2J\x1b[H").unwrap();
         interactive(
             Arc::new(PaletteFixture),
-            None,
+            Some("10000000-0000-4000-8000-000000000001".into()),
             None,
             None,
             &mut out,

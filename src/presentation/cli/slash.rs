@@ -1,12 +1,21 @@
 //! Small, truthful command registry for the inline prompt.
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlashCommand {
     Help,
     Status,
+    Stats,
+    Models,
+    SelectModel(String),
+    WebStatus,
+    SetWeb { enabled: bool, mode: Option<String> },
+    MemoryStatus,
+    SetMemory(bool),
+    SetTopic(Option<String>),
+    SetThinking(bool),
     RemoteOn,
     RemoteStatus,
-    ToggleThinking,
+    ThinkingStatus,
     Quit,
 }
 
@@ -29,8 +38,78 @@ pub const COMMANDS: &[CommandSuggestion] = &[
         remote_safe: true,
     },
     CommandSuggestion {
+        command: "/stats",
+        description: "show available usage and run metrics",
+        remote_safe: true,
+    },
+    CommandSuggestion {
+        command: "/model",
+        description: "show available model profiles",
+        remote_safe: true,
+    },
+    CommandSuggestion {
+        command: "/web",
+        description: "show web search setting; accepts on, off, fast, medium, or deep",
+        remote_safe: true,
+    },
+    CommandSuggestion {
+        command: "/web off",
+        description: "disable web search for the next prompt",
+        remote_safe: true,
+    },
+    CommandSuggestion {
+        command: "/web fast",
+        description: "enable fast web search for the next prompt",
+        remote_safe: true,
+    },
+    CommandSuggestion {
+        command: "/web medium",
+        description: "enable medium web search for the next prompt",
+        remote_safe: true,
+    },
+    CommandSuggestion {
+        command: "/web deep",
+        description: "enable deep web search for the next prompt",
+        remote_safe: true,
+    },
+    CommandSuggestion {
+        command: "/memory on",
+        description: "enable memory for the next prompt",
+        remote_safe: true,
+    },
+    CommandSuggestion {
+        command: "/memory",
+        description: "show the current memory setting",
+        remote_safe: true,
+    },
+    CommandSuggestion {
+        command: "/memory off",
+        description: "disable memory for the next prompt",
+        remote_safe: true,
+    },
+    CommandSuggestion {
+        command: "/topic",
+        description: "show the current memory topic",
+        remote_safe: true,
+    },
+    CommandSuggestion {
+        command: "/thinking",
+        description: "show the current generation setting",
+        remote_safe: true,
+    },
+    CommandSuggestion {
+        command: "/thinking on",
+        description: "enable thinking for the next prompt",
+        remote_safe: true,
+    },
+    CommandSuggestion {
+        command: "/thinking off",
+        description: "disable thinking for the next prompt",
+        remote_safe: true,
+    },
+    CommandSuggestion {
         command: "/rc",
-        description: "show remote-control status",
+        description: "show remote-control status; use /rc on to enable phone control",
         remote_safe: true,
     },
     CommandSuggestion {
@@ -41,11 +120,6 @@ pub const COMMANDS: &[CommandSuggestion] = &[
     CommandSuggestion {
         command: "/rc on",
         description: "enable phone control for this session",
-        remote_safe: true,
-    },
-    CommandSuggestion {
-        command: "/thinking",
-        description: "toggle display of server-provided thinking",
         remote_safe: true,
     },
     CommandSuggestion {
@@ -63,7 +137,7 @@ pub const COMMANDS: &[CommandSuggestion] = &[
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ParseError;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InputIntent {
     Prompt,
     Command(SlashCommand),
@@ -89,10 +163,44 @@ pub fn parse(input: &str) -> Result<Option<SlashCommand>, ParseError> {
     let command = match input {
         "/help" => SlashCommand::Help,
         "/status" => SlashCommand::Status,
+        "/stats" => SlashCommand::Stats,
+        "/model" => SlashCommand::Models,
+        "/web" => SlashCommand::WebStatus,
+        "/web on" => SlashCommand::SetWeb {
+            enabled: true,
+            mode: None,
+        },
+        "/web off" => SlashCommand::SetWeb {
+            enabled: false,
+            mode: None,
+        },
+        "/web fast" | "/web medium" | "/web deep" => SlashCommand::SetWeb {
+            enabled: true,
+            mode: Some(input[5..].trim().to_owned()),
+        },
+        "/memory on" => SlashCommand::SetMemory(true),
+        "/memory off" => SlashCommand::SetMemory(false),
+        "/memory" => SlashCommand::MemoryStatus,
+        "/topic" => SlashCommand::SetTopic(None),
+        "/topic clear" => SlashCommand::SetTopic(Some(String::new())),
+        "/thinking" => SlashCommand::ThinkingStatus,
+        "/thinking on" => SlashCommand::SetThinking(true),
+        "/thinking off" => SlashCommand::SetThinking(false),
         "/rc" | "/rc status" => SlashCommand::RemoteStatus,
         "/rc on" => SlashCommand::RemoteOn,
-        "/thinking" => SlashCommand::ToggleThinking,
         "/quit" | "/exit" => SlashCommand::Quit,
+        _ if input
+            .strip_prefix("/model ")
+            .is_some_and(|id| !id.trim().is_empty()) =>
+        {
+            SlashCommand::SelectModel(input[7..].trim().to_owned())
+        }
+        _ if input
+            .strip_prefix("/topic ")
+            .is_some_and(|topic| !topic.trim().is_empty()) =>
+        {
+            SlashCommand::SetTopic(Some(input[7..].trim().to_owned()))
+        }
         _ => return Err(ParseError),
     };
     Ok(Some(command))
@@ -133,6 +241,11 @@ pub fn valid_token(input: &str) -> Option<&'static str> {
         .then_some(match token {
             "/help" => "/help",
             "/status" => "/status",
+            "/stats" => "/stats",
+            "/model" => "/model",
+            "/web" => "/web",
+            "/memory" => "/memory",
+            "/topic" => "/topic",
             "/rc" => "/rc",
             "/thinking" => "/thinking",
             "/quit" => "/quit",
@@ -157,6 +270,9 @@ pub fn complete(suggestion: &CommandSuggestion) -> String {
 
 pub fn remote_safe(input: &str) -> bool {
     let input = input.trim();
+    if input.starts_with("/model ") || input.starts_with("/topic ") {
+        return parse(input).is_ok_and(|command| command.is_some());
+    }
     COMMANDS
         .iter()
         .any(|entry| entry.remote_safe && entry.command == input)
@@ -164,11 +280,22 @@ pub fn remote_safe(input: &str) -> bool {
 
 /// The phone command picker receives the same registry used by local dispatch.
 pub fn remote_catalog() -> serde_json::Value {
+    const CATALOG_COMMANDS: &[&str] = &[
+        "/help",
+        "/status",
+        "/stats",
+        "/model",
+        "/web",
+        "/memory",
+        "/topic",
+        "/thinking",
+        "/rc",
+    ];
     serde_json::json!({
         "version": 1,
         "commands": COMMANDS
             .iter()
-            .filter(|entry| entry.remote_safe)
+            .filter(|entry| entry.remote_safe && CATALOG_COMMANDS.contains(&entry.command))
             .take(16)
             .map(|entry| serde_json::json!({
                 "name": entry.command,
@@ -238,6 +365,45 @@ mod tests {
         assert_eq!(parse("/helpful"), Err(ParseError));
         assert_eq!(parse("/unknown"), Err(ParseError));
         assert_eq!(parse("/rc off"), Err(ParseError));
+        assert_eq!(parse("/stats"), Ok(Some(SlashCommand::Stats)));
+        assert_eq!(parse("/model"), Ok(Some(SlashCommand::Models)));
+        assert_eq!(
+            parse("/model cortex-t0"),
+            Ok(Some(SlashCommand::SelectModel("cortex-t0".into())))
+        );
+        assert_eq!(
+            parse("/web on"),
+            Ok(Some(SlashCommand::SetWeb {
+                enabled: true,
+                mode: None
+            }))
+        );
+        assert_eq!(
+            parse("/web medium"),
+            Ok(Some(SlashCommand::SetWeb {
+                enabled: true,
+                mode: Some("medium".into())
+            }))
+        );
+        assert_eq!(parse("/web"), Ok(Some(SlashCommand::WebStatus)));
+        assert_eq!(parse("/memory"), Ok(Some(SlashCommand::MemoryStatus)));
+        assert_eq!(
+            parse("/memory off"),
+            Ok(Some(SlashCommand::SetMemory(false)))
+        );
+        assert_eq!(
+            parse("/topic clear"),
+            Ok(Some(SlashCommand::SetTopic(Some(String::new()))))
+        );
+        assert_eq!(
+            parse("/topic project notes"),
+            Ok(Some(SlashCommand::SetTopic(Some("project notes".into()))))
+        );
+        assert_eq!(
+            parse("/thinking on"),
+            Ok(Some(SlashCommand::SetThinking(true)))
+        );
+        assert_eq!(parse("/thinking"), Ok(Some(SlashCommand::ThinkingStatus)));
         assert_eq!(classify("ordinary prompt"), InputIntent::Prompt);
         assert_eq!(classify("/not-registered"), InputIntent::UnknownCommand);
         assert_eq!(classify("/help\nextra text"), InputIntent::Prompt);
@@ -273,13 +439,35 @@ mod tests {
         let catalog = remote_catalog();
         let commands = catalog["commands"].as_array().unwrap();
         assert_eq!(catalog["version"], 1);
+        assert_eq!(
+            commands
+                .iter()
+                .filter_map(|command| command["name"].as_str())
+                .collect::<Vec<_>>(),
+            [
+                "/help",
+                "/status",
+                "/stats",
+                "/model",
+                "/web",
+                "/memory",
+                "/topic",
+                "/thinking",
+                "/rc",
+            ]
+        );
         assert!(commands.len() <= 16);
+        let mut names = std::collections::HashSet::new();
         for command in commands {
             assert_eq!(command["remote_safe"], true);
+            let name = command["name"].as_str().unwrap();
+            let description = command["description"].as_str().unwrap();
+            assert!(!name.chars().any(char::is_whitespace));
+            assert!(name.len() <= 32);
+            assert!(description.len() <= 120);
+            assert!(names.insert(name));
             assert!(COMMANDS.iter().any(|entry| {
-                entry.remote_safe
-                    && command["name"] == entry.command
-                    && command["description"] == entry.description
+                entry.remote_safe && name == entry.command && description == entry.description
             }));
         }
         assert!(commands.iter().all(|entry| entry["name"] != "/quit"));
@@ -292,6 +480,13 @@ mod tests {
         assert!(!remote_safe("/quit"));
         assert!(!remote_safe("/exit"));
         assert!(!remote_safe("/unknown"));
+        assert!(remote_safe("/stats"));
+        assert!(remote_safe("/model cortex-t0"));
+        assert!(remote_safe("/web off"));
+        assert!(remote_safe("/web deep"));
+        assert!(remote_safe("/memory on"));
+        assert!(remote_safe("/topic project notes"));
+        assert!(remote_safe("/thinking on"));
     }
 
     #[test]
