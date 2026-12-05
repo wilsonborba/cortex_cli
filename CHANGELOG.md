@@ -1,14 +1,38 @@
 # Changelog
 
-## 0.2.1
+## 0.2.2
 
 ### Features
-- Enable explicitly selected Annotations notes in Cortex chat through the existing temporary-context flow.
+- Route model text through terminal styles
+
+
+### Fixes
+- Separate approval choices from action previews
+- Polish command previews and approval focus
+- Honor no-color and distinguish skipped operations
+- Label pre-claim cancellation as not run
+- Integrate reviewed approval and terminal presentation
+- Format streamed responses and bound compact terminal panels
+- Render chat failures consistently
+
 
 ### Maintenance
-- Prepare CLI 0.2.1 release metadata.
+- Synchronize CLI 0.2.1 release metadata
+- Prepare cortex cli 0.2.2
 
-## 0.2.0
+
+### Tests
+- Add terminal fixtures for response errors and compact layout
+
+
+### refactor
+- Simplify streaming prefix detection
+
+## 0.2.1
+
+### Documentation
+- Update 0.2.0 release notes
+
 
 ### Features
 - Define local execution policy and scoped project context
@@ -22,6 +46,9 @@
 - Collect bounded instructions for explicit targets
 - Bind workspace context deferrals to tool calls
 - Defer scoped actions and track tool deadlines
+- Integrate reviewed agentic harness for 0.2.0
+- Enable selected notes in chat
+- Activate reviewed selected-note context
 
 
 ### Fixes
@@ -39,8 +66,11 @@
 
 
 ### Maintenance
+- Merge CLI v0.1.0 back to development
 - Merge CLI v0.1.0 back to feature/main
 - Prepare 0.2.0 release
+- Integrate CLI 0.2.0 delivery
+- Integrate CLI 0.2.1
 
 
 ### Tests
@@ -124,6 +154,7 @@
 - Record remote turn lifecycle review
 - Integrate native CLI release artifacts (#8)
 - Integrate reviewed CLI v0.1.0
+- Prepare CLI v0.1.0
 
 
 ### Tests
@@ -153,3 +184,4 @@
 ### refactor
 - Keep chat resume rules in the domain service
 - Share gateway settings with the chat transport
+
