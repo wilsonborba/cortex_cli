@@ -1,5 +1,6 @@
 //! Inline terminal rendering. No alternate screen and no mouse capture.
 
+use super::markdown::{Markdown, Style as ResponseStyle};
 use crate::{core::terminal_text::clean, domain::services::chat::ChatState};
 use crossterm::{
     cursor::{MoveToColumn, MoveUp, Show},
@@ -1277,6 +1278,30 @@ fn activity_rows(text: &str) -> Vec<String> {
     vec![format!("  {}", activity_summary(text))]
 }
 
+/// Keep the actual physical footer visible. Transcript rows are never erased by
+/// this selection; full tool details remain in the existing details pager.
+fn panel_window(rows: usize, footer: usize, budget: usize, cursor: Option<usize>) -> Vec<usize> {
+    if rows <= budget {
+        return (0..rows).collect();
+    }
+    let footer_rows = rows - footer;
+    if footer_rows >= budget {
+        let start = cursor
+            .map_or(rows - budget, |row| {
+                row.saturating_sub(budget - 1).max(footer)
+            })
+            .min(rows - budget);
+        return (start..start + budget).collect();
+    }
+    let spare = budget - footer_rows;
+    if spare == 0 {
+        return (footer..rows).collect();
+    }
+    let mut keep = vec![0];
+    keep.extend(footer.saturating_sub(spare - 1).max(1)..rows);
+    keep
+}
+
 pub struct Surface {
     columns: usize,
     height: usize,
@@ -1292,6 +1317,8 @@ pub struct Surface {
     colour: bool,
     detail_page: usize,
     awaiting_approval: bool,
+    response: Markdown,
+    child_response: Markdown,
     committed_operations: Vec<crate::domain::services::chat::OperationTranscriptEntry>,
 }
 impl Surface {
@@ -1311,6 +1338,8 @@ impl Surface {
             colour,
             detail_page: 0,
             awaiting_approval: false,
+            response: Markdown::default(),
+            child_response: Markdown::default(),
             committed_operations: Vec::new(),
         }
     }
@@ -1336,6 +1365,97 @@ impl Surface {
         Ok(())
     }
     pub fn text(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
+        self.flush_responses(out)?;
+        self.raw_text(out, text)
+    }
+
+    pub fn assistant_text(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
+        let chunks = self.response.push(text);
+        self.response_chunks(out, chunks)
+    }
+
+    pub fn child_text(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
+        let chunks = self.child_response.push(text);
+        self.response_chunks(out, chunks)
+    }
+
+    fn flush_responses(&mut self, out: &mut impl Write) -> io::Result<()> {
+        let chunks = self.response.flush();
+        self.response_chunks(out, chunks)?;
+        let chunks = self.child_response.flush();
+        self.response_chunks(out, chunks)
+    }
+
+    fn response_chunks(
+        &mut self,
+        out: &mut impl Write,
+        chunks: Vec<(ResponseStyle, String)>,
+    ) -> io::Result<()> {
+        for (style, text) in chunks {
+            self.clear(out)?;
+            if self.colour {
+                queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
+                match style {
+                    ResponseStyle::Heading => queue!(out, SetAttribute(Attribute::Bold))?,
+                    ResponseStyle::Code => queue!(
+                        out,
+                        SetForegroundColor(semantic_color(
+                            terminal_theme(),
+                            |theme| theme.path,
+                            Color::Cyan
+                        ))
+                    )?,
+                    ResponseStyle::Fence => queue!(
+                        out,
+                        SetForegroundColor(semantic_color(
+                            terminal_theme(),
+                            |theme| theme.chrome,
+                            Color::Reset
+                        ))
+                    )?,
+                    ResponseStyle::Body => {}
+                }
+            }
+            self.raw_text(out, &text)?;
+            if self.colour {
+                queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn error(&mut self, out: &mut impl Write, message: &str) -> io::Result<()> {
+        self.flush_responses(out)?;
+        self.clear(out)?;
+        self.message_indent.clear();
+        self.message_band = false;
+        if self.colour {
+            queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
+        }
+        self.raw_text(out, "\n\n  ! ")?;
+        if self.colour {
+            queue!(
+                out,
+                SetForegroundColor(semantic_color(
+                    terminal_theme(),
+                    |theme| theme.failure,
+                    Color::Red
+                )),
+                SetAttribute(Attribute::Bold)
+            )?;
+        }
+        self.raw_text(out, "Error")?;
+        if self.colour {
+            queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
+        }
+        self.message_indent = "    ".into();
+        let result = self.raw_text(out, &format!("\n{}\n", clean(message).trim()));
+        self.message_indent.clear();
+        self.has_transcript_block = true;
+        result
+    }
+
+    fn raw_text(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
         self.clear(out)?;
         for (offset, c) in text.char_indices() {
             if c == '\t' {
@@ -1631,6 +1751,8 @@ impl Surface {
     }
 
     pub fn begin_assistant_turn(&mut self, out: &mut impl Write) -> io::Result<()> {
+        self.flush_responses(out)?;
+        self.response = Markdown::default();
         self.begin_turn(out, "•", false, false)
     }
 
@@ -1639,6 +1761,8 @@ impl Surface {
     }
 
     pub fn begin_child_turn(&mut self, out: &mut impl Write) -> io::Result<()> {
+        self.flush_responses(out)?;
+        self.child_response = Markdown::default();
         self.begin_turn(out, "• Child", false, true)
     }
 
@@ -1654,6 +1778,7 @@ impl Surface {
             self.message_band = false;
         }
         self.clear(out)?;
+        self.flush_responses(out)?;
         if self.has_transcript_block {
             write!(out, "\r\n\r\n")?;
         } else {
@@ -1727,6 +1852,9 @@ impl Surface {
         editor: Option<&Editor>,
         voice_status: Option<&str>,
     ) -> io::Result<()> {
+        if state.complete || editor.is_some() {
+            self.flush_responses(out)?;
+        }
         self.clear(out)?;
         let theme = if self.colour { terminal_theme() } else { None };
         let mut lines = activity_lines_scrolled(
@@ -1738,9 +1866,25 @@ impl Surface {
             self.detail_page,
             &self.committed_operations,
         );
+        let controls = lines
+            .last()
+            .filter(|line| line.trim_start().starts_with("Ctrl+"))
+            .cloned();
+        if controls.is_some() {
+            lines.pop();
+        }
+        let footer_start = lines.len();
+        if let Some(controls) = controls {
+            lines.push(clipped(&controls, self.columns.saturating_sub(1)));
+        }
         if self.awaiting_approval {
-            lines.push(String::new());
-            if self.height < 12 {
+            if self.height >= 8 {
+                lines.push(String::new());
+            }
+            if self.columns < 24 {
+                lines.push("Y yes".into());
+                lines.push("N no".into());
+            } else if self.height < 12 {
                 lines.push("    [Y] Allow once".into());
                 lines.push("    [N] Reject".into());
             } else {
@@ -1752,8 +1896,12 @@ impl Surface {
         }
         let mut cursor: Option<(u16, u16)> = None;
         let mut composer_band: Option<std::ops::Range<usize>> = None;
+        let mut composer_start = None;
         if let Some(status) = voice_status {
-            lines.push(format!("  {status}"));
+            lines.push(clipped(
+                &format!("  {status}"),
+                self.columns.saturating_sub(1),
+            ));
         }
         if let Some(editor) = editor {
             self.panel_composer_start = None;
@@ -1761,6 +1909,7 @@ impl Surface {
             let spacious_empty = editor.text.is_empty() && self.height >= 18 && tinted;
             if tinted {
                 let start = lines.len();
+                composer_start = Some(start);
                 if spacious_empty {
                     lines.push("  ".to_owned());
                 }
@@ -1784,6 +1933,7 @@ impl Surface {
                 composer_band = Some(start..lines.len());
                 cursor = Some((column, row + start as u16 + u16::from(spacious_empty)));
             } else {
+                composer_start = Some(lines.len());
                 let rule_width = self.columns.saturating_sub(4).max(1);
                 lines.push(format!("  {}", "─".repeat(rule_width)));
                 let max_rows = if self.height >= 18 {
@@ -1809,17 +1959,13 @@ impl Surface {
             } else {
                 "    Enter send   Ctrl+J newline   Hold Space dictate"
             };
-            lines.push(hint.to_owned());
+            lines.push(clipped(hint, self.columns.saturating_sub(1)));
         }
         let cursor_logical_row = cursor.map(|(_, row)| usize::from(row));
         let mut physical_widths = Vec::new();
         let mut rendered_rows = Vec::with_capacity(lines.len());
-        let logical_composer_start = self.panel_composer_start;
-        let mut physical_composer_start = None;
+        let mut physical = Vec::new();
         for (index, line) in lines.iter().enumerate() {
-            if Some(index) == logical_composer_start {
-                physical_composer_start = Some(physical_widths.len());
-            }
             let banded = composer_band
                 .as_ref()
                 .is_some_and(|range| range.contains(&index))
@@ -1836,18 +1982,36 @@ impl Surface {
             };
             rendered_rows.push(chunks.len());
             for chunk in chunks {
-                if banded {
-                    self.paint_composer_line(out, &chunk, theme.unwrap())?;
-                    physical_widths.push(self.columns.saturating_sub(1));
-                } else {
-                    write!(out, "\r\n")?;
-                    render_activity_line(out, &chunk, state, theme, self.colour)?;
-                    physical_widths.push(chunk.width());
-                }
+                physical.push((chunk, banded, index));
             }
         }
         let cursor_physical_row =
             cursor_logical_row.map(|row| rendered_rows.iter().take(row).sum::<usize>());
+        let footer_physical = physical
+            .iter()
+            .position(|(_, _, logical)| *logical >= footer_start)
+            .unwrap_or(physical.len());
+        let keep = panel_window(
+            physical.len(),
+            footer_physical,
+            self.height.saturating_sub(1).max(1),
+            cursor_physical_row,
+        );
+        let physical_composer_start = composer_start
+            .and_then(|start| keep.iter().position(|index| physical[*index].2 >= start));
+        for index in &keep {
+            let (chunk, banded, _) = &physical[*index];
+            if *banded {
+                self.paint_composer_line(out, chunk, theme.unwrap())?;
+                physical_widths.push(self.columns.saturating_sub(1));
+            } else {
+                write!(out, "\r\n")?;
+                render_activity_line(out, chunk, state, theme, self.colour)?;
+                physical_widths.push(chunk.width());
+            }
+        }
+        let cursor_physical_row =
+            cursor_physical_row.and_then(|row| keep.iter().position(|index| *index == row));
         if let Some((column, _row)) = cursor
             && let Some(last_row) = cursor_physical_row
         {
@@ -1953,6 +2117,155 @@ pub fn logo_with_metadata(
 #[cfg(test)]
 mod editor_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "interactive renderer fixture; synthetic response and errors only"]
+    fn terminal_polish_review_fixture() {
+        use std::io::IsTerminal;
+        assert!(std::io::stdin().is_terminal());
+        let kind = std::env::var("CORTEX_POLISH_FIXTURE_KIND").unwrap_or_default();
+        let mut out = std::io::stdout().lock();
+        let guard = RawTerminal::enter(&mut out).unwrap();
+        write!(out, "\x1b[2J\x1b[H").unwrap();
+        let (width, height) = crossterm::terminal::size().unwrap();
+        let mut surface = Surface::new(width, height, std::env::var_os("NO_COLOR").is_none());
+        if kind == "error" {
+            surface.begin_assistant_turn(&mut out).unwrap();
+            surface
+                .assistant_text(&mut out, "I will inspect the project files.\n")
+                .unwrap();
+            surface.error(&mut out, "The connection to Cortex was lost.\nYour completed local changes were retained; no command was run again.").unwrap();
+            surface
+                .paint(
+                    &mut out,
+                    &ChatState::default(),
+                    false,
+                    None,
+                    Some(&Editor::default()),
+                    None,
+                )
+                .unwrap();
+        } else if kind == "compact" {
+            surface
+                .text(
+                    &mut out,
+                    "Earlier transcript remains in normal scrollback.\n",
+                )
+                .unwrap();
+            let state = ChatState {
+                stage: "answer".into(),
+                operations: vec![crate::domain::services::chat::OperationTranscriptEntry {
+                    kind: "Read".into(), target: "src/features/conversation/very_long_context_file_name.rs".into(),
+                    status: "Returned".into(), elapsed_ms: 140,
+                    output: "1: This is a long line whose detail must not displace the input controls.\n2: สวัสดี olá".into(),
+                }],
+                ..Default::default()
+            };
+            let mut editor = Editor::default();
+            editor.insert("Explain this code\nสวัสดี olá");
+            surface
+                .paint(&mut out, &state, true, None, Some(&editor), None)
+                .unwrap();
+        } else {
+            surface.begin_assistant_turn(&mut out).unwrap();
+            let text = "## Result\nThe update keeps `file_id` attached to the message.\n\n### Rust example\n```rust\nfn attached(file_id: &str) -> bool {\n    !file_id.is_empty()\n}\n```\n\nสวัสดี · olá · no action was executed.\n";
+            for character in text.chars() {
+                surface
+                    .assistant_text(&mut out, &character.to_string())
+                    .unwrap();
+            }
+            surface
+                .paint(
+                    &mut out,
+                    &ChatState {
+                        complete: true,
+                        ..Default::default()
+                    },
+                    false,
+                    None,
+                    Some(&Editor::default()),
+                    None,
+                )
+                .unwrap();
+        }
+        let _ = crossterm::event::read().unwrap();
+        drop(guard);
+    }
+
+    #[test]
+    fn response_styles_retain_text_across_chunks_and_do_not_leak_into_errors() {
+        let mut surface = Surface::new(100, 24, false);
+        let mut out = Vec::new();
+        surface.begin_assistant_turn(&mut out).unwrap();
+        for chunk in ["#", "# Result\n```", "rust\nlet x = 1;\n```\n", "##"] {
+            surface.assistant_text(&mut out, chunk).unwrap();
+        }
+        surface
+            .error(&mut out, "Request failed.\nTry again.\u{1b}[31m")
+            .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("## Result"));
+        assert!(text.contains("```rust"));
+        assert!(text.contains("let x = 1;"));
+        assert!(text.contains("    ##\r\n\r\n  ! Error"));
+        assert!(text.contains("    Request failed.\r\n    Try again."));
+        assert!(!text.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn physical_panel_budget_keeps_both_decisions_and_editor_cursor_visible() {
+        let state = ChatState {
+            stage: "answer".into(),
+            operations: vec![crate::domain::services::chat::OperationTranscriptEntry {
+                kind: "Command".into(),
+                target: "long/path/".repeat(30),
+                status: "Denied".into(),
+                elapsed_ms: 0,
+                output: "many wrapped result words ".repeat(100),
+            }],
+            ..Default::default()
+        };
+        for (width, height) in [(42, 8), (24, 5), (12, 5), (80, 12)] {
+            let mut surface = Surface::new(width, height, false);
+            surface.set_awaiting_approval(true);
+            let mut out = Vec::new();
+            surface
+                .paint(
+                    &mut out,
+                    &state,
+                    true,
+                    Some(Duration::from_secs(1)),
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert!(surface.panel_rows < height, "{width}x{height}");
+            let rendered = String::from_utf8(out).unwrap();
+            assert!(rendered.contains("[Y]") || rendered.contains("Y yes"));
+            assert!(rendered.contains("[N]") || rendered.contains("N no"));
+            let mut out = Vec::new();
+            surface.set_awaiting_approval(false);
+            let editor = Editor {
+                text: "many lines\nof text\nสวัสดี".into(),
+                cursor: 0,
+                ..Default::default()
+            };
+            surface
+                .paint(
+                    &mut out,
+                    &state,
+                    true,
+                    Some(Duration::from_secs(1)),
+                    Some(&editor),
+                    None,
+                )
+                .unwrap();
+            assert!(surface.panel_rows < height);
+            assert!(surface.panel_cursor_row < surface.panel_rows);
+            surface.clear(&mut out).unwrap();
+            assert_eq!(surface.panel_rows, 0);
+        }
+    }
 
     #[test]
     fn grapheme_edits_preserve_emoji_and_combining_sequences() {
