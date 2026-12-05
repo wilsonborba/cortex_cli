@@ -34,6 +34,8 @@ pub struct RemoteSession {
     pub online: bool,
     #[serde(default)]
     pub phone_control: Option<bool>,
+    #[serde(default)]
+    pub chat_session_id: Option<String>,
 }
 
 impl RemoteEvent {

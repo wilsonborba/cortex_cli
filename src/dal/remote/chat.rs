@@ -162,6 +162,48 @@ impl CortexClient {
         self.register_execution_session(true)
     }
 
+    /// Atomically associate this CLI remote-control session with one owned CLI
+    /// conversation. The expected ID is a compare-and-set guard supplied by the
+    /// caller; `None` must be sent explicitly for the first binding.
+    pub fn bind_remote_chat(
+        &self,
+        remote_session_id: &str,
+        chat_session_id: &str,
+        expected_chat_session_id: Option<&str>,
+    ) -> Result<RemoteSession, ChatFailure> {
+        if !valid_id(remote_session_id)
+            || !valid_id(chat_session_id)
+            || expected_chat_session_id.is_some_and(|id| !valid_id(id))
+        {
+            return Err(ChatFailure::InvalidInput);
+        }
+        let request = self
+            .client
+            .put(format!(
+                "{}/remote/sessions/{remote_session_id}/chat",
+                self.base
+            ))
+            .timeout(Duration::from_secs(20))
+            .json(&json!({
+                "chat_session_id": chat_session_id,
+                "expected_chat_session_id": expected_chat_session_id
+            }));
+        let response = self
+            .authenticated(request, true)
+            .send()
+            .map_err(|_| ChatFailure::Connection)?;
+        let value = Self::json(Self::checked(response)?)?;
+        let session: RemoteSession = serde_json::from_value(value["data"].clone())
+            .map_err(|_| ChatFailure::InvalidResponse)?;
+        if !valid_id(&session.session_id)
+            || !session.session_id.eq_ignore_ascii_case(remote_session_id)
+            || session.chat_session_id.as_deref() != Some(chat_session_id)
+        {
+            return Err(ChatFailure::InvalidResponse);
+        }
+        Ok(session)
+    }
+
     pub fn register_local_session(&self) -> Result<RemoteSession, ChatFailure> {
         self.register_execution_session(false)
     }
@@ -909,7 +951,7 @@ impl ChatApi for CortexClient {
     }
 
     fn chats(&self) -> Result<Vec<ChatSummary>, ChatFailure> {
-        let value = self.get("/chats?chat_origin=cli")?;
+        let value = self.get("/chats?chat_origin=cli&top_level_only=true")?;
         let rows: Vec<ChatSummary> = serde_json::from_value(value["data"].clone())
             .map_err(|_| ChatFailure::InvalidResponse)?;
         if rows
@@ -922,10 +964,24 @@ impl ChatApi for CortexClient {
     }
 
     fn history(&self, id: &str) -> Result<ChatPage, ChatFailure> {
-        if !valid_id(id) {
+        self.history_page(id, None, 20)
+    }
+
+    fn history_page(
+        &self,
+        id: &str,
+        before: Option<&str>,
+        limit: u32,
+    ) -> Result<ChatPage, ChatFailure> {
+        if !valid_id(id) || limit == 0 || before.is_some_and(|cursor| !valid_id(cursor)) {
             return Err(ChatFailure::InvalidInput);
         }
-        let value = self.get(&format!("/chats/{id}?limit=20&chat_origin=cli"))?;
+        let mut path = format!("/chats/{id}?limit={limit}&chat_origin=cli");
+        if let Some(before) = before {
+            path.push_str("&before=");
+            path.push_str(before);
+        }
+        let value = self.get(&path)?;
         let page: ChatPage = serde_json::from_value(value["data"].clone())
             .map_err(|_| ChatFailure::InvalidResponse)?;
         if !page.chat.session_id.eq_ignore_ascii_case(id) || page.chat.chat_origin != "cli" {
@@ -1139,7 +1195,11 @@ mod tests {
         let (client, worker) = server(200, "application/json", body.to_string());
         let rows = client.chats().unwrap();
         let request = worker.join().unwrap();
-        assert!(request.starts_with("GET /apps/cortex/v1/chats?chat_origin=cli HTTP/1.1"));
+        assert!(
+            request.starts_with(
+                "GET /apps/cortex/v1/chats?chat_origin=cli&top_level_only=true HTTP/1.1"
+            )
+        );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].chat_origin, "cli");
 
@@ -1166,6 +1226,20 @@ mod tests {
             "GET /apps/cortex/v1/chats/{CHAT}?limit=20&chat_origin=cli HTTP/1.1"
         )));
         assert_eq!(page.chat.chat_origin, "cli");
+
+        let page = json!({
+            "message":"Conversation retrieved",
+            "data":{"chat":{
+                "session_id":CHAT,"app_id":"cortex","chat_origin":"cli",
+                "title":"CLI conversation","updated_at":"2026-12-05T00:00:00Z","model_id":null
+            },"inputs":[],"outputs":[]}
+        });
+        let (client, worker) = server(200, "application/json", page.to_string());
+        client.history_page(CHAT, Some(OUTPUT), 7).unwrap();
+        let request = worker.join().unwrap();
+        assert!(request.starts_with(&format!(
+            "GET /apps/cortex/v1/chats/{CHAT}?limit=7&chat_origin=cli&before={OUTPUT} HTTP/1.1"
+        )));
 
         let web_page = json!({
             "message":"Conversation retrieved",
@@ -1710,6 +1784,33 @@ mod tests {
         assert!(worker.join().unwrap().starts_with(&format!(
             "DELETE /apps/cortex/v1/remote/sessions/{CHAT} HTTP/1.1"
         )));
+    }
+
+    #[test]
+    fn remote_chat_binding_uses_required_compare_and_set_fields() {
+        let response = json!({
+            "message":"Remote chat bound",
+            "data":{
+                "session_id":CHAT,"device_name":"Cortex CLI","platform":"linux",
+                "last_seen_ms":123,"online":true,"phone_control":true,
+                "chat_session_id":OUTPUT
+            }
+        });
+        let (client, worker) = server(200, "application/json", response.to_string());
+        let bound = client.bind_remote_chat(CHAT, OUTPUT, None).unwrap();
+        assert_eq!(bound.chat_session_id.as_deref(), Some(OUTPUT));
+        let request = worker.join().unwrap();
+        assert!(request.starts_with(&format!(
+            "PUT /apps/cortex/v1/remote/sessions/{CHAT}/chat HTTP/1.1"
+        )));
+        let lower = request.to_lowercase();
+        assert!(lower.contains("cookie: sid=fixture-session; csrf=fixture-csrf"));
+        assert!(lower.contains("x-csrf-token: fixture-csrf"));
+        let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(
+            body,
+            json!({"chat_session_id":OUTPUT,"expected_chat_session_id":null})
+        );
     }
 
     #[test]
