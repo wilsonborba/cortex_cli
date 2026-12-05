@@ -713,6 +713,33 @@ fn tighten_progress_deadline(
     Some(prior.map_or(candidate, |deadline| deadline.min(candidate)))
 }
 
+fn progress_deadline_for_state(
+    state: &str,
+    prior: Option<Instant>,
+    request_started: Instant,
+    remaining_ms: u64,
+) -> Option<Instant> {
+    if state == "running" {
+        tighten_progress_deadline(prior, request_started, remaining_ms)
+    } else {
+        prior
+    }
+}
+
+fn progress_matches_action(
+    active: bool,
+    owned_action: Option<&str>,
+    owned_call: Option<&str>,
+    action_id: &str,
+    call_id: &str,
+) -> bool {
+    active && owned_action == Some(action_id) && owned_call == Some(call_id)
+}
+
+fn prior_action_deadline(reuse_progress: bool, prior: Option<Instant>) -> Option<Instant> {
+    reuse_progress.then_some(prior).flatten()
+}
+
 impl Default for ActionWorker {
     fn default() -> Self {
         Self {
@@ -780,6 +807,7 @@ impl ActionWorker {
                 if worker_stop.load(Ordering::Acquire) {
                     return;
                 }
+                let request_started = Instant::now();
                 let receipt = match api.report_tool_progress(&chat, &output, &request) {
                     Ok(receipt)
                         if receipt.protocol_version == 1
@@ -798,15 +826,23 @@ impl ActionWorker {
                         return;
                     }
                 };
-                let Some(candidate) = worker_deadline.lock().ok().and_then(|prior| {
-                    tighten_progress_deadline(*prior, Instant::now(), receipt.remaining_ms)
-                }) else {
+                let candidate = worker_deadline.lock().ok().and_then(|prior| {
+                    progress_deadline_for_state(
+                        &receipt.state,
+                        *prior,
+                        request_started,
+                        receipt.remaining_ms,
+                    )
+                });
+                if receipt.state == "running" && candidate.is_none() {
                     worker_failed.store(true, Ordering::Release);
                     worker_cancel.store(true, Ordering::Release);
                     return;
-                };
+                }
                 if let Ok(mut saved) = worker_deadline.lock() {
-                    *saved = Some(candidate);
+                    if let Some(candidate) = candidate {
+                        *saved = Some(candidate);
+                    }
                 } else {
                     worker_failed.store(true, Ordering::Release);
                     worker_cancel.store(true, Ordering::Release);
@@ -859,13 +895,19 @@ impl ActionWorker {
             crate::domain::models::tools::ToolRequest,
         )>,
     ) {
-        let reuse_progress = self.progress_thread.is_some()
-            && self.owned_action_id.as_deref() == Some(action_id.as_str())
-            && self.owned_call_id.as_deref() == Some(request.call_id.as_str());
-        let prior_deadline = self
-            .progress_deadline
-            .as_ref()
-            .and_then(|saved| saved.lock().ok().and_then(|value| *value));
+        let reuse_progress = progress_matches_action(
+            self.progress_thread.is_some(),
+            self.owned_action_id.as_deref(),
+            self.owned_call_id.as_deref(),
+            &action_id,
+            &request.call_id,
+        );
+        let prior_deadline = prior_action_deadline(
+            reuse_progress,
+            self.progress_deadline
+                .as_ref()
+                .and_then(|saved| saved.lock().ok().and_then(|value| *value)),
+        );
         if !reuse_progress {
             self.cancel();
             self.join();
@@ -950,6 +992,16 @@ impl ActionWorker {
             && self.owned_approval == Some(approved)
     }
 
+    fn owns_progress(&self, action_id: &str, call_id: &str) -> bool {
+        progress_matches_action(
+            true,
+            self.owned_action_id.as_deref(),
+            self.owned_call_id.as_deref(),
+            action_id,
+            call_id,
+        )
+    }
+
     fn cancel(&self) {
         if let Some(cancel) = &self.cancel {
             cancel.store(true, Ordering::Release);
@@ -989,6 +1041,7 @@ impl ActionWorker {
         if let Some(handle) = self.progress_thread.take() {
             let _ = handle.join();
         }
+        self.progress_deadline = None;
     }
 }
 
@@ -2577,6 +2630,7 @@ fn answer_pending_action(
     }
     if approved
         && current.status == "pending"
+        && worker.owns_progress(&pending.receipt.action_id, &pending.request.call_id)
         && worker
             .progress_failed
             .as_ref()
@@ -4372,11 +4426,26 @@ mod tests {
         let baseline = Instant::now();
         assert!(progress_state_is_live("awaiting_approval"));
         assert!(progress_state_is_live("running"));
-        let original_deadline = tighten_progress_deadline(None, baseline, 300_000).unwrap();
+        assert_eq!(
+            progress_deadline_for_state("awaiting_approval", None, baseline, 120_000),
+            None,
+            "approval expiry only bounds waiting and claim"
+        );
+        let original_deadline =
+            progress_deadline_for_state("running", None, baseline, 300_000).unwrap();
+        assert_eq!(prior_action_deadline(false, Some(original_deadline)), None);
+        assert_eq!(
+            prior_action_deadline(true, Some(original_deadline)),
+            Some(original_deadline)
+        );
         let after_idle_timeout = baseline + Duration::from_secs(121);
-        let preserved_deadline =
-            tighten_progress_deadline(Some(original_deadline), after_idle_timeout, 179_000)
-                .unwrap();
+        let preserved_deadline = progress_deadline_for_state(
+            "running",
+            Some(original_deadline),
+            after_idle_timeout,
+            179_000,
+        )
+        .unwrap();
         assert_eq!(preserved_deadline, original_deadline);
         assert!(!progress_state_is_live("completed"));
         let api = Arc::new(ApprovalProgressFixture {
@@ -4453,6 +4522,42 @@ mod tests {
                 .progress_failed
                 .as_ref()
                 .is_some_and(|failed| failed.load(Ordering::Acquire))
+        );
+    }
+
+    #[test]
+    fn failed_approval_progress_does_not_leak_into_a_successor_action() {
+        let first_action = "50000000-0000-4000-8000-000000000005";
+        let first_call = "30000000-0000-4000-8000-000000000003";
+        let second_action = "60000000-0000-4000-8000-000000000006";
+        let second_call = "40000000-0000-4000-8000-000000000004";
+        let prior_deadline = Instant::now() + Duration::from_secs(1);
+        assert!(progress_matches_action(
+            true,
+            Some(first_action),
+            Some(first_call),
+            first_action,
+            first_call,
+        ));
+        assert!(!progress_matches_action(
+            true,
+            Some(first_action),
+            Some(first_call),
+            second_action,
+            second_call,
+        ));
+        assert_eq!(
+            prior_action_deadline(
+                progress_matches_action(
+                    true,
+                    Some(first_action),
+                    Some(first_call),
+                    second_action,
+                    second_call,
+                ),
+                Some(prior_deadline),
+            ),
+            None
         );
     }
 
