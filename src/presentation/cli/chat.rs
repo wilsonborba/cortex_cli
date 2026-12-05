@@ -3046,7 +3046,7 @@ impl RemoteCommandQueue {
                 surface.text(out, "\nIgnored an invalid remote prompt.\n")?;
             }
             if status == "cancel_failed" {
-                surface.text(out, "\nThe phone cancellation request failed.\n")?;
+                surface.error(out, "The phone cancellation request failed.")?;
             }
             if status == "cancel_pending" {
                 surface.text(
@@ -3288,9 +3288,9 @@ fn interactive<G: ChatApi + 'static>(
                 state.workspace_context_known = false;
             }
             Err(error) => {
-                surface.text(
+                surface.error(
                     out,
-                    &format!("\nProject instructions could not be prepared; tool actions stay paused: {error}\n"),
+                    &format!("Project instructions could not be prepared; tool actions stay paused: {error}"),
                 )?;
             }
         }
@@ -3342,9 +3342,9 @@ fn interactive<G: ChatApi + 'static>(
     }
     loop {
         if let Err(error) = local_actions.heartbeat() {
-            surface.text(
+            surface.error(
                 out,
-                &format!("\nLocal action session heartbeat failed: {error}\n"),
+                &format!("Local action session heartbeat failed: {error}"),
             )?;
         }
         if let Some(remote) = remote.as_ref() {
@@ -3373,7 +3373,7 @@ fn interactive<G: ChatApi + 'static>(
             )?;
             if remote.publisher.failed.load(Ordering::Relaxed) && !remote_delivery_reported {
                 remote_delivery_reported = true;
-                surface.text(out, "\nPhone updates stopped after a connection error.\n")?;
+                surface.error(out, "Phone updates stopped after a connection error.")?;
                 dirty = true;
             }
         }
@@ -3542,8 +3542,7 @@ fn interactive<G: ChatApi + 'static>(
                                 }
                                 Ok(None) => {}
                                 Err(error) => {
-                                    surface
-                                        .text(out, &format!("\nChild tool failed: {error}\n"))?;
+                                    surface.error(out, &format!("Child tool failed: {error}"))?;
                                     child_state.pending_action = None;
                                 }
                             }
@@ -3583,7 +3582,7 @@ fn interactive<G: ChatApi + 'static>(
                             }
                         }
                         "failed" => {
-                            surface.text(out, "\nChild task failed.\n")?;
+                            surface.error(out, "Child task failed.")?;
                             if let Some(tracker) = child_tracker.as_mut() {
                                 observe_child_lifecycle(tracker, &event);
                             }
@@ -3609,7 +3608,7 @@ fn interactive<G: ChatApi + 'static>(
                     dirty = true;
                 }
                 BoundChildMessage::Error(error) => {
-                    surface.text(out, &format!("\nChild stream error: {error}\n"))?;
+                    surface.error(out, &format!("Child stream error: {error}"))?;
                     dirty = true;
                 }
             }
@@ -3687,7 +3686,7 @@ fn interactive<G: ChatApi + 'static>(
                     ParentEventPoll::Disconnected => {
                         if !state.complete {
                             let error = ChatFailure::IncompleteStream;
-                            surface.text(out, &format!("\n{error}\n"))?;
+                            surface.error(out, &error.to_string())?;
                             if let Some(context) = active_remote_turn.as_ref() {
                                 context.record_failure(error);
                                 publish_turn_event(
@@ -3729,7 +3728,7 @@ fn interactive<G: ChatApi + 'static>(
                                         }
                                         Err(error) => {
                                             controls.cancel_pending = false;
-                                            surface.text(out, &format!("\n{error}\n"))?;
+                                            surface.error(out, &error.to_string())?;
                                         }
                                     }
                                 }
@@ -3788,16 +3787,13 @@ fn interactive<G: ChatApi + 'static>(
                                         Ok(None) => {}
                                         Err(ChatFailure::ExecutionOutcomeUncertain) => {
                                             state.execution_waiting = true;
-                                            surface.text(
+                                            surface.error(
                                                 out,
-                                                &format!(
-                                                    "\n{}\n",
-                                                    ChatFailure::ExecutionOutcomeUncertain
-                                                ),
+                                                &ChatFailure::ExecutionOutcomeUncertain.to_string(),
                                             )?;
                                         }
                                         Err(error) => {
-                                            surface.text(out, &format!("\n{error}\n"))?;
+                                            surface.error(out, &error.to_string())?;
                                             finished = true;
                                             break;
                                         }
@@ -3879,7 +3875,7 @@ fn interactive<G: ChatApi + 'static>(
                             }
                             Ok(false) => {}
                             Err(error) => {
-                                surface.text(out, &format!("\n{error}\n"))?;
+                                surface.error(out, &error.to_string())?;
                                 if let Some(context) = active_remote_turn.as_ref() {
                                     context.record_failure(error);
                                     publish_turn_event(
@@ -3900,7 +3896,7 @@ fn interactive<G: ChatApi + 'static>(
                         }
                     }
                     Err(error) => {
-                        surface.text(out, &format!("\n{error}\n"))?;
+                        surface.error(out, &error.to_string())?;
                         let child_live = child_tracker
                             .as_ref()
                             .is_some_and(|tracker| !tracker.terminal);
@@ -3981,7 +3977,7 @@ fn interactive<G: ChatApi + 'static>(
             let prepared_context = match prepare_workspace_context_for_turn(api.as_ref()) {
                 Ok(context) => context,
                 Err(error) => {
-                    surface.text(out, &format!("\nPhone prompt was not sent: project context could not be prepared: {error}\n"))?;
+                    surface.error(out, &format!("Phone prompt was not sent: project context could not be prepared: {error}"))?;
                     remote_commands.prompts.push_front((prompt, file_ids));
                     started = None;
                     // No chat POST was sent. Back off preflight retries instead
@@ -4205,10 +4201,7 @@ fn interactive<G: ChatApi + 'static>(
                         .map(|remote| remote.session_id.as_str())
                         .or(local_actions.session_id.as_deref());
                     let Some(session) = session else {
-                        surface.text(
-                            out,
-                            "\nApproval session unavailable; action not executed.\n",
-                        )?;
+                        surface.error(out, "Approval session unavailable; action not executed.")?;
                         if let Some(child) = child_state.as_mut()
                             && child.pending_action.is_some()
                         {
@@ -4239,10 +4232,10 @@ fn interactive<G: ChatApi + 'static>(
                             },
                         )?,
                         Err(error) => {
-                            surface.text(
+                            surface.error(
                                 out,
                                 &format!(
-                                    "\n{}: {error}\n",
+                                    "{}: {error}",
                                     if state.pending_action.as_ref().is_some_and(|action| action.completed_result.is_some()) {
                                         "Action result delivery is pending; the action will not run again"
                                     } else {
@@ -4292,7 +4285,7 @@ fn interactive<G: ChatApi + 'static>(
                                     files
                                 }
                                 Err(error) => {
-                                    surface.text(out, &format!("\n{error}\n"))?;
+                                    surface.error(out, &error.to_string())?;
                                     continue;
                                 }
                             }
@@ -4305,7 +4298,7 @@ fn interactive<G: ChatApi + 'static>(
                         ) {
                             Ok(context) => context,
                             Err(error) => {
-                                surface.text(out, &format!("\nProject instructions could not be prepared; no chat request was sent: {error}\n"))?;
+                                surface.error(out, &format!("Project instructions could not be prepared; no chat request was sent: {error}"))?;
                                 continue;
                             }
                         };
