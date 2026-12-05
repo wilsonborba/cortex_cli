@@ -2119,6 +2119,80 @@ mod editor_tests {
     use super::*;
 
     #[test]
+    #[ignore = "interactive renderer fixture; synthetic response and errors only"]
+    fn terminal_polish_review_fixture() {
+        use std::io::IsTerminal;
+        assert!(std::io::stdin().is_terminal());
+        let kind = std::env::var("CORTEX_POLISH_FIXTURE_KIND").unwrap_or_default();
+        let mut out = std::io::stdout().lock();
+        let guard = RawTerminal::enter(&mut out).unwrap();
+        write!(out, "\x1b[2J\x1b[H").unwrap();
+        let (width, height) = crossterm::terminal::size().unwrap();
+        let mut surface = Surface::new(width, height, std::env::var_os("NO_COLOR").is_none());
+        if kind == "error" {
+            surface.begin_assistant_turn(&mut out).unwrap();
+            surface
+                .assistant_text(&mut out, "I will inspect the project files.\n")
+                .unwrap();
+            surface.error(&mut out, "The connection to Cortex was lost.\nYour completed local changes were retained; no command was run again.").unwrap();
+            surface
+                .paint(
+                    &mut out,
+                    &ChatState::default(),
+                    false,
+                    None,
+                    Some(&Editor::default()),
+                    None,
+                )
+                .unwrap();
+        } else if kind == "compact" {
+            surface
+                .text(
+                    &mut out,
+                    "Earlier transcript remains in normal scrollback.\n",
+                )
+                .unwrap();
+            let state = ChatState {
+                stage: "answer".into(),
+                operations: vec![crate::domain::services::chat::OperationTranscriptEntry {
+                    kind: "Read".into(), target: "src/features/conversation/very_long_context_file_name.rs".into(),
+                    status: "Returned".into(), elapsed_ms: 140,
+                    output: "1: This is a long line whose detail must not displace the input controls.\n2: สวัสดี olá".into(),
+                }],
+                ..Default::default()
+            };
+            let mut editor = Editor::default();
+            editor.insert("Explain this code\nสวัสดี olá");
+            surface
+                .paint(&mut out, &state, true, None, Some(&editor), None)
+                .unwrap();
+        } else {
+            surface.begin_assistant_turn(&mut out).unwrap();
+            let text = "## Result\nThe update keeps `file_id` attached to the message.\n\n### Rust example\n```rust\nfn attached(file_id: &str) -> bool {\n    !file_id.is_empty()\n}\n```\n\nสวัสดี · olá · no action was executed.\n";
+            for character in text.chars() {
+                surface
+                    .assistant_text(&mut out, &character.to_string())
+                    .unwrap();
+            }
+            surface
+                .paint(
+                    &mut out,
+                    &ChatState {
+                        complete: true,
+                        ..Default::default()
+                    },
+                    false,
+                    None,
+                    Some(&Editor::default()),
+                    None,
+                )
+                .unwrap();
+        }
+        let _ = crossterm::event::read().unwrap();
+        drop(guard);
+    }
+
+    #[test]
     fn response_styles_retain_text_across_chunks_and_do_not_leak_into_errors() {
         let mut surface = Surface::new(100, 24, false);
         let mut out = Vec::new();
