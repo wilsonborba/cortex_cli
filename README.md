@@ -151,6 +151,8 @@ and [Gemini generateContent API](https://ai.google.dev/api/generate-content).
 cortex
 cortex --print 'Explain this idea'
 cortex --continue
+cortex resume
+cortex resume <chat-id>
 cortex --conversation <chat-id>
 cortex --remote-control
 cortex --permissions read-only
@@ -160,15 +162,19 @@ cortex --web
 ```
 
 `-p`, `-c` and `-r` are the short forms. `--resume` also selects a chat by ID.
-Continue selects the most recently updated Cortex chat, including pinned chats.
-An explicit conversation shows its most recent history before the next prompt.
+Continue selects the most recently updated top-level CLI conversation. `cortex
+resume` opens an inline list; `cortex resume <chat-id>` resumes a saved CLI
+conversation directly. An explicit conversation shows its full saved history
+before the next prompt.
 
 Press Enter to send the prompt. Pasted line breaks stay in the prompt and do not
 send it. Ctrl+O expands or collapses real server activity for this session.
 Type `/` to browse implemented commands; use Up/Down to choose, Tab to
 complete, and Esc to close suggestions. `/help` lists commands. `/status`
-shows next-prompt settings, and `/stats` reads server-reported usage, run,
-token, and timing metrics; unavailable values stay marked unreported. `/model`
+shows next-prompt settings, and `/stats` shows server-reported current-chat,
+usage, run, and timing metrics as terminal tables and token bars; partial or
+unavailable values stay marked. `/resume` lists saved CLI conversations and
+`/resume <number|UUID>` selects one without starting a model turn. `/model`
 lists the current Cortex model catalog and `/model <id>` selects an available
 profile for the next prompt. `/web on|off|fast|medium|deep`, `/memory on|off`,
 and `/thinking on|off` set canonical next-input options; `/topic <text>` sets
@@ -176,8 +182,11 @@ the memory topic and `/topic clear` clears it. Bare `/web`, `/memory`, and
 `/thinking` show their settings. `/rc on` enables phone control for the current
 signed-in session, and `/quit` ends the CLI. Ctrl+T only shows or hides thinking
 text actually provided by the server; it does not change generation mode.
-Phone prompts use the same remote-safe commands; unknown commands are reported
-instead of being sent to the model.
+Phone prompts use the same remote-safe commands. The phone can resume an owned
+top-level CLI conversation by sending `/resume <UUID>` while the CLI is idle;
+the CLI verifies its saved history and shares that conversation before
+confirming the switch. Unknown commands are reported instead of being sent to
+the model.
 Elapsed time uses the clock. A recent average appears only when the server
 supplies one. Ctrl+D exits an empty prompt. Normal terminal selection and copy
 work without mouse capture or an alternate screen.

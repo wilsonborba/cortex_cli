@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.0
+
+### Features
+- Resume saved CLI conversations from startup, the command palette, or a connected phone
+- Keep CLI and phone conversation history synchronized with accepted turns and child-task progress
+- Render usage, run, timing, and current-chat metrics as compact terminal tables and token bars
+
+### Fixes
+- Bind accepted chats before publishing remote transcript updates
+- Keep resume selection limited to owned top-level CLI conversations
+
 ## 0.2.5
 
 ### Features
