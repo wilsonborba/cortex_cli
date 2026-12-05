@@ -56,7 +56,9 @@ fn make_archive(root: &Path, entry: EntryKind, extra_member: bool) -> PathBuf {
     fs::create_dir_all(&contents).unwrap();
     let executable = contents.join("cortex");
     match entry {
-        EntryKind::Executable => make_executable(&executable, "#!/bin/sh\nprintf fixture\n"),
+        EntryKind::Executable => {
+            make_executable(&executable, "#!/bin/sh\nprintf 'Cortex 0.1.0\\n'\n")
+        }
         EntryKind::NonExecutable => fs::write(&executable, b"not executable").unwrap(),
         EntryKind::Symlink => {
             let external = root.join("external-target");
@@ -116,6 +118,7 @@ fn installer_dir(root: &Path, fail_install: bool, fail_move: bool) -> PathBuf {
         r##"#!/bin/sh
 url=""
 output=""
+if [ -n "${CORTEX_FIXTURE_MARKER:-}" ]; then printf called >> "$CORTEX_FIXTURE_MARKER"; fi
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --output) shift; output="$1" ;;
@@ -299,4 +302,234 @@ fn installer_failures_clean_unique_staging_and_preserve_previous_executable() {
         );
         assert_no_staging_files(&install_dir);
     }
+}
+
+#[test]
+fn default_install_is_callable_from_the_callers_existing_path_without_profile_changes() {
+    for (os, arch, target) in [
+        ("Linux", "x86_64", "x86_64-unknown-linux-gnu"),
+        ("Darwin", "arm64", "aarch64-apple-darwin"),
+    ] {
+        let root = TestDir::new("default-path");
+        let home = root.path().join("home");
+        let destination = home.join("bin");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join(".zshrc"), "# keep my shell configuration\n").unwrap();
+        let archive = make_archive(root.path(), EntryKind::Executable, false);
+        let checksums = manifest(root.path(), &archive, None, false);
+        let digest = format!("{:x}", Sha256::digest(fs::read(&archive).unwrap()));
+        fs::write(
+            &checksums,
+            format!("{digest}  cortex-v0.1.0-{target}.tar.gz\n"),
+        )
+        .unwrap();
+        let bin = installer_dir(root.path(), false, false);
+        make_executable(
+            &bin.join("uname"),
+            &format!(
+                "#!/bin/sh\ncase \"$1\" in -s) echo {os};; -m) echo {arch};; -o) echo GNU/Linux;; esac\n"
+            ),
+        );
+        let path = format!("{}:{}:/usr/bin:/bin", bin.display(), destination.display());
+        // The caller runs a child installer, then resolves cortex without changing PATH.
+        let result = Command::new("bash")
+            .args([
+                "--noprofile",
+                "--norc",
+                "-c",
+                "bash \"$INSTALLER\" --version 0.1.0 && command -v cortex && cortex --version",
+            ])
+            .env(
+                "INSTALLER",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/install.sh"),
+            )
+            .env("HOME", &home)
+            .env_remove("CORTEX_INSTALL_DIR")
+            .env("PATH", path)
+            .env("CORTEX_FIXTURE_ARCHIVE", &archive)
+            .env("CORTEX_FIXTURE_CHECKSUMS", &checksums)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&result.stdout)
+                .contains(&format!("{}/cortex", destination.display()))
+        );
+        assert!(String::from_utf8_lossy(&result.stdout).ends_with("Cortex 0.1.0\n"));
+        assert_eq!(
+            fs::read_to_string(home.join(".zshrc")).unwrap(),
+            "# keep my shell configuration\n"
+        );
+        assert_no_staging_files(&destination);
+    }
+}
+
+#[test]
+fn incompatible_runtime_and_wrong_version_preserve_existing_installation() {
+    for contents in ["#!/bin/sh\nexit 126\n", "#!/bin/sh\necho 'Cortex 0.0.1'\n"] {
+        let root = TestDir::new("wrong-runtime");
+        let archive = make_archive(root.path(), EntryKind::Executable, false);
+        make_executable(&root.path().join("archive-contents/cortex"), contents);
+        assert!(
+            Command::new("tar")
+                .arg("-czf")
+                .arg(&archive)
+                .arg("-C")
+                .arg(root.path().join("archive-contents"))
+                .arg("cortex")
+                .status()
+                .unwrap()
+                .success()
+        );
+        let checksums = manifest(root.path(), &archive, None, false);
+        let destination = root.path().join("install");
+        fs::create_dir_all(&destination).unwrap();
+        fs::write(destination.join("cortex"), "previous").unwrap();
+        let result = run_installer(
+            root.path(),
+            &archive,
+            &checksums,
+            &destination,
+            false,
+            false,
+        );
+        assert!(!result.status.success());
+        assert_eq!(
+            fs::read_to_string(destination.join("cortex")).unwrap(),
+            "previous"
+        );
+        assert_no_staging_files(&destination);
+    }
+}
+
+#[test]
+fn native_termux_selects_android_assets_but_inherited_termux_vars_do_not_change_linux_abi() {
+    for (runtime, expected) in [
+        ("Android", "aarch64-linux-android"),
+        ("GNU/Linux", "aarch64-unknown-linux-gnu"),
+    ] {
+        let root = TestDir::new("platform");
+        let bin = installer_dir(root.path(), false, false);
+        make_executable(
+            &bin.join("uname"),
+            &format!(
+                "#!/bin/sh\ncase \"$1\" in -s) echo Linux;; -m) echo aarch64;; -o) echo {runtime};; esac\n"
+            ),
+        );
+        let result = Command::new("bash")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/install.sh"))
+            .args(["--version", "0.1.0", "--dry-run"])
+            .env("PREFIX", "/data/data/com.termux/files/usr")
+            .env("TERMUX_VERSION", "fixture")
+            .env(
+                "PATH",
+                format!(
+                    "{}:/data/data/com.termux/files/usr/bin:/usr/local/bin:/usr/bin:/bin",
+                    bin.display()
+                ),
+            )
+            .env_remove("CORTEX_INSTALL_DIR")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let output = String::from_utf8_lossy(&result.stdout);
+        assert!(output.contains(expected));
+        if runtime == "Android" {
+            assert!(output.contains("/data/data/com.termux/files/usr/bin/cortex"));
+        }
+    }
+}
+
+#[test]
+fn missing_path_and_shadowing_fail_before_download_or_write() {
+    for shadow in [false, true] {
+        let root = TestDir::new("path-unavailable");
+        let home = root.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let bin = installer_dir(root.path(), false, false);
+        if shadow {
+            make_executable(&bin.join("cortex"), "#!/bin/sh\necho previous\n");
+        }
+        let result = Command::new("bash")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/install.sh"))
+            .args(["--version", "0.1.0"])
+            .env("HOME", &home)
+            .env("CORTEX_FIXTURE_MARKER", root.path().join("curl-called"))
+            .env_remove("CORTEX_INSTALL_DIR")
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(
+            !root.path().join("curl-called").exists(),
+            "preflight must reject before download"
+        );
+        assert!(!home.join(".local/bin/cortex").exists());
+        if shadow {
+            assert_eq!(
+                fs::read_to_string(bin.join("cortex")).unwrap(),
+                "#!/bin/sh\necho previous\n"
+            );
+        }
+    }
+}
+
+#[test]
+fn destination_directory_is_not_reported_as_a_successful_installation() {
+    let root = TestDir::new("directory-collision");
+    let archive = make_archive(root.path(), EntryKind::Executable, false);
+    let checksums = manifest(root.path(), &archive, None, false);
+    let destination = root.path().join("install");
+    fs::create_dir_all(destination.join("cortex")).unwrap();
+    fs::write(destination.join("cortex/sentinel"), "keep").unwrap();
+    let result = run_installer(
+        root.path(),
+        &archive,
+        &checksums,
+        &destination,
+        false,
+        false,
+    );
+    assert!(!result.status.success());
+    assert_eq!(
+        fs::read_to_string(destination.join("cortex/sentinel")).unwrap(),
+        "keep"
+    );
+    assert_eq!(fs::read_dir(destination.join("cortex")).unwrap().count(), 1);
+    assert_no_staging_files(&destination);
+}
+
+#[test]
+fn termux_rejects_a_shadowing_desktop_command_before_installing() {
+    let root = TestDir::new("termux-shadow");
+    let bin = installer_dir(root.path(), false, false);
+    make_executable(
+        &bin.join("uname"),
+        "#!/bin/sh\ncase \"$1\" in -s) echo Linux;; -m) echo aarch64;; -o) echo Android;; esac\n",
+    );
+    make_executable(&bin.join("cortex"), "#!/bin/sh\necho previous\n");
+    let result = Command::new("bash")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/install.sh"))
+        .args(["--version", "0.1.0", "--dry-run"])
+        .env_remove("CORTEX_INSTALL_DIR")
+        .env("PREFIX", "/data/data/com.termux/files/usr")
+        .env(
+            "PATH",
+            format!(
+                "{}:/data/data/com.termux/files/usr/bin:/usr/bin:/bin",
+                bin.display()
+            ),
+        )
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("shadows"));
 }

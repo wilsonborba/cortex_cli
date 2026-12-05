@@ -12,7 +12,7 @@ usage() {
 Usage: package-release.sh --version VERSION --target TARGET --binary PATH --output-dir DIR [--dry-run]
 
 Packages one native Cortex executable as a versioned tar.gz and adds its
-SHA-256 entry to SHA256SUMS. Run once per Linux/macOS target in the same
+SHA-256 entry to SHA256SUMS. Run once per Linux/macOS/Termux target in the same
 staging directory. This script never creates a tag or publishes a release.
 
 Supported TARGET values:
@@ -20,6 +20,8 @@ Supported TARGET values:
   aarch64-unknown-linux-gnu
   x86_64-apple-darwin
   aarch64-apple-darwin
+  aarch64-linux-android
+  x86_64-linux-android
 
 --dry-run prints the archive and manifest names without reading the binary
 or changing the output directory.
@@ -44,7 +46,7 @@ if [[ ! "$VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
 fi
 VERSION="${VERSION#v}"
 case "$TARGET" in
-  x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|x86_64-apple-darwin|aarch64-apple-darwin) ;;
+  x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|x86_64-apple-darwin|aarch64-apple-darwin|aarch64-linux-android|x86_64-linux-android) ;;
   *) echo "Unsupported release target: $TARGET" >&2; exit 2 ;;
 esac
 if [[ -z "$BINARY" || -z "$OUTPUT_DIR" ]]; then
@@ -70,7 +72,20 @@ case "$(uname -s):$(uname -m)" in
   Darwin:arm64|Darwin:aarch64) HOST_TARGET="aarch64-apple-darwin" ;;
   *) echo "Run packaging on a supported native target." >&2; exit 2 ;;
 esac
-if [[ "$TARGET" != "$HOST_TARGET" ]]; then
+if [[ "$TARGET" == *linux-android ]]; then
+  [[ "$HOST_TARGET" == *linux-gnu ]] || { echo 'Package Android NDK builds on Linux.' >&2; exit 2; }
+  command -v readelf >/dev/null || { echo 'readelf is required to verify Android packages.' >&2; exit 2; }
+  case "$TARGET" in
+    aarch64-linux-android) MACHINE='AArch64' ;;
+    x86_64-linux-android) MACHINE='Advanced Micro Devices X86-64' ;;
+  esac
+  HEADER="$(LC_ALL=C readelf -h "$BINARY")"
+  PROGRAMS="$(LC_ALL=C readelf -l "$BINARY")"
+  if ! grep -Fq "$MACHINE" <<< "$HEADER" || ! grep -Fq '/system/bin/linker64' <<< "$PROGRAMS"; then
+    echo 'The Android package must contain the matching Bionic executable.' >&2
+    exit 2
+  fi
+elif [[ "$TARGET" != "$HOST_TARGET" ]]; then
   echo "Build and package this target on a matching native system." >&2
   exit 2
 fi
