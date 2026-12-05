@@ -21,8 +21,32 @@ use std::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatsBarColor {
+    Input,
+    Output,
+    Success,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StatsDisplayLine {
+    Text(String),
+    Table {
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
+    Bar {
+        label: String,
+        value: String,
+        current: u64,
+        total: u64,
+        color: StatsBarColor,
+    },
+}
+
 pub struct RawTerminal {
     keyboard_enhancement: bool,
+    reset_color: bool,
 }
 impl RawTerminal {
     pub fn enter(output: &mut impl Write) -> io::Result<Self> {
@@ -31,6 +55,7 @@ impl RawTerminal {
             crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
         let guard = Self {
             keyboard_enhancement,
+            reset_color: env::var_os("NO_COLOR").is_none(),
         };
         execute!(output, EnableBracketedPaste)?;
         if keyboard_enhancement {
@@ -57,11 +82,13 @@ impl Drop for RawTerminal {
                 io::stdout(),
                 PopKeyboardEnhancementFlags,
                 DisableBracketedPaste,
-                Show,
-                ResetColor
+                Show
             );
         } else {
-            let _ = execute!(io::stdout(), DisableBracketedPaste, Show, ResetColor);
+            let _ = execute!(io::stdout(), DisableBracketedPaste, Show);
+        }
+        if self.reset_color {
+            let _ = execute!(io::stdout(), ResetColor);
         }
     }
 }
@@ -328,6 +355,54 @@ struct ThemeColors {
     user_turn: Color,
     added: Color,
     removed: Color,
+}
+
+fn display_pad(value: &str, width: usize) -> String {
+    let padding = width.saturating_sub(value.width());
+    format!("{value}{}", " ".repeat(padding))
+}
+
+fn display_wrap(value: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for grapheme in UnicodeSegmentation::graphemes(value, true) {
+        if !current.is_empty() && current.width() + grapheme.width() > width {
+            lines.push(std::mem::take(&mut current));
+        }
+        current.push_str(grapheme);
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+fn display_wrap_words(value: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in value.split_whitespace() {
+        if word.width() > width {
+            if !current.is_empty() {
+                lines.push(std::mem::take(&mut current));
+            }
+            lines.extend(display_wrap(word, width));
+            continue;
+        }
+        let required = word.width() + usize::from(!current.is_empty());
+        if current.width() + required > width {
+            lines.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(word);
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    lines
 }
 
 fn terminal_theme() -> Option<ThemeColors> {
@@ -1425,6 +1500,204 @@ impl Surface {
             committed_operations: Vec::new(),
         }
     }
+
+    /// Forget view-only details from the previous conversation while leaving
+    /// already printed scrollback intact.
+    pub fn reset_conversation_state(&mut self) {
+        self.detail_page = 0;
+        self.awaiting_approval = false;
+        self.response = Markdown::default();
+        self.child_response = Markdown::default();
+        self.committed_operations.clear();
+    }
+
+    /// Render server-reported statistics in normal scrollback, adapting each
+    /// table row and character bar to the current terminal width.
+    pub fn stats(&mut self, out: &mut impl Write, lines: &[StatsDisplayLine]) -> io::Result<()> {
+        self.flush_responses(out)?;
+        self.clear(out)?;
+        self.message_indent.clear();
+        self.message_band = false;
+        if self.colour {
+            queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
+        }
+        for line in lines {
+            match line {
+                StatsDisplayLine::Text(text) => {
+                    for part in display_wrap_words(&clean(text), self.columns.saturating_sub(1)) {
+                        self.raw_text(out, &format!("\n{part}\n"))?;
+                    }
+                }
+                StatsDisplayLine::Table { headers, rows } => {
+                    self.stats_table(out, headers, rows)?;
+                }
+                StatsDisplayLine::Bar {
+                    label,
+                    value,
+                    current,
+                    total,
+                    color,
+                } => {
+                    self.stats_bar(out, label, value, *current, *total, *color)?;
+                }
+            }
+        }
+        self.has_transcript_block = true;
+        self.raw_text(out, "\n")?;
+        out.flush()
+    }
+
+    fn stats_table(
+        &mut self,
+        out: &mut impl Write,
+        headers: &[String],
+        rows: &[Vec<String>],
+    ) -> io::Result<()> {
+        if headers.is_empty() {
+            return Ok(());
+        }
+        let headers = headers.iter().map(|value| clean(value)).collect::<Vec<_>>();
+        let rows = rows
+            .iter()
+            .map(|row| row.iter().map(|value| clean(value)).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        let mut widths = headers
+            .iter()
+            .map(|value| value.width())
+            .collect::<Vec<_>>();
+        for row in &rows {
+            for (index, value) in row.iter().enumerate().take(widths.len()) {
+                widths[index] = widths[index].max(value.width());
+            }
+        }
+        let table_width = widths.iter().sum::<usize>() + widths.len().saturating_sub(1) * 2 + 2;
+        if table_width <= self.columns.saturating_sub(2) {
+            self.raw_text(out, "\n  ")?;
+            if self.colour {
+                if let Some(theme) = terminal_theme() {
+                    queue!(
+                        out,
+                        SetForegroundColor(theme.command),
+                        SetAttribute(Attribute::Bold)
+                    )?;
+                } else {
+                    queue!(
+                        out,
+                        SetForegroundColor(Color::Magenta),
+                        SetAttribute(Attribute::Bold)
+                    )?;
+                }
+            }
+            self.raw_text(
+                out,
+                &headers
+                    .iter()
+                    .enumerate()
+                    .map(|(index, header)| display_pad(header, widths[index]))
+                    .collect::<Vec<_>>()
+                    .join("  "),
+            )?;
+            if self.colour {
+                queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
+            }
+            self.raw_text(out, "\n  ")?;
+            self.raw_text(
+                out,
+                &widths
+                    .iter()
+                    .map(|width| "─".repeat(*width))
+                    .collect::<Vec<_>>()
+                    .join("  "),
+            )?;
+            self.raw_text(out, "\n")?;
+            for row in &rows {
+                self.raw_text(out, "  ")?;
+                self.raw_text(
+                    out,
+                    &row.iter()
+                        .enumerate()
+                        .take(widths.len())
+                        .map(|(index, value)| display_pad(value, widths[index]))
+                        .collect::<Vec<_>>()
+                        .join("  "),
+                )?;
+                self.raw_text(out, "\n")?;
+            }
+        } else {
+            for row in &rows {
+                if let Some((first_header, first_value)) = headers.first().zip(row.first()) {
+                    self.raw_text(out, &format!("\n  {first_header}:\n"))?;
+                    for part in display_wrap_words(first_value, self.columns.saturating_sub(6)) {
+                        self.raw_text(out, &format!("      {part}\n"))?;
+                    }
+                }
+                for (header, value) in headers.iter().skip(1).zip(row.iter().skip(1)) {
+                    self.raw_text(out, &format!("    {header}:\n"))?;
+                    for part in display_wrap_words(value, self.columns.saturating_sub(6)) {
+                        self.raw_text(out, &format!("      {part}\n"))?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn stats_bar(
+        &mut self,
+        out: &mut impl Write,
+        label: &str,
+        value: &str,
+        current: u64,
+        total: u64,
+        color: StatsBarColor,
+    ) -> io::Result<()> {
+        let line_width = self.columns.saturating_sub(1).max(1);
+        if self.columns < 32 {
+            for part in display_wrap_words(&format!("  {label}:"), line_width) {
+                self.raw_text(out, &format!("\n{part}\n"))?;
+            }
+            for part in display_wrap_words(&format!("    {value}"), line_width) {
+                self.raw_text(out, &format!("{part}\n"))?;
+            }
+        } else {
+            let heading = format!("  {label}: {value}");
+            for part in display_wrap_words(&heading, line_width) {
+                self.raw_text(out, &format!("\n{part}\n"))?;
+            }
+        }
+        self.raw_text(out, "  ")?;
+        let width = self.columns.saturating_sub(6).clamp(1, 28);
+        let filled = if total == 0 {
+            0
+        } else {
+            ((current.min(total) as f64 / total as f64) * width as f64)
+                .round()
+                .clamp(0.0, width as f64) as usize
+        };
+        if self.colour && filled > 0 {
+            let theme = terminal_theme();
+            let color = match color {
+                StatsBarColor::Input => theme.map_or(Color::Cyan, |theme| theme.path),
+                StatsBarColor::Output => theme.map_or(Color::Magenta, |theme| theme.command),
+                StatsBarColor::Success => theme.map_or(Color::Green, |theme| theme.success),
+            };
+            queue!(out, SetForegroundColor(color))?;
+        }
+        self.raw_text(out, &"█".repeat(filled))?;
+        if self.colour && filled > 0 {
+            queue!(out, ResetColor)?;
+        }
+        if self.colour && width > filled {
+            let empty = terminal_theme().map_or(Color::DarkGrey, |theme| theme.placeholder);
+            queue!(out, SetForegroundColor(empty))?;
+        }
+        self.raw_text(out, &"░".repeat(width - filled))?;
+        if self.colour {
+            queue!(out, ResetColor)?;
+        }
+        self.raw_text(out, "\n")?;
+        Ok(())
+    }
     pub fn clear(&mut self, out: &mut impl Write) -> io::Result<()> {
         if self.panel_rows > 0 {
             let below = self
@@ -2361,6 +2634,44 @@ mod editor_tests {
     use super::*;
 
     #[test]
+    fn stats_tables_align_unicode_and_bars_fit_plain_short_terminals() {
+        let lines = [
+            StatsDisplayLine::Table {
+                headers: vec!["Mode".into(), "入力".into(), "Average".into()],
+                rows: vec![vec!["web".into(), "12".into(), "3.5 ms".into()]],
+            },
+            StatsDisplayLine::Table {
+                headers: vec!["Metric".into(), "Tokens".into()],
+                rows: vec![vec!["Output".into(), "123456789 tokens".into()]],
+            },
+            StatsDisplayLine::Bar {
+                label: "Input share".into(),
+                value: "12 / 20".into(),
+                current: 12,
+                total: 20,
+                color: StatsBarColor::Input,
+            },
+        ];
+        let mut surface = Surface::new(24, 5, false);
+        let mut output = Vec::new();
+        surface.stats(&mut output, &lines).unwrap();
+        let rendered = String::from_utf8(output).unwrap();
+        assert!(!rendered.contains('\u{1b}'));
+        assert!(rendered.contains("  Mode  入力"));
+        assert!(rendered.contains("  web"));
+        assert!(rendered.contains("Input share:"));
+        assert!(rendered.contains("12 / 20"));
+        assert!(!rendered.contains("Inpu\nt"));
+        assert!(!rendered.contains("12 /\n20"));
+        assert!(rendered.contains("123456789 tokens"));
+        assert!(
+            rendered
+                .lines()
+                .all(|line| UnicodeWidthStr::width(line) <= 24)
+        );
+    }
+
+    #[test]
     fn command_accent_requires_a_registered_exact_token_and_respects_no_color() {
         let colored = Surface::new(42, 8, true);
         let theme = terminal_theme();
@@ -2440,7 +2751,86 @@ mod editor_tests {
         write!(out, "\x1b[2J\x1b[H").unwrap();
         let (width, height) = crossterm::terminal::size().unwrap();
         let mut surface = Surface::new(width, height, std::env::var_os("NO_COLOR").is_none());
-        if kind == "error" {
+        if kind == "stats" {
+            surface
+                .stats(
+                    &mut out,
+                    &[
+                        StatsDisplayLine::Text("Cortex metrics · fixture values".into()),
+                        StatsDisplayLine::Table {
+                            headers: vec![
+                                "Current page".into(),
+                                "Timed outputs".into(),
+                                "Token coverage".into(),
+                                "Time".into(),
+                                "Input tokens".into(),
+                                "Output tokens".into(),
+                            ],
+                            rows: vec![vec![
+                                "CLI chat".into(),
+                                "5".into(),
+                                "2/5 outputs".into(),
+                                "1240 ms".into(),
+                                "120".into(),
+                                "35".into(),
+                            ]],
+                        },
+                        StatsDisplayLine::Text("Usage · rolling 24 h".into()),
+                        StatsDisplayLine::Table {
+                            headers: vec!["Metric".into(), "Tokens".into()],
+                            rows: vec![
+                                vec!["Input".into(), "120".into()],
+                                vec!["Output".into(), "35".into()],
+                                vec!["Total".into(), "155".into()],
+                            ],
+                        },
+                        StatsDisplayLine::Bar {
+                            label: "Input share".into(),
+                            value: "120 / 155".into(),
+                            current: 120,
+                            total: 155,
+                            color: StatsBarColor::Input,
+                        },
+                        StatsDisplayLine::Bar {
+                            label: "Output share".into(),
+                            value: "35 / 155".into(),
+                            current: 35,
+                            total: 155,
+                            color: StatsBarColor::Output,
+                        },
+                        StatsDisplayLine::Text("Runs · showing 2 of 2 aggregate groups".into()),
+                        StatsDisplayLine::Table {
+                            headers: vec![
+                                "Mode".into(),
+                                "Runs".into(),
+                                "Avg time".into(),
+                                "Avg in tok".into(),
+                                "Avg out tok".into(),
+                                "Success".into(),
+                            ],
+                            rows: vec![
+                                vec![
+                                    "fast / thinking off".into(),
+                                    "6".into(),
+                                    "1240 ms".into(),
+                                    "48.0".into(),
+                                    "16.0".into(),
+                                    "100%".into(),
+                                ],
+                                vec![
+                                    "deep / thinking on".into(),
+                                    "3".into(),
+                                    "4800 ms".into(),
+                                    "82.0".into(),
+                                    "35.0".into(),
+                                    "67%".into(),
+                                ],
+                            ],
+                        },
+                    ],
+                )
+                .unwrap();
+        } else if kind == "error" {
             surface.begin_assistant_turn(&mut out).unwrap();
             surface
                 .assistant_text(&mut out, "I will inspect the project files.\n")

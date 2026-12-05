@@ -4,7 +4,7 @@ use super::{
     auth::finish_from_input,
     commands::ChatOptions,
     slash::{self, SlashCommand},
-    terminal::{self, Editor, RawTerminal, Surface, clipped},
+    terminal::{self, Editor, RawTerminal, StatsBarColor, StatsDisplayLine, Surface, clipped},
 };
 use crate::{
     core::{
@@ -32,7 +32,7 @@ use crate::{
             auth::AuthService,
             chat::{
                 AgentOptions, ChatApi, ChatState, follow, follow_transport, latest_chat,
-                owned_history, running_output,
+                owned_history_all, running_output,
             },
             remote_control::reconnect_delay,
             telemetry::{Telemetry, TrackingApi, establish_consent},
@@ -46,7 +46,7 @@ use std::{
     collections::{HashSet, VecDeque},
     io::{self, IsTerminal, Read, Write},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -319,6 +319,7 @@ enum PublishMessage {
 #[derive(Clone)]
 struct RemoteTurnContext {
     state: Arc<Mutex<RemoteTurnState>>,
+    binding_ready: Arc<Condvar>,
 }
 
 #[derive(Clone)]
@@ -330,8 +331,12 @@ struct RemoteTurnPublisher {
 #[derive(Default)]
 struct RemoteTurnState {
     turn_id: Option<String>,
+    chat_session_id: Option<String>,
+    command_id: Option<u64>,
     outcome: Option<RemoteTurnOutcome>,
     terminal_taken: bool,
+    binding_pending: bool,
+    binding_result: Option<bool>,
 }
 
 enum RemoteTurnOutcome {
@@ -345,14 +350,19 @@ enum RemoteTurnOutcome {
 }
 
 impl RemoteTurnContext {
-    fn new(output_id: Option<&str>) -> Self {
+    fn new(output_id: Option<&str>, command_id: Option<u64>) -> Self {
         let turn_id = output_id.filter(|id| valid_id(id)).map(str::to_owned);
         Self {
             state: Arc::new(Mutex::new(RemoteTurnState {
                 turn_id,
+                chat_session_id: None,
+                command_id,
                 outcome: None,
                 terminal_taken: false,
+                binding_pending: false,
+                binding_result: None,
             })),
+            binding_ready: Arc::new(Condvar::new()),
         }
     }
 
@@ -369,6 +379,16 @@ impl RemoteTurnContext {
             None
         };
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if receipt {
+            state.binding_pending = true;
+            state.binding_result = None;
+            if state.chat_session_id.is_none()
+                && let Some(session_id) =
+                    event.data["session_id"].as_str().filter(|id| valid_id(id))
+            {
+                state.chat_session_id = Some(session_id.to_owned());
+            }
+        }
         if state.turn_id.is_none() {
             state.turn_id = output;
         }
@@ -391,6 +411,53 @@ impl RemoteTurnContext {
             .unwrap_or_else(|error| error.into_inner())
             .turn_id
             .clone()
+    }
+
+    fn command_id(&self) -> Option<u64> {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .command_id
+    }
+
+    fn accepted_chat_for(&self, event: &StreamEvent) -> Option<String> {
+        if event.name != "stage"
+            || event.data["stage"] != "accept"
+            || event.data["status"] != "started"
+        {
+            return None;
+        }
+        let session_id = event.data["session_id"].as_str()?;
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        (valid_id(session_id) && state.chat_session_id.as_deref() == Some(session_id))
+            .then(|| session_id.to_owned())
+    }
+
+    fn resolve_binding(&self, bound: bool) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.binding_pending = false;
+        state.binding_result = Some(bound);
+        self.binding_ready.notify_all();
+    }
+
+    fn wait_for_binding(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let (state, _) = self
+            .binding_ready
+            .wait_timeout_while(state, Duration::from_secs(25), |state| {
+                state.binding_pending
+            })
+            .unwrap_or_else(|error| error.into_inner());
+        !state.binding_pending && state.binding_result.unwrap_or(true)
+    }
+
+    fn fail_pending_binding(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.binding_pending {
+            state.binding_pending = false;
+            state.binding_result = Some(false);
+            self.binding_ready.notify_all();
+        }
     }
 
     fn record(&self, outcome: RemoteTurnOutcome) {
@@ -572,6 +639,7 @@ struct RemoteSessionGuard {
     commands: Arc<dyn RemoteCommandApi>,
     registered: bool,
     session_id: String,
+    bound_chat_session_id: Option<String>,
     receiver: mpsc::Receiver<RemoteEvent>,
     cursor: Arc<AtomicU64>,
     listener_online: Arc<AtomicBool>,
@@ -1129,8 +1197,15 @@ impl Default for RemoteCommandQueue {
 }
 
 impl RemoteSessionGuard {
-    fn start(api: Arc<CortexClient>, out: &mut impl Write) -> io::Result<Self> {
-        let guard = Self::register(api)?;
+    fn start(
+        api: Arc<CortexClient>,
+        chat_id: Option<&str>,
+        out: &mut impl Write,
+    ) -> io::Result<Self> {
+        let mut guard = Self::register(api)?;
+        if let Some(chat_id) = chat_id {
+            guard.bind_chat(chat_id)?;
+        }
         writeln!(out, "Remote control is active for this session.")?;
         Ok(guard)
     }
@@ -1138,6 +1213,7 @@ impl RemoteSessionGuard {
     fn register(api: Arc<CortexClient>) -> io::Result<Self> {
         let session = api.register_remote_session().map_err(failure)?;
         let session_id = session.session_id;
+        let bound_chat_session_id = session.chat_session_id;
         let (sender, receiver) = mpsc::channel();
         let cursor = Arc::new(AtomicU64::new(0));
         let listener_online = Arc::new(AtomicBool::new(true));
@@ -1153,6 +1229,7 @@ impl RemoteSessionGuard {
             commands: api,
             registered: true,
             session_id,
+            bound_chat_session_id,
             receiver,
             cursor,
             listener_online,
@@ -1226,6 +1303,32 @@ impl RemoteSessionGuard {
 
         Ok(guard)
     }
+
+    fn bind_chat(&mut self, chat_session_id: &str) -> io::Result<()> {
+        if !valid_id(chat_session_id) {
+            return Err(failure(ChatFailure::InvalidInput));
+        }
+        if self
+            .bound_chat_session_id
+            .as_deref()
+            .is_some_and(|current| current.eq_ignore_ascii_case(chat_session_id))
+        {
+            return Ok(());
+        }
+        let updated = self
+            .api
+            .bind_remote_chat(
+                &self.session_id,
+                chat_session_id,
+                self.bound_chat_session_id.as_deref(),
+            )
+            .map_err(failure)?;
+        if updated.chat_session_id.as_deref() != Some(chat_session_id) {
+            return Err(failure(ChatFailure::InvalidResponse));
+        }
+        self.bound_chat_session_id = Some(chat_session_id.to_owned());
+        Ok(())
+    }
 }
 
 fn publish_command_catalog(publisher: &RemotePublisher) {
@@ -1283,6 +1386,245 @@ fn command_result_payload(prompt: &QueuedRemotePrompt, status: &str, message: &s
         "status": status,
         "command_result": {"version":1,"text":text},
     })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SlashAction {
+    Continue,
+    Quit,
+    Resume(String),
+}
+
+fn sorted_cli_chats(
+    api: &dyn ChatApi,
+) -> Result<Vec<crate::domain::models::chat::ChatSummary>, ChatFailure> {
+    let mut chats = api
+        .chats()?
+        .into_iter()
+        .filter(|chat| chat.app_id == "cortex" && chat.chat_origin == "cli")
+        .collect::<Vec<_>>();
+    chats.sort_by(|a, b| {
+        b.updated_at
+            .trim_end_matches('Z')
+            .trim_end_matches("+00:00")
+            .cmp(
+                a.updated_at
+                    .trim_end_matches('Z')
+                    .trim_end_matches("+00:00"),
+            )
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+    Ok(chats)
+}
+
+fn resume_target(
+    selector: &str,
+    choices: &[crate::domain::models::chat::ChatSummary],
+) -> Result<String, &'static str> {
+    if valid_id(selector) {
+        return Ok(selector.to_ascii_lowercase());
+    }
+    let index = selector
+        .parse::<usize>()
+        .ok()
+        .filter(|index| *index > 0)
+        .ok_or("Choose a displayed number or provide a conversation UUID.")?;
+    choices
+        .get(index - 1)
+        .map(|chat| chat.session_id.to_ascii_lowercase())
+        .ok_or("That resume number is not in the current list. Run /resume to refresh it.")
+}
+
+fn remote_resume_target(
+    selector: &str,
+    chats: &[crate::domain::models::chat::ChatSummary],
+) -> Result<String, &'static str> {
+    if !valid_id(selector) {
+        return Err("Use /resume followed by a saved CLI conversation UUID.");
+    }
+    chats
+        .iter()
+        .find(|chat| {
+            chat.session_id.eq_ignore_ascii_case(selector)
+                && chat.app_id == "cortex"
+                && chat.chat_origin == "cli"
+        })
+        .map(|chat| chat.session_id.to_ascii_lowercase())
+        .ok_or("That conversation is not in your saved top-level CLI history.")
+}
+
+fn show_resume_choices(
+    api: Option<&dyn ChatApi>,
+    choices: &mut Vec<crate::domain::models::chat::ChatSummary>,
+    surface: &mut Surface,
+    out: &mut impl Write,
+) -> io::Result<SlashAction> {
+    const DISPLAY_LIMIT: usize = 12;
+    let Some(api) = api else {
+        surface.error(
+            out,
+            "Conversation history needs an authenticated Cortex session.",
+        )?;
+        return Ok(SlashAction::Continue);
+    };
+    match sorted_cli_chats(api) {
+        Ok(chats) if chats.is_empty() => {
+            choices.clear();
+            surface.text(out, "\nNo saved CLI conversations were found.\n")?;
+            Ok(SlashAction::Continue)
+        }
+        Ok(chats) => {
+            let total = chats.len();
+            *choices = chats.into_iter().take(DISPLAY_LIMIT).collect();
+            let mut lines = vec![format!(
+                "\nSaved CLI conversations (showing {} of {}):",
+                choices.len(),
+                total
+            )];
+            for (index, chat) in choices.iter().enumerate() {
+                lines.push(format!(
+                    "  {:>2}. {}  ·  {}  ·  {}",
+                    index + 1,
+                    clean(&chat.title),
+                    clean(&chat.updated_at),
+                    chat.session_id
+                ));
+            }
+            lines.push("Resume with /resume <number> (or /resume <UUID>).".into());
+            surface.text(out, &format!("{}\n", lines.join("\n")))?;
+            Ok(SlashAction::Continue)
+        }
+        Err(_) => {
+            choices.clear();
+            surface.error(out, "Cortex conversation history is unavailable right now.")?;
+            Ok(SlashAction::Continue)
+        }
+    }
+}
+
+fn render_history(page: &ChatPage, surface: &mut Surface, out: &mut impl Write) -> io::Result<()> {
+    for input in &page.inputs {
+        surface.begin_user_turn(out)?;
+        surface.text(out, &format!("{}\n", clean(&input.text)))?;
+        for output in page
+            .outputs
+            .iter()
+            .filter(|output| output.input_id == input.input_id && output.status != "running")
+        {
+            surface.begin_assistant_turn(out)?;
+            surface.assistant_text(out, &format!("{}\n", clean(&output.text)))?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn switch_to_conversation<G: ChatApi + 'static>(
+    target: String,
+    api: Arc<G>,
+    remote: &mut Option<RemoteSessionGuard>,
+    remote_publisher: Option<RemotePublisher>,
+    chat: &mut Option<String>,
+    state: &mut ChatState,
+    receiver: &mut Option<mpsc::Receiver<Result<StreamEvent, ChatFailure>>>,
+    active_remote_turn: &mut Option<RemoteTurnContext>,
+    telemetry: Option<Arc<Telemetry>>,
+    started: &mut Option<Instant>,
+    parent_pump: &mut ParentEventPump,
+    child_tracker: &mut Option<BoundChildTracker>,
+    child_state: &mut Option<ChatState>,
+    watched_child: &mut Option<String>,
+    parent_done_pending: &mut bool,
+    finish_pending: &mut bool,
+    controls: &mut TurnControl,
+    agent_options: &mut AgentOptions,
+    cleaner: &mut TerminalText,
+    assistant_started: &mut bool,
+    surface: &mut Surface,
+    out: &mut impl Write,
+) -> io::Result<bool> {
+    let page = match owned_history_all(api.as_ref(), &target) {
+        Ok(page) => page,
+        Err(error) => {
+            surface.error(out, &error.to_string())?;
+            return Ok(false);
+        }
+    };
+    let running = running_output(&page).map_err(failure)?;
+    if let Some(remote) = remote.as_mut()
+        && remote.bound_chat_session_id.as_deref() != Some(target.as_str())
+        && remote.bind_chat(&target).is_err()
+    {
+        surface.error(
+            out,
+            "Phone control could not be moved to this conversation; the current chat stays selected.",
+        )?;
+        return Ok(false);
+    }
+    let title = clean(&page.chat.title);
+    if let Some(model_id) = page.chat.model_id.as_ref() {
+        agent_options.model_id = Some(model_id.clone());
+    }
+
+    surface.text(out, &format!("\n── Resuming: {title} ──\n"))?;
+    render_history(&page, surface, out)?;
+    surface.reset_conversation_state();
+
+    *chat = Some(target.clone());
+    *state = ChatState {
+        chat_id: Some(target.clone()),
+        output_id: running.clone(),
+        awaiting_replay_boundary: running.is_some(),
+        ..Default::default()
+    };
+    *receiver = None;
+    *child_tracker = None;
+    *child_state = None;
+    *watched_child = None;
+    *parent_done_pending = false;
+    *finish_pending = false;
+    controls.cancel_pending = false;
+    controls.stop_requested = false;
+    *parent_pump = ParentEventPump::default();
+    *assistant_started = false;
+    *cleaner = TerminalText::default();
+
+    if let Some(output_id) = running {
+        state.workspace_context_required = true;
+        match prepare_workspace_context_for_turn(api.as_ref()) {
+            Ok(prepared) => {
+                state.workspace_root = Some(prepared.root);
+                state.workspace_instructions = prepared.instructions;
+                state.workspace_context_file_id = prepared.file_id;
+                state.workspace_context_known = false;
+            }
+            Err(error) => {
+                surface.error(
+                    out,
+                    &format!("Project instructions could not be prepared; tool actions stay paused: {error}"),
+                )?;
+            }
+        }
+        let (sender, receiver_channel) = mpsc::channel();
+        *receiver = Some(receiver_channel);
+        *started = Some(Instant::now());
+        *active_remote_turn = remote_publisher
+            .as_ref()
+            .map(|_| RemoteTurnContext::new(Some(&output_id), None));
+        spawn_reconnect_turn(
+            api,
+            target,
+            output_id,
+            remote_publisher,
+            active_remote_turn.clone(),
+            telemetry,
+            sender,
+        );
+    } else {
+        *started = None;
+        *active_remote_turn = None;
+    }
+    Ok(true)
 }
 
 fn model_summary(api: Option<&dyn ChatApi>, selected: Option<&str>) -> String {
@@ -1343,6 +1685,259 @@ fn select_model(api: Option<&dyn ChatApi>, requested: &str) -> Result<Option<Str
             .any(|model| model["id"].as_str() == Some(requested))
     });
     found.then(|| Some(requested.to_owned())).ok_or_else(|| "That model ID is not in the current Cortex catalog. Run /model to see available IDs; selection was not changed.".to_owned())
+}
+
+fn stats_display_lines(api: Option<&dyn ChatApi>, chat_id: Option<&str>) -> Vec<StatsDisplayLine> {
+    let mut lines = vec![StatsDisplayLine::Text("Cortex server metrics".into())];
+    let Some(api) = api else {
+        lines.push(StatsDisplayLine::Text(
+            "No authenticated Cortex session; metrics unavailable.".into(),
+        ));
+        return lines;
+    };
+    if let Some(chat_id) = chat_id {
+        match api.history(chat_id) {
+            Ok(page) => {
+                let runs = page
+                    .outputs
+                    .iter()
+                    .filter_map(|output| output.run.as_ref())
+                    .collect::<Vec<_>>();
+                if runs.is_empty() {
+                    lines.push(StatsDisplayLine::Text(
+                        "Current conversation · run metrics unreported".into(),
+                    ));
+                } else {
+                    let total_ms = runs.iter().map(|run| run.total_ms).sum::<u64>();
+                    let tokens = runs
+                        .iter()
+                        .filter_map(|run| run.tokens.as_ref())
+                        .collect::<Vec<_>>();
+                    let input = tokens.iter().map(|v| v.input).sum::<u64>();
+                    let output = tokens.iter().map(|v| v.output).sum::<u64>();
+                    let total = tokens.iter().map(|v| v.total).sum::<u64>();
+                    lines.push(StatsDisplayLine::Text(format!(
+                        "Current page · {} {}",
+                        page.outputs.len(),
+                        if page.outputs.len() == 1 {
+                            "output"
+                        } else {
+                            "outputs"
+                        },
+                    )));
+                    lines.push(StatsDisplayLine::Table {
+                        headers: vec!["Metric".into(), "Value".into()],
+                        rows: vec![
+                            vec![
+                                "Timed outputs".into(),
+                                format!("{}/{}", runs.len(), page.outputs.len()),
+                            ],
+                            vec![
+                                "Token coverage".into(),
+                                format!("{}/{} outputs", tokens.len(), page.outputs.len()),
+                            ],
+                            vec!["Total time".into(), format!("{total_ms} ms")],
+                            vec![
+                                "Input tokens".into(),
+                                if tokens.is_empty() {
+                                    "unreported".into()
+                                } else {
+                                    input.to_string()
+                                },
+                            ],
+                            vec![
+                                "Output tokens".into(),
+                                if tokens.is_empty() {
+                                    "unreported".into()
+                                } else {
+                                    output.to_string()
+                                },
+                            ],
+                            vec![
+                                "Total tokens".into(),
+                                if tokens.is_empty() {
+                                    "unreported".into()
+                                } else {
+                                    total.to_string()
+                                },
+                            ],
+                        ],
+                    });
+                }
+            }
+            Err(_) => lines.push(StatsDisplayLine::Text(
+                "Current conversation · history metrics unavailable".into(),
+            )),
+        }
+    } else {
+        lines.push(StatsDisplayLine::Text(
+            "Current conversation · no conversation selected".into(),
+        ));
+    }
+    let mut usage_lines = Vec::new();
+    match api.telemetry_data("/telemetry/usage") {
+        Ok(value) => {
+            let data = &value["data"];
+            let window = data["window_hours"]
+                .as_u64()
+                .map(|n| format!("{n} h"))
+                .unwrap_or_else(|| "unreported".into());
+            let input = data["tokens"]["input"].as_u64();
+            let output = data["tokens"]["output"].as_u64();
+            let total = data["tokens"]["total"].as_u64();
+            usage_lines.push(StatsDisplayLine::Text(format!("Usage · rolling {window}")));
+            usage_lines.push(StatsDisplayLine::Table {
+                headers: vec!["Metric".into(), "Tokens".into()],
+                rows: vec![
+                    vec![
+                        "Input".into(),
+                        input.map_or("unreported".into(), |n| n.to_string()),
+                    ],
+                    vec![
+                        "Output".into(),
+                        output.map_or("unreported".into(), |n| n.to_string()),
+                    ],
+                    vec![
+                        "Total".into(),
+                        total.map_or("unreported".into(), |n| n.to_string()),
+                    ],
+                ],
+            });
+            if let Some(total) = total.filter(|n| *n > 0) {
+                if let Some(input) = input {
+                    usage_lines.push(StatsDisplayLine::Bar {
+                        label: "Input share".into(),
+                        value: format!("{input} / {total}"),
+                        current: input,
+                        total,
+                        color: StatsBarColor::Input,
+                    });
+                }
+                if let Some(output) = output {
+                    usage_lines.push(StatsDisplayLine::Bar {
+                        label: "Output share".into(),
+                        value: format!("{output} / {total}"),
+                        current: output,
+                        total,
+                        color: StatsBarColor::Output,
+                    });
+                }
+            }
+        }
+        Err(_) => usage_lines.push(StatsDisplayLine::Text(
+            "Usage · unreported (endpoint unavailable)".into(),
+        )),
+    }
+    match api.telemetry_data("/telemetry/stats") {
+        Ok(value)
+            if value["data"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty()) =>
+        {
+            let all_rows = value["data"].as_array().expect("guard checked array");
+            let total_rows = all_rows.len();
+            let rows: Vec<Vec<String>> = all_rows
+                .iter()
+                .take(6)
+                .map(|row| {
+                    let kind = &row["kind"];
+                    let field = |name: &str| {
+                        row[name]
+                            .as_f64()
+                            .map(|n| format!("{n:.1}"))
+                            .unwrap_or_else(|| "unreported".into())
+                    };
+                    vec![
+                        format!(
+                            "{} / thinking {}",
+                            kind["web_mode"].as_str().unwrap_or("unreported"),
+                            kind["thinking"].as_bool().map_or("unreported", |b| if b {
+                                "on"
+                            } else {
+                                "off"
+                            })
+                        ),
+                        row["total_runs"]
+                            .as_u64()
+                            .map_or("unreported".into(), |n| n.to_string()),
+                        row["avg_latency_ms"]
+                            .as_f64()
+                            .map_or("unreported".into(), |n| format!("{n:.0} ms")),
+                        field("avg_input_tokens"),
+                        field("avg_output_tokens"),
+                        row["success_rate"]
+                            .as_f64()
+                            .map_or("unreported".into(), |n| format!("{:.0}%", n * 100.0)),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            lines.push(StatsDisplayLine::Text(format!(
+                "Runs · showing {} of {total_rows} aggregate groups",
+                rows.len()
+            )));
+            lines.push(StatsDisplayLine::Table {
+                headers: vec![
+                    "Mode".into(),
+                    "Runs".into(),
+                    "Avg time".into(),
+                    "Avg in tok".into(),
+                    "Avg out tok".into(),
+                    "Success".into(),
+                ],
+                rows,
+            });
+        }
+        Ok(_) => lines.push(StatsDisplayLine::Text(
+            "Run aggregates · unreported (no rows)".into(),
+        )),
+        Err(_) => lines.push(StatsDisplayLine::Text(
+            "Run aggregates · unreported (endpoint unavailable)".into(),
+        )),
+    }
+    match api.telemetry_data("/telemetry/timing") {
+        Ok(value)
+            if value["data"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty()) =>
+        {
+            let all_rows = value["data"].as_array().expect("guard checked array");
+            let total_rows = all_rows.len();
+            let rows: Vec<Vec<String>> = all_rows
+                .iter()
+                .take(6)
+                .map(|row| {
+                    vec![
+                        format!(
+                            "{} / thinking {}",
+                            row["kind"]["web_mode"].as_str().unwrap_or("unreported"),
+                            row["kind"]["thinking"]
+                                .as_bool()
+                                .map_or("unreported", |b| if b { "on" } else { "off" })
+                        ),
+                        row["expected_ms"]
+                            .as_u64()
+                            .map_or("unreported".into(), |n| format!("{n} ms")),
+                    ]
+                })
+                .collect();
+            lines.push(StatsDisplayLine::Text(format!(
+                "Expected timing · showing {} of {total_rows} groups",
+                rows.len()
+            )));
+            lines.push(StatsDisplayLine::Table {
+                headers: vec!["Mode".into(), "Expected".into()],
+                rows,
+            });
+        }
+        Ok(_) => lines.push(StatsDisplayLine::Text(
+            "Expected timing · unreported (no rows)".into(),
+        )),
+        Err(_) => lines.push(StatsDisplayLine::Text(
+            "Expected timing · unreported (endpoint unavailable)".into(),
+        )),
+    }
+    lines.extend(usage_lines);
+    lines
 }
 
 fn stats_summary(api: Option<&dyn ChatApi>, chat_id: Option<&str>) -> String {
@@ -1502,9 +2097,10 @@ fn execute_slash(
     thinking_visible: &mut bool,
     agent_options: &mut AgentOptions,
     chat_id: Option<&str>,
+    resume_choices: &mut Vec<crate::domain::models::chat::ChatSummary>,
     surface: &mut Surface,
     out: &mut impl Write,
-) -> io::Result<bool> {
+) -> io::Result<SlashAction> {
     if remote_request && !slash::remote_safe(input) {
         let message = "That command is available only in the local terminal.";
         surface.error(out, message)?;
@@ -1514,16 +2110,81 @@ fn execute_slash(
                 command_result_payload(prompt, "unsupported", message),
             );
         }
-        return Ok(false);
+        return Ok(SlashAction::Continue);
     }
+    let command = match command {
+        SlashCommand::Resume(None) => {
+            if remote_request {
+                let message = "Use /resume <UUID> with a saved CLI chat selected in Android.";
+                surface.error(out, message)?;
+                if let (Some(publisher), Some(prompt)) = (publisher.as_ref(), remote_prompt) {
+                    publisher.publish(
+                        RemoteEventKind::Progress,
+                        command_result_payload(prompt, "unsupported", message),
+                    );
+                }
+                return Ok(SlashAction::Continue);
+            }
+            return show_resume_choices(command_api, resume_choices, surface, out);
+        }
+        SlashCommand::Resume(Some(selector)) => {
+            if remote_request {
+                let target = match command_api.map(sorted_cli_chats) {
+                    Some(Ok(chats)) => remote_resume_target(selector.trim(), &chats),
+                    Some(Err(_)) | None => Err(
+                        "CLI conversation history is unavailable; no conversation was switched.",
+                    ),
+                };
+                return match target {
+                    Ok(id) => Ok(SlashAction::Resume(id)),
+                    Err(message) => {
+                        surface.error(out, message)?;
+                        if let (Some(publisher), Some(prompt)) = (publisher.as_ref(), remote_prompt)
+                        {
+                            publisher.publish(
+                                RemoteEventKind::Progress,
+                                command_result_payload(prompt, "failed", message),
+                            );
+                        }
+                        Ok(SlashAction::Continue)
+                    }
+                };
+            }
+            if !valid_id(&selector)
+                && resume_choices.is_empty()
+                && let Some(api) = command_api
+            {
+                match sorted_cli_chats(api) {
+                    Ok(chats) => {
+                        *resume_choices = chats.into_iter().take(12).collect();
+                    }
+                    Err(_) => {
+                        surface
+                            .error(out, "Cortex conversation history is unavailable right now.")?;
+                        return Ok(SlashAction::Continue);
+                    }
+                }
+            }
+            match resume_target(&selector, resume_choices) {
+                Ok(id) => return Ok(SlashAction::Resume(id)),
+                Err(message) => {
+                    surface.error(out, message)?;
+                    return Ok(SlashAction::Continue);
+                }
+            }
+        }
+        command => command,
+    };
+    let local_stats = matches!(&command, SlashCommand::Stats) && !remote_request;
+    let stats_lines = local_stats.then(|| stats_display_lines(command_api, chat_id));
     let (message, result_status) =
         match command {
             SlashCommand::Help if remote_request => (
-                "Commands: /help, /status, /stats, /model, /web on|off|fast|medium|deep, /memory on|off, /topic, /thinking on|off, /rc on".to_owned(),
+                "Commands: /help, /status, /stats, /resume <UUID>, /model, /web on|off|fast|medium|deep, /memory on|off, /topic, /thinking on|off, /rc on".to_owned(),
                 "completed",
             ),
             SlashCommand::Help => (
-                "Commands: /help, /status, /stats, /model [id], /web on|off|fast|medium|deep, /memory on|off, /topic [text|clear], /thinking on|off, /rc on, /quit".to_owned(),
+                "Commands: /help, /status, /stats, /resume, /resume <number|UUID>, /model [id], /web on|off|fast|medium|deep, /memory on|off, /topic [text|clear], /thinking on|off, /rc on, /quit".to_owned(),
                 "completed",
             ),
             SlashCommand::Status => (
@@ -1536,7 +2197,8 @@ fn execute_slash(
                     if remote.is_some() { "enabled" } else { "disabled" }),
                 "completed",
             ),
-            SlashCommand::Stats => (stats_summary(command_api, chat_id), "completed"),
+            SlashCommand::Stats if remote_request => (stats_summary(command_api, chat_id), "completed"),
+            SlashCommand::Stats => ("Statistics displayed.".to_owned(), "completed"),
             SlashCommand::Models => (model_summary(command_api, agent_options.model_id.as_deref()), "completed"),
             SlashCommand::SelectModel(id) => match select_model(command_api, &id) {
                 Ok(selected) => {
@@ -1587,12 +2249,16 @@ fn execute_slash(
                     ("Phone control is already enabled.".to_owned(), "completed")
                 } else if let Some(api) = remote_api {
                     match RemoteSessionGuard::register(api.clone()) {
-                    Ok(session) => {
-                        let next_publisher = session.publisher.clone();
-                        publish_command_catalog(&next_publisher);
-                        *publisher = Some(next_publisher);
-                        *remote = Some(session);
-                        ("Phone control is enabled for this session.".to_owned(), "completed")
+                    Ok(mut session) => {
+                        if chat_id.is_some_and(|chat_id| session.bind_chat(chat_id).is_err()) {
+                            ("Phone control could not be bound to this conversation; it remains disabled.".to_owned(), "failed")
+                        } else {
+                            let next_publisher = session.publisher.clone();
+                            publish_command_catalog(&next_publisher);
+                            *publisher = Some(next_publisher);
+                            *remote = Some(session);
+                            ("Phone control is enabled for this session.".to_owned(), "completed")
+                        }
                     }
                     Err(_) => {
                         ("Phone control could not be enabled; check the connection and try again."
@@ -1613,17 +2279,22 @@ fn execute_slash(
             ),
             SlashCommand::Quit => {
                 surface.text(out, "\nEnding this CLI session.\n")?;
-                return Ok(true);
+                return Ok(SlashAction::Quit);
             }
+            SlashCommand::Resume(_) => unreachable!("resume handled before command dispatch"),
         };
-    surface.text(out, &format!("\n{message}\n"))?;
+    if let Some(lines) = stats_lines.as_deref() {
+        surface.stats(out, lines)?;
+    } else {
+        surface.text(out, &format!("\n{message}\n"))?;
+    }
     if remote_request && let (Some(publisher), Some(prompt)) = (publisher.as_ref(), remote_prompt) {
         publisher.publish(
             RemoteEventKind::Progress,
             command_result_payload(prompt, result_status, &message),
         );
     }
-    Ok(false)
+    Ok(SlashAction::Continue)
 }
 
 impl Drop for RemoteSessionGuard {
@@ -1715,8 +2386,23 @@ fn publish_chat_event(
                 "stage": event.data["stage"],
                 "status": event.data["status"]
             });
-            if let Some(expected) = event.data.get("expected_ms") {
-                progress["expected_ms"] = expected.clone();
+            for key in [
+                "expected_ms",
+                "notice_number",
+                "error_number",
+                "time_ms",
+                "session_id",
+                "output_id",
+            ] {
+                if let Some(value) = event.data.get(key) {
+                    progress[key] = value.clone();
+                }
+            }
+            if event.data["stage"] == "accept"
+                && event.data["status"] == "started"
+                && let Some(command_id) = context.and_then(RemoteTurnContext::command_id)
+            {
+                progress["command_id"] = json!(command_id);
             }
             publish_turn_event(publisher, RemoteEventKind::Progress, progress, turn_id);
         }
@@ -1780,7 +2466,12 @@ fn follow_remote_turn<G: ChatApi>(
     let mut answer = String::new();
     let result = follow_transport(api, stream, state, |event| {
         let turn_id = context.and_then(|context| context.observe_event(&event));
-        if event.name == "token" && publisher.is_some() {
+        let accept_stage = event.name == "stage"
+            && event.data["stage"] == "accept"
+            && event.data["status"] == "started";
+        let binding_allows_publish =
+            accept_stage || context.is_none_or(RemoteTurnContext::wait_for_binding);
+        if event.name == "token" && publisher.is_some() && binding_allows_publish {
             answer.push_str(event.data["text"].as_str().unwrap_or(""));
             if answer.len() >= 1024 {
                 publish_turn_event(
@@ -1790,7 +2481,7 @@ fn follow_remote_turn<G: ChatApi>(
                     turn_id.as_deref(),
                 );
             }
-        } else {
+        } else if publisher.is_none() || binding_allows_publish {
             if !answer.is_empty() {
                 publish_turn_event(
                     publisher,
@@ -1799,23 +2490,36 @@ fn follow_remote_turn<G: ChatApi>(
                     turn_id.as_deref(),
                 );
             }
-            publish_chat_event(publisher, context, turn_id.as_deref(), &event);
+            // The main loop binds this accepted chat to the current remote
+            // session before it publishes the acceptance receipt.
+            if !accept_stage {
+                publish_chat_event(publisher, context, turn_id.as_deref(), &event);
+            }
         }
-        on_event(event)
+        let sent = on_event(event);
+        if sent.is_err()
+            && let Some(context) = context
+        {
+            context.fail_pending_binding();
+        }
+        sent
     });
+    let binding_allows_publish = context.is_none_or(RemoteTurnContext::wait_for_binding);
     if let Some(context) = context {
         context.set_turn_id(state.output_id.as_deref());
         if let Err(error) = result {
             context.record_failure(error);
-            publish_turn_event(
-                publisher,
-                RemoteEventKind::Progress,
-                json!({"stage":"parent_error","message":error.to_string()}),
-                state.output_id.as_deref(),
-            );
+            if binding_allows_publish {
+                publish_turn_event(
+                    publisher,
+                    RemoteEventKind::Progress,
+                    json!({"stage":"parent_error","message":error.to_string()}),
+                    state.output_id.as_deref(),
+                );
+            }
         }
     }
-    if !answer.is_empty() {
+    if !answer.is_empty() && binding_allows_publish {
         publish_turn_event(
             publisher,
             RemoteEventKind::AnswerPart,
@@ -2223,12 +2927,35 @@ fn confirm_child_terminal(
 }
 
 fn observe_child_lifecycle(tracker: &mut BoundChildTracker, event: &StreamEvent) -> bool {
-    if matches!(event.name.as_str(), "completed" | "failed" | "cancelled") {
+    if matches!(event.name.as_str(), "completed" | "failed" | "cancelled") && !tracker.terminal {
         tracker.terminal = true;
         true
     } else {
         false
     }
+}
+
+fn publish_child_progress(
+    publisher: Option<&RemotePublisher>,
+    parent_output_id: Option<&str>,
+    status: &str,
+) {
+    let (stage, message) = match status {
+        "running" => ("child_running", "A linked child task is running."),
+        "completed" => ("child_complete", "The linked child task completed."),
+        "failed" => ("child_complete", "The linked child task failed."),
+        "cancelled" => ("child_complete", "The linked child task was cancelled."),
+        _ => return,
+    };
+    let Some(parent_output_id) = parent_output_id.filter(|id| valid_id(id)) else {
+        return;
+    };
+    publish_turn_event(
+        publisher,
+        RemoteEventKind::Progress,
+        json!({"stage":stage,"status":status,"message":message}),
+        Some(parent_output_id),
+    );
 }
 
 fn parent_can_finish(parent_done_pending: bool, tracker: Option<&BoundChildTracker>) -> bool {
@@ -3560,7 +4287,7 @@ impl RemoteCommandQueue {
     }
 }
 
-pub fn execute(options: ChatOptions, out: &mut impl Write) -> io::Result<()> {
+pub fn execute(mut options: ChatOptions, out: &mut impl Write) -> io::Result<()> {
     if options.prompt.is_none() && (!io::stdin().is_terminal() || !io::stdout().is_terminal()) {
         return out.write_all(super::formatters::help().as_bytes());
     }
@@ -3590,6 +4317,37 @@ pub fn execute(options: ChatOptions, out: &mut impl Write) -> io::Result<()> {
     }
     let telemetry = telemetry_for(&signed_in);
     let api = Arc::new(CortexClient::new(signed_in).map_err(failure)?);
+    if options.resume_selector {
+        let chats = sorted_cli_chats(api.as_ref()).map_err(failure)?;
+        if chats.is_empty() {
+            writeln!(out, "No saved CLI conversations were found.")?;
+            return Ok(());
+        }
+        let shown = chats.iter().take(12).cloned().collect::<Vec<_>>();
+        writeln!(out, "Saved CLI conversations:")?;
+        for (index, chat) in shown.iter().enumerate() {
+            writeln!(
+                out,
+                "  {:>2}. {}  ·  {}  ·  {}",
+                index + 1,
+                clean(&chat.title),
+                clean(&chat.updated_at),
+                chat.session_id
+            )?;
+        }
+        write!(out, "Choose a number or UUID (Enter cancels): ")?;
+        out.flush()?;
+        let mut selection = String::new();
+        io::stdin().read_line(&mut selection)?;
+        let selection = selection.trim();
+        if selection.is_empty() {
+            writeln!(out, "Resume canceled.")?;
+            return Ok(());
+        }
+        let target = resume_target(selection, &shown).map_err(failure)?;
+        options.resume_selector = false;
+        options.conversation = Some(target);
+    }
     let chat = if options.continue_latest {
         latest_chat(api.as_ref()).map_err(failure)?
     } else {
@@ -3597,7 +4355,7 @@ pub fn execute(options: ChatOptions, out: &mut impl Write) -> io::Result<()> {
     };
     let history = chat
         .as_deref()
-        .map(|id| owned_history(api.as_ref(), id))
+        .map(|id| owned_history_all(api.as_ref(), id))
         .transpose()
         .map_err(failure)?;
     if options.continue_latest && chat.is_none() {
@@ -3749,7 +4507,7 @@ fn interactive<G: ChatApi + 'static>(
     let mut remote = if runtime.remote_at_start {
         remote_api
             .clone()
-            .map(|remote_api| RemoteSessionGuard::start(remote_api, out))
+            .map(|remote_api| RemoteSessionGuard::start(remote_api, chat.as_deref(), out))
             .transpose()?
     } else {
         None
@@ -3777,18 +4535,7 @@ fn interactive<G: ChatApi + 'static>(
         .map_err(failure)?
         .flatten();
     if let Some(page) = history {
-        for input in page.inputs.iter().rev() {
-            surface.begin_user_turn(out)?;
-            surface.text(out, &format!("{}\n", clean(&input.text)))?;
-            for output in page
-                .outputs
-                .iter()
-                .filter(|o| o.input_id == input.input_id && o.status != "running")
-            {
-                surface.begin_assistant_turn(out)?;
-                surface.assistant_text(out, &format!("{}\n", clean(&output.text)))?;
-            }
-        }
+        render_history(&page, &mut surface, out)?;
     }
     let mut state = ChatState {
         chat_id: chat.clone(),
@@ -3817,9 +4564,10 @@ fn interactive<G: ChatApi + 'static>(
     }
     let mut active_remote_turn = remote_publisher
         .as_ref()
-        .map(|_| RemoteTurnContext::new(running.as_deref()));
+        .map(|_| RemoteTurnContext::new(running.as_deref(), None));
     let mut editor = Editor::default();
     let mut command_selection = slash::Selection::default();
+    let mut resume_choices = Vec::new();
     let mut thinking_visible = true;
     let mut context_uploaded = context.text.is_empty();
     let mut pending_context_files: Option<Vec<String>> = None;
@@ -4001,6 +4749,16 @@ fn interactive<G: ChatApi + 'static>(
                         workspace_context_known: state.workspace_context_known,
                         ..Default::default()
                     });
+                    if child_tracker
+                        .as_ref()
+                        .is_some_and(|tracker| !tracker.terminal)
+                    {
+                        publish_child_progress(
+                            remote.as_ref().map(|session| &session.publisher),
+                            state.output_id.as_deref(),
+                            "running",
+                        );
+                    }
                 }
                 BoundChildMessage::Output(event) => {
                     if let Some(child_state) = child_state.as_mut()
@@ -4102,20 +4860,41 @@ fn interactive<G: ChatApi + 'static>(
                         }
                         "completed" => {
                             surface.text(out, "\nChild task completed.\n")?;
-                            if let Some(tracker) = child_tracker.as_mut() {
-                                observe_child_lifecycle(tracker, &event);
+                            if child_tracker
+                                .as_mut()
+                                .is_some_and(|tracker| observe_child_lifecycle(tracker, &event))
+                            {
+                                publish_child_progress(
+                                    remote.as_ref().map(|session| &session.publisher),
+                                    state.output_id.as_deref(),
+                                    "completed",
+                                );
                             }
                         }
                         "failed" => {
                             surface.error(out, "Child task failed.")?;
-                            if let Some(tracker) = child_tracker.as_mut() {
-                                observe_child_lifecycle(tracker, &event);
+                            if child_tracker
+                                .as_mut()
+                                .is_some_and(|tracker| observe_child_lifecycle(tracker, &event))
+                            {
+                                publish_child_progress(
+                                    remote.as_ref().map(|session| &session.publisher),
+                                    state.output_id.as_deref(),
+                                    "failed",
+                                );
                             }
                         }
                         "cancelled" => {
                             surface.text(out, "\nChild stopped after confirmed cancellation.\n")?;
-                            if let Some(tracker) = child_tracker.as_mut() {
-                                observe_child_lifecycle(tracker, &event);
+                            if child_tracker
+                                .as_mut()
+                                .is_some_and(|tracker| observe_child_lifecycle(tracker, &event))
+                            {
+                                publish_child_progress(
+                                    remote.as_ref().map(|session| &session.publisher),
+                                    state.output_id.as_deref(),
+                                    "cancelled",
+                                );
                             }
                         }
                         _ => {}
@@ -4123,8 +4902,15 @@ fn interactive<G: ChatApi + 'static>(
                     dirty = true;
                 }
                 BoundChildMessage::ConfirmedTerminal(status) => {
-                    if let Some(tracker) = child_tracker.as_mut() {
+                    if let Some(tracker) = child_tracker.as_mut()
+                        && !tracker.terminal
+                    {
                         tracker.terminal = true;
+                        publish_child_progress(
+                            remote.as_ref().map(|session| &session.publisher),
+                            state.output_id.as_deref(),
+                            &status,
+                        );
                     }
                     surface.text(
                         out,
@@ -4230,6 +5016,47 @@ fn interactive<G: ChatApi + 'static>(
                 };
                 match result {
                     Ok(event) => {
+                        let is_accept = event.name == "stage"
+                            && event.data["stage"] == "accept"
+                            && event.data["status"] == "started";
+                        let accepted_id = active_remote_turn
+                            .as_ref()
+                            .and_then(|context| context.accepted_chat_for(&event));
+                        let bound = if is_accept {
+                            match (remote.as_mut(), accepted_id.as_deref()) {
+                                (Some(remote), Some(id)) => {
+                                    (remote.bound_chat_session_id.as_deref() == Some(id)
+                                        || remote.bind_chat(id).is_ok())
+                                        && remote.bound_chat_session_id.as_deref() == Some(id)
+                                }
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        };
+                        if is_accept {
+                            if let Some(context) = active_remote_turn.as_ref() {
+                                context.resolve_binding(bound);
+                            }
+                            if bound {
+                                if let Some(remote) = remote.as_ref() {
+                                    publish_chat_event(
+                                        Some(&remote.publisher),
+                                        active_remote_turn.as_ref(),
+                                        active_remote_turn
+                                            .as_ref()
+                                            .and_then(RemoteTurnContext::turn_id)
+                                            .as_deref(),
+                                        &event,
+                                    );
+                                }
+                            } else if accepted_id.is_some() {
+                                surface.error(
+                                    out,
+                                    "The CLI conversation could not be linked to phone history. The terminal chat can continue, but remote transcript sync is unavailable.",
+                                )?;
+                            }
+                        }
                         match apply_chat_event(
                             &mut state,
                             &event,
@@ -4494,7 +5321,27 @@ fn interactive<G: ChatApi + 'static>(
                 surface.text(out, &format!("{}\n", clean(&prompt.text)))?;
                 match prompt_intent {
                     slash::InputIntent::Command(command) => {
-                        let should_quit = execute_slash(
+                        if matches!(command, SlashCommand::Resume(_))
+                            && (active_remote_turn.is_some()
+                                || child_tracker
+                                    .as_ref()
+                                    .is_some_and(|tracker| !tracker.terminal)
+                                || state.pending_action.is_some()
+                                || state.pending_delegation.is_some()
+                                || action_worker.thread.is_some()
+                                || action_worker.result.is_some())
+                        {
+                            let message = "Finish the active turn, child task, and approval before resuming another conversation.";
+                            surface.error(out, message)?;
+                            if let Some(publisher) = remote_publisher.as_ref() {
+                                publisher.publish(
+                                    RemoteEventKind::Progress,
+                                    command_result_payload(&prompt, "failed", message),
+                                );
+                            }
+                            continue;
+                        }
+                        let action = execute_slash(
                             command,
                             &prompt.text,
                             true,
@@ -4506,12 +5353,57 @@ fn interactive<G: ChatApi + 'static>(
                             &mut thinking_visible,
                             &mut agent_options,
                             chat.as_deref(),
+                            &mut resume_choices,
                             &mut surface,
                             out,
                         )?;
-                        if should_quit {
-                            surface.clear(out)?;
-                            return surface.text(out, "\n");
+                        match action {
+                            SlashAction::Quit => {
+                                surface.clear(out)?;
+                                return surface.text(out, "\n");
+                            }
+                            SlashAction::Resume(target) => {
+                                let switched = switch_to_conversation(
+                                    target,
+                                    api.clone(),
+                                    &mut remote,
+                                    remote_publisher.clone(),
+                                    &mut chat,
+                                    &mut state,
+                                    &mut receiver,
+                                    &mut active_remote_turn,
+                                    telemetry.clone(),
+                                    &mut started,
+                                    &mut parent_pump,
+                                    &mut child_tracker,
+                                    &mut child_state,
+                                    &mut watched_child,
+                                    &mut parent_done_pending,
+                                    &mut finish_pending,
+                                    &mut controls,
+                                    &mut agent_options,
+                                    &mut cleaner,
+                                    &mut assistant_started,
+                                    &mut surface,
+                                    out,
+                                )?;
+                                if let Some(publisher) = remote_publisher.as_ref() {
+                                    let message = if switched {
+                                        "Conversation resumed on CLI."
+                                    } else {
+                                        "Conversation could not be resumed; the current selection was kept."
+                                    };
+                                    publisher.publish(
+                                        RemoteEventKind::Progress,
+                                        command_result_payload(
+                                            &prompt,
+                                            if switched { "completed" } else { "failed" },
+                                            message,
+                                        ),
+                                    );
+                                }
+                            }
+                            SlashAction::Continue => {}
                         }
                     }
                     slash::InputIntent::UnknownCommand | slash::InputIntent::Prompt => {
@@ -4536,7 +5428,7 @@ fn interactive<G: ChatApi + 'static>(
             };
             active_remote_turn = remote_publisher
                 .as_ref()
-                .map(|_| RemoteTurnContext::new(None));
+                .map(|_| RemoteTurnContext::new(None, Some(prompt.command_id)));
             cleaner = TerminalText::default();
             started = Some(Instant::now());
             let prepared_context = match prepare_workspace_context_for_turn(api.as_ref()) {
@@ -4871,7 +5763,28 @@ fn interactive<G: ChatApi + 'static>(
                             slash::InputIntent::Command(command) => {
                                 editor.take();
                                 command_selection.update(&editor.text);
-                                let should_quit = execute_slash(
+                                if matches!(&command, SlashCommand::Resume(_))
+                                    && (state.pending_action.is_some()
+                                        || state.pending_delegation.is_some()
+                                        || child_state.as_ref().is_some_and(|child| {
+                                            child.pending_action.is_some()
+                                                || child.pending_delegation.is_some()
+                                        })
+                                        || child_tracker
+                                            .as_ref()
+                                            .is_some_and(|tracker| !tracker.terminal)
+                                        || action_worker.thread.is_some()
+                                        || action_worker.result.is_some()
+                                        || !remote_commands.prompts.is_empty()
+                                        || !remote_commands.pending.is_empty())
+                                {
+                                    surface.error(
+                                        out,
+                                        "Finish the active turn, approval, and queued phone requests before switching conversations.",
+                                    )?;
+                                    continue;
+                                }
+                                let action = execute_slash(
                                     command,
                                     &text,
                                     false,
@@ -4883,12 +5796,45 @@ fn interactive<G: ChatApi + 'static>(
                                     &mut thinking_visible,
                                     &mut agent_options,
                                     chat.as_deref(),
+                                    &mut resume_choices,
                                     &mut surface,
                                     out,
                                 )?;
-                                if should_quit {
-                                    surface.clear(out)?;
-                                    return surface.text(out, "\n");
+                                match action {
+                                    SlashAction::Quit => {
+                                        surface.clear(out)?;
+                                        return surface.text(out, "\n");
+                                    }
+                                    SlashAction::Resume(target) => {
+                                        resume_choices.clear();
+                                        pending_context_files = None;
+                                        context_uploaded = context.text.is_empty();
+                                        switch_to_conversation(
+                                            target,
+                                            api.clone(),
+                                            &mut remote,
+                                            remote_publisher.clone(),
+                                            &mut chat,
+                                            &mut state,
+                                            &mut receiver,
+                                            &mut active_remote_turn,
+                                            telemetry.clone(),
+                                            &mut started,
+                                            &mut parent_pump,
+                                            &mut child_tracker,
+                                            &mut child_state,
+                                            &mut watched_child,
+                                            &mut parent_done_pending,
+                                            &mut finish_pending,
+                                            &mut controls,
+                                            &mut agent_options,
+                                            &mut cleaner,
+                                            &mut assistant_started,
+                                            &mut surface,
+                                            out,
+                                        )?;
+                                    }
+                                    SlashAction::Continue => {}
                                 }
                                 dirty = true;
                                 continue;
@@ -4920,7 +5866,7 @@ fn interactive<G: ChatApi + 'static>(
                         };
                         active_remote_turn = remote_publisher
                             .as_ref()
-                            .map(|_| RemoteTurnContext::new(None));
+                            .map(|_| RemoteTurnContext::new(None, None));
                         let prepared_context = match prepare_workspace_context_for_turn(
                             api.as_ref(),
                         ) {
@@ -5037,6 +5983,151 @@ mod tests {
     }
 
     #[test]
+    fn accepted_phone_prompt_keeps_its_command_id_on_its_exact_output_turn() {
+        let (sender, receiver) = mpsc::sync_channel(8);
+        let publisher = RemotePublisher {
+            sender,
+            failed: Arc::new(AtomicBool::new(false)),
+        };
+        let make_prompt = |id| RemoteEvent {
+            id,
+            kind: RemoteEventKind::Prompt,
+            payload: json!({"prompt":"same text","file_ids":[]}),
+            created_at_ms: id,
+        };
+        let first = queued_remote_prompt(&make_prompt(41)).unwrap();
+        let second = queued_remote_prompt(&make_prompt(42)).unwrap();
+        let context = RemoteTurnContext::new(None, Some(second.command_id));
+        let accepted = StreamEvent {
+            id: None,
+            name: "stage".into(),
+            message: "accepted".into(),
+            data: json!({
+                "stage":"accept",
+                "status":"started",
+                "session_id":"10000000-0000-4000-8000-000000000001",
+                "output_id":"20000000-0000-4000-8000-000000000002"
+            }),
+        };
+        let turn_id = context.observe_event(&accepted);
+        assert_eq!(
+            turn_id.as_deref(),
+            Some("20000000-0000-4000-8000-000000000002")
+        );
+        assert_eq!(
+            context.accepted_chat_for(&accepted).as_deref(),
+            Some("10000000-0000-4000-8000-000000000001")
+        );
+        publish_chat_event(
+            Some(&publisher),
+            Some(&context),
+            turn_id.as_deref(),
+            &accepted,
+        );
+        let PublishMessage::Event(RemoteEventKind::Progress, payload) =
+            receiver.try_recv().unwrap()
+        else {
+            panic!("acceptance is published as progress");
+        };
+        assert_eq!(payload["stage"], "accept");
+        assert_eq!(payload["command_id"], second.command_id);
+        assert_eq!(payload["turn_id"], turn_id.unwrap());
+        assert_ne!(first.command_id, second.command_id);
+
+        let local = RemoteTurnContext::new(None, None);
+        let mut local_accept = accepted;
+        local_accept.data["output_id"] = json!("70000000-0000-4000-8000-000000000007");
+        let local_turn = local.observe_event(&local_accept);
+        publish_chat_event(
+            Some(&publisher),
+            Some(&local),
+            local_turn.as_deref(),
+            &local_accept,
+        );
+        let PublishMessage::Event(RemoteEventKind::Progress, local_payload) =
+            receiver.try_recv().unwrap()
+        else {
+            panic!("local acceptance is published as progress");
+        };
+        assert!(local_payload.get("command_id").is_none());
+    }
+
+    #[test]
+    fn remote_acceptance_binding_gates_following_publication_until_cas_resolves() {
+        let context = RemoteTurnContext::new(None, Some(17));
+        let accepted = StreamEvent {
+            id: None,
+            name: "stage".into(),
+            message: "accepted".into(),
+            data: json!({
+                "stage":"accept",
+                "status":"started",
+                "session_id":"10000000-0000-4000-8000-000000000001",
+                "output_id":"10000000-0000-4000-8000-000000000002"
+            }),
+        };
+        context.observe_event(&accepted);
+        let waiting = context.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || sender.send(waiting.wait_for_binding()).unwrap());
+        assert!(receiver.try_recv().is_err());
+        context.resolve_binding(true);
+        assert!(receiver.recv_timeout(Duration::from_secs(1)).unwrap());
+        thread.join().unwrap();
+
+        let failed = RemoteTurnContext::new(None, Some(18));
+        failed.observe_event(&accepted);
+        failed.resolve_binding(false);
+        assert!(!failed.wait_for_binding());
+    }
+
+    #[test]
+    fn child_progress_uses_parent_output_and_terminal_confirmation_is_deduplicated() {
+        let (sender, receiver) = mpsc::sync_channel(8);
+        let publisher = RemotePublisher {
+            sender,
+            failed: Arc::new(AtomicBool::new(false)),
+        };
+        let parent_output = "20000000-0000-4000-8000-000000000002";
+        let (_tx, child_messages) = mpsc::channel();
+        let mut tracker = BoundChildTracker {
+            receiver: child_messages,
+            stop: Arc::new(AtomicBool::new(false)),
+            terminal: false,
+        };
+
+        publish_child_progress(Some(&publisher), Some(parent_output), "running");
+        let PublishMessage::Event(RemoteEventKind::Progress, running) =
+            receiver.try_recv().unwrap()
+        else {
+            panic!("bound child start should be progress");
+        };
+        assert_eq!(running["stage"], "child_running");
+        assert_eq!(running["status"], "running");
+        assert_eq!(running["turn_id"], parent_output);
+
+        let completed = StreamEvent {
+            id: None,
+            name: "completed".into(),
+            message: "completed".into(),
+            data: json!({}),
+        };
+        assert!(observe_child_lifecycle(&mut tracker, &completed));
+        publish_child_progress(Some(&publisher), Some(parent_output), "completed");
+        assert!(!observe_child_lifecycle(&mut tracker, &completed));
+        assert!(parent_can_finish(true, Some(&tracker)));
+        let PublishMessage::Event(RemoteEventKind::Progress, finished) =
+            receiver.try_recv().unwrap()
+        else {
+            panic!("confirmed child completion should be progress");
+        };
+        assert_eq!(finished["stage"], "child_complete");
+        assert_eq!(finished["status"], "completed");
+        assert_eq!(finished["turn_id"], parent_output);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
     fn slash_stats_and_model_selection_use_real_cortex_contract_values() {
         let fixture = PaletteFixture;
         let stats = stats_summary(Some(&fixture), Some("10000000-0000-4000-8000-000000000001"));
@@ -5044,11 +6135,75 @@ mod tests {
         assert!(stats.contains("history page (1 outputs with timing data): 1240 ms"));
         assert!(stats.contains("input 48, output 16, total 64"));
         assert!(stats.contains("4800 ms"));
+        let display =
+            stats_display_lines(Some(&fixture), Some("10000000-0000-4000-8000-000000000001"));
+        assert!(display.iter().any(|line| matches!(line, StatsDisplayLine::Table { headers, .. } if headers.contains(&"Success".into()))));
+        assert!(display.iter().any(|line| matches!(line, StatsDisplayLine::Bar { label, current: 120, total: 155, .. } if label == "Input share")));
+        assert!(display.iter().any(
+            |line| matches!(line, StatsDisplayLine::Text(text) if text.contains("rolling 24 h"))
+        ));
+        assert!(display.iter().any(|line| matches!(line,
+            StatsDisplayLine::Table { headers, rows }
+                if headers.len() == 2
+                    && headers[0] == "Metric"
+                    && headers[1] == "Value"
+                    && rows.iter().any(|row| row.len() == 2
+                        && row[0] == "Token coverage"
+                        && row[1] == "1/1 outputs")
+        )));
+        assert!(
+            display
+                .iter()
+                .rev()
+                .take(2)
+                .all(|line| matches!(line, StatsDisplayLine::Bar { .. }))
+        );
         assert_eq!(
             select_model(Some(&fixture), "cortex-t0").unwrap(),
             Some("cortex-t0".into())
         );
         assert!(select_model(Some(&fixture), "not-in-catalog").is_err());
+    }
+
+    #[test]
+    #[ignore = "interactive stats collector fixture; synthetic Cortex telemetry only"]
+    fn terminal_stats_collector_review_fixture() {
+        use std::io::IsTerminal;
+        assert!(std::io::stdin().is_terminal());
+        let mut out = std::io::stdout().lock();
+        let guard = RawTerminal::enter(&mut out).unwrap();
+        write!(out, "\x1b[2J\x1b[H").unwrap();
+        let (width, height) = crossterm::terminal::size().unwrap();
+        let mut surface = Surface::new(width, height, std::env::var_os("NO_COLOR").is_none());
+        let lines = stats_display_lines(
+            Some(&PaletteFixture),
+            Some("10000000-0000-4000-8000-000000000001"),
+        );
+        surface.stats(&mut out, &lines).unwrap();
+        let _ = crossterm::event::read().unwrap();
+        drop(guard);
+    }
+
+    #[test]
+    fn phone_resume_requires_an_owner_listed_top_level_cli_chat() {
+        let uuid = "10000000-0000-4000-8000-000000000001";
+        let chats = vec![ChatSummary {
+            session_id: uuid.into(),
+            app_id: "cortex".into(),
+            chat_origin: "cli".into(),
+            title: "Saved CLI chat".into(),
+            updated_at: "2026-12-05T00:00:00Z".into(),
+            model_id: None,
+        }];
+        assert_eq!(remote_resume_target(uuid, &chats), Ok(uuid.into()));
+        assert!(remote_resume_target("not-a-uuid", &chats).is_err());
+        assert!(remote_resume_target("20000000-0000-4000-8000-000000000002", &chats).is_err());
+        let mut foreign = chats.clone();
+        foreign[0].chat_origin = "web".into();
+        assert!(remote_resume_target(uuid, &foreign).is_err());
+        foreign[0].chat_origin = "cli".into();
+        foreign[0].app_id = "annotations".into();
+        assert!(remote_resume_target(uuid, &foreign).is_err());
     }
 
     #[test]
@@ -6576,7 +7731,7 @@ mod tests {
                 "answer for second turn",
             ),
         ] {
-            let context = RemoteTurnContext::new(None);
+            let context = RemoteTurnContext::new(None, None);
             let receipt = StreamEvent {
                 id: Some(1),
                 name: "stage".into(),
@@ -6703,7 +7858,7 @@ mod tests {
             sender: publish_sender,
             failed: Arc::new(AtomicBool::new(false)),
         };
-        let context = RemoteTurnContext::new(Some(OUTPUT));
+        let context = RemoteTurnContext::new(Some(OUTPUT), None);
         let (sender, receiver) = mpsc::channel();
         spawn_reconnect_turn(
             Arc::new(ResumeApi),
@@ -6792,7 +7947,7 @@ mod tests {
             sender: publish_sender,
             failed: Arc::new(AtomicBool::new(false)),
         };
-        let context = RemoteTurnContext::new(None);
+        let context = RemoteTurnContext::new(None, None);
         let mut receiver = Some(begin_turn_with_context(
             Arc::new(SendErrorApi),
             None,
@@ -6888,7 +8043,7 @@ mod tests {
             sender: publish_sender,
             failed: Arc::new(AtomicBool::new(false)),
         };
-        let context = RemoteTurnContext::new(Some(OUTPUT));
+        let context = RemoteTurnContext::new(Some(OUTPUT), None);
         let (sender, receiver) = mpsc::channel();
         spawn_reconnect_turn(
             Arc::new(ReconnectErrorApi),
@@ -7052,7 +8207,7 @@ mod tests {
             sender: publish_sender,
             failed: Arc::new(AtomicBool::new(false)),
         };
-        let context = RemoteTurnContext::new(Some(OUTPUT));
+        let context = RemoteTurnContext::new(Some(OUTPUT), None);
         let (parent_sender, parent_receiver) = mpsc::channel();
         drop(parent_sender);
         let mut receiver = Some(parent_receiver);
@@ -7247,7 +8402,7 @@ mod tests {
             sender: publish_sender,
             failed: Arc::new(AtomicBool::new(false)),
         };
-        let turn_context = RemoteTurnContext::new(None);
+        let turn_context = RemoteTurnContext::new(None, None);
         let mut receiver = Some(begin_turn_with_context(
             api.clone(),
             None,
@@ -7268,7 +8423,17 @@ mod tests {
                     parent_error_received = true;
                     break;
                 }
-                ParentEventPoll::Event(Ok(_)) | ParentEventPoll::Empty => {
+                ParentEventPoll::Event(Ok(event)) => {
+                    if event.name == "stage"
+                        && event.data["stage"] == "accept"
+                        && event.data["status"] == "started"
+                    {
+                        // This focused worker test has no interactive main
+                        // loop; model its successful binding acknowledgement.
+                        turn_context.resolve_binding(true);
+                    }
+                }
+                ParentEventPoll::Empty => {
                     thread::sleep(Duration::from_millis(5));
                 }
                 other => panic!(
@@ -7628,7 +8793,7 @@ mod tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
         assert!(waits.is_empty());
 
-        let unbound_context = RemoteTurnContext::new(None);
+        let unbound_context = RemoteTurnContext::new(None, None);
         unbound_context.record_failure(ChatFailure::Connection);
         let unbound_terminal = unbound_context.take_terminal().unwrap();
         assert!(unbound_terminal.get("turn_id").is_none());
@@ -7888,6 +9053,7 @@ mod tests {
             commands: replay_api.clone(),
             registered: false,
             session_id,
+            bound_chat_session_id: None,
             receiver: command_rx,
             cursor: replay_cursor.clone(),
             listener_online: Arc::new(AtomicBool::new(true)),

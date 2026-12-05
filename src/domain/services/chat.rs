@@ -219,6 +219,18 @@ pub trait ChatApi: Send + Sync {
     }
     fn chats(&self) -> Result<Vec<ChatSummary>, ChatFailure>;
     fn history(&self, id: &str) -> Result<ChatPage, ChatFailure>;
+    fn history_page(
+        &self,
+        id: &str,
+        before: Option<&str>,
+        limit: u32,
+    ) -> Result<ChatPage, ChatFailure> {
+        if before.is_none() && limit == 20 {
+            self.history(id)
+        } else {
+            Err(ChatFailure::InvalidResponse)
+        }
+    }
     fn model_catalog(&self) -> Result<Value, ChatFailure> {
         Err(ChatFailure::SourceUnavailable)
     }
@@ -293,9 +305,92 @@ pub fn latest_chat(api: &impl ChatApi) -> Result<Option<String>, ChatFailure> {
 
 pub fn owned_history(api: &impl ChatApi, id: &str) -> Result<ChatPage, ChatFailure> {
     let page = api.history(id)?;
-    if page.chat.app_id != "cortex" || !page.chat.session_id.eq_ignore_ascii_case(id) {
+    if page.chat.app_id != "cortex"
+        || page.chat.chat_origin != "cli"
+        || !page.chat.session_id.eq_ignore_ascii_case(id)
+    {
         return Err(ChatFailure::InvalidInput);
     }
+    running_output(&page)?;
+    Ok(page)
+}
+
+/// Load every owner-scoped CLI history page, then return one chronological,
+/// ID-deduplicated transcript for the inline terminal renderer.
+pub fn owned_history_all(api: &impl ChatApi, id: &str) -> Result<ChatPage, ChatFailure> {
+    const PAGE_SIZE: u32 = 20;
+    let first = owned_history(api, id)?;
+    let chat = first.chat;
+    let mut inputs = first.inputs;
+    let mut outputs = first.outputs;
+    let mut seen_inputs = inputs
+        .iter()
+        .map(|input| input.input_id.clone())
+        .collect::<std::collections::HashSet<_>>();
+    let mut seen_outputs = outputs
+        .iter()
+        .map(|output| output.output_id.clone())
+        .collect::<std::collections::HashSet<_>>();
+    let mut before = inputs.last().map(|input| input.input_id.clone());
+    let mut seen_cursors = std::collections::HashSet::new();
+
+    while inputs.len() >= PAGE_SIZE as usize {
+        let Some(cursor) = before.take() else { break };
+        if !seen_cursors.insert(cursor.clone()) {
+            return Err(ChatFailure::InvalidResponse);
+        }
+        let page = api.history_page(id, Some(&cursor), PAGE_SIZE)?;
+        if !page.chat.session_id.eq_ignore_ascii_case(id)
+            || page.chat.app_id != "cortex"
+            || page.chat.chat_origin != "cli"
+        {
+            return Err(ChatFailure::InvalidResponse);
+        }
+        let page_len = page.inputs.len();
+        let next_cursor = page.inputs.last().map(|input| input.input_id.clone());
+        for input in page.inputs {
+            if seen_inputs.insert(input.input_id.clone()) {
+                inputs.push(input);
+            }
+        }
+        for output in page.outputs {
+            if seen_outputs.insert(output.output_id.clone()) {
+                outputs.push(output);
+            }
+        }
+        if page_len < PAGE_SIZE as usize || next_cursor.is_none() {
+            break;
+        }
+        if next_cursor.as_ref() == Some(&cursor) {
+            return Err(ChatFailure::InvalidResponse);
+        }
+        if next_cursor
+            .as_ref()
+            .is_some_and(|next| seen_cursors.contains(next))
+        {
+            return Err(ChatFailure::InvalidResponse);
+        }
+        before = next_cursor;
+    }
+
+    // The API returns newest first. Reverse to preserve normal transcript order.
+    inputs.reverse();
+    let order = inputs
+        .iter()
+        .enumerate()
+        .map(|(index, input)| (input.input_id.as_str(), index))
+        .collect::<std::collections::HashMap<_, _>>();
+    outputs.sort_by_key(|output| {
+        order
+            .get(output.input_id.as_str())
+            .copied()
+            .unwrap_or(usize::MAX)
+    });
+    let page = ChatPage {
+        chat,
+        inputs,
+        outputs,
+    };
     running_output(&page)?;
     Ok(page)
 }
