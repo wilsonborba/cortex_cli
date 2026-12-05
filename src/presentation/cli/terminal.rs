@@ -471,6 +471,23 @@ fn terminal_theme() -> Option<ThemeColors> {
     })
 }
 
+fn user_band_style(colour: bool, theme: Option<ThemeColors>) -> Option<(Color, Option<Color>)> {
+    if !colour {
+        return None;
+    }
+    Some(match theme {
+        Some(theme) => (theme.user_turn, None),
+        None => (
+            Color::Rgb {
+                r: 54,
+                g: 54,
+                b: 64,
+            },
+            Some(Color::White),
+        ),
+    })
+}
+
 fn semantic_color(
     theme: Option<ThemeColors>,
     color: fn(ThemeColors) -> Color,
@@ -1537,13 +1554,13 @@ impl Surface {
             }
             if c == '\n' {
                 if self.message_band
-                    && let Some(theme) = terminal_theme()
+                    && let Some((background, foreground)) = user_band_style(true, terminal_theme())
                 {
                     if offset + c.len_utf8() == text.len() {
                         write!(out, "\r\n")?;
                         self.line.clear();
                     } else {
-                        self.begin_user_band_row(out, theme, true)?;
+                        self.begin_user_band_row(out, background, foreground, true)?;
                         self.line.clone_from(&self.message_indent);
                     }
                 } else {
@@ -1560,9 +1577,9 @@ impl Surface {
             next.push(c);
             if next.width() >= self.columns {
                 if self.message_band
-                    && let Some(theme) = terminal_theme()
+                    && let Some((background, foreground)) = user_band_style(true, terminal_theme())
                 {
-                    self.begin_user_band_row(out, theme, true)?;
+                    self.begin_user_band_row(out, background, foreground, true)?;
                     self.line.clone_from(&self.message_indent);
                 } else {
                     write!(out, "\r\n{}", self.message_indent)?;
@@ -1585,7 +1602,7 @@ impl Surface {
     }
 
     pub fn begin_user_turn(&mut self, out: &mut impl Write) -> io::Result<()> {
-        self.begin_turn(out, "›", true, false)
+        self.begin_turn(out, "› You", true, false)
     }
 
     /// Print the durable start of a real local operation before it runs.
@@ -1850,13 +1867,14 @@ impl Surface {
             write!(out, "\r\n")?;
         }
         let theme = if self.colour { terminal_theme() } else { None };
-        if user_band && let Some(theme) = theme {
-            self.begin_user_band_row(out, theme, false)?;
+        let user_style = user_band_style(self.colour && user_band, theme);
+        if let Some((background, foreground)) = user_style {
+            self.begin_user_band_row(out, background, foreground, false)?;
             self.message_band = true;
         } else {
             write!(out, "  ")?;
         }
-        if marker == "›" && self.colour {
+        if marker.starts_with('›') && self.colour {
             if let Some(theme) = theme {
                 queue!(out, SetForegroundColor(theme.prompt))?;
             }
@@ -1870,8 +1888,11 @@ impl Surface {
                 SetForegroundColor(Color::Reset),
                 SetAttribute(Attribute::Reset)
             )?;
-            if user_band && let Some(theme) = theme {
-                queue!(out, SetBackgroundColor(theme.user_turn))?;
+            if let Some((background, foreground)) = user_style {
+                queue!(out, SetBackgroundColor(background))?;
+                if let Some(foreground) = foreground {
+                    queue!(out, SetForegroundColor(foreground))?;
+                }
             }
         }
         self.message_indent = "    ".to_owned();
@@ -1890,7 +1911,8 @@ impl Surface {
     fn begin_user_band_row(
         &self,
         out: &mut impl Write,
-        theme: ThemeColors,
+        background: Color,
+        foreground: Option<Color>,
         new_line: bool,
     ) -> io::Result<()> {
         queue!(out, SetBackgroundColor(Color::Reset))?;
@@ -1899,13 +1921,19 @@ impl Surface {
         }
         queue!(out, MoveToColumn(0))?;
         write!(out, "  ")?;
-        queue!(out, SetBackgroundColor(theme.user_turn))?;
+        queue!(out, SetBackgroundColor(background))?;
+        if let Some(foreground) = foreground {
+            queue!(out, SetForegroundColor(foreground))?;
+        }
         write!(out, "{}", " ".repeat(self.columns.saturating_sub(4)))?;
         queue!(
             out,
             MoveToColumn(if new_line { 4 } else { 2 }),
-            SetBackgroundColor(theme.user_turn)
+            SetBackgroundColor(background)
         )?;
+        if let Some(foreground) = foreground {
+            queue!(out, SetForegroundColor(foreground))?;
+        }
         Ok(())
     }
     pub fn paint(
@@ -2428,6 +2456,38 @@ mod editor_tests {
                     None,
                 )
                 .unwrap();
+        } else if kind == "transcript" {
+            let (_, height) = crossterm::terminal::size().unwrap();
+            surface.begin_user_turn(&mut out).unwrap();
+            surface
+                .text(&mut out, if height <= 8 { "Why?\n" } else { "Why did the renderer group these lines together?\nPlease compare the role and spacing.\n" })
+                .unwrap();
+            surface.begin_assistant_turn(&mut out).unwrap();
+            surface
+                .assistant_text(
+                    &mut out,
+                    if height <= 8 {
+                        "Done.\n"
+                    } else {
+                        "The input has its own labeled band. This answer remains ordinary, unboxed text.\nA second answer line verifies wrapping without changing the role marker.\n"
+                    },
+                )
+                .unwrap();
+            if height > 8 {
+                surface
+                    .paint(
+                        &mut out,
+                        &ChatState {
+                            complete: true,
+                            ..Default::default()
+                        },
+                        false,
+                        None,
+                        Some(&Editor::default()),
+                        None,
+                    )
+                    .unwrap();
+            }
         } else if kind == "compact" {
             surface
                 .text(
@@ -2620,7 +2680,7 @@ mod editor_tests {
         user.text(&mut user_output, "\nCortex\n is literal user content\n")
             .unwrap();
         let user_output = String::from_utf8(user_output).unwrap();
-        assert!(user_output.contains("  ›"));
+        assert!(user_output.contains("› You"));
         assert!(user_output.contains("Cortex"));
         assert_eq!(user_output.matches("  •").count(), 0);
 
@@ -2635,6 +2695,56 @@ mod editor_tests {
         streamed.text(&mut streamed_output, "one\n").unwrap();
         streamed.text(&mut streamed_output, "second").unwrap();
         assert_eq!(streamed_output, whole_output);
+    }
+
+    #[test]
+    fn transcript_role_marker_separates_user_prompt_from_plain_assistant_answer() {
+        for (width, height) in [(24, 5), (42, 8), (100, 30)] {
+            let mut surface = Surface::new(width, height, false);
+            let mut output = Vec::new();
+            surface.begin_user_turn(&mut output).unwrap();
+            surface.text(&mut output, "What changed?\n").unwrap();
+            surface.begin_assistant_turn(&mut output).unwrap();
+            surface
+                .assistant_text(&mut output, "The file was updated.\n")
+                .unwrap();
+            let rendered = String::from_utf8(output).unwrap();
+            let user = rendered
+                .find("› You What changed?")
+                .unwrap_or_else(|| panic!("{width}x{height}: {rendered:?}"));
+            let answer = rendered
+                .find("• The file was")
+                .unwrap_or_else(|| panic!("{width}x{height}: {rendered:?}"));
+            assert!(user < answer, "{width}x{height}: {rendered:?}");
+            assert!(rendered[user..answer].contains("\r\n\r\n"));
+            assert!(!rendered[answer..].contains("› You"));
+        }
+    }
+
+    #[test]
+    fn user_band_fallback_is_contrasting_and_no_color_stays_plain() {
+        let (background, foreground) = user_band_style(true, None).unwrap();
+        assert_eq!(
+            background,
+            Color::Rgb {
+                r: 54,
+                g: 54,
+                b: 64
+            }
+        );
+        assert_eq!(foreground, Some(Color::White));
+        assert_eq!(user_band_style(false, None), None);
+
+        let mut no_color = Surface::new(24, 5, false);
+        let mut output = Vec::new();
+        no_color.begin_user_turn(&mut output).unwrap();
+        no_color.text(&mut output, "Question\n").unwrap();
+        no_color.begin_assistant_turn(&mut output).unwrap();
+        no_color.assistant_text(&mut output, "Answer\n").unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("› You Question"));
+        assert!(output.contains("• Answer"));
+        assert!(!output.contains('\u{1b}'));
     }
 
     #[test]
