@@ -16,11 +16,15 @@ pub enum ChatFailure {
     PartialNoteContextNonInteractive,
     NoteHasNoTypedText,
     RunningOutput,
+    AgentProtocolUnavailable,
+    ExecutionOutcomeUncertain,
 }
 
 impl fmt::Display for ChatFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ExecutionOutcomeUncertain => f.write_str("A previous or unconfirmed executor may own this operation. This CLI will not run it again or report that it did not run. Waiting for its result; Ctrl+C can stop the output."),
+            Self::AgentProtocolUnavailable => f.write_str("This Cortex backend does not support the required agent protocol. No local tools will run; update the backend before retrying."),
             Self::Connection => f.write_str("Cannot contact Cortex. Check your connection."),
             Self::Unauthorized => {
                 f.write_str("Asodya refused this request. Sign in or check your account access.")
