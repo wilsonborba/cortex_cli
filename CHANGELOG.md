@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.2.4
+
+### Features
+- Add slash command palette and thinking toggle
+- Add Cortex session controls
+
+
+### Fixes
+- Correlate remote slash command results
+- Hide command activation without visible choices
+- Bound remote command result events
+
+
+### Maintenance
+- Synchronize CortexCLI 0.2.3 release
+
+
+### Tests
+- Lock command result status contract
+
 ## 0.2.3
 
 ### Features
