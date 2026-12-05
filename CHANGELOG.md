@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.5
+
+### Features
+- Mark submitted prompts separately from assistant answers
+- Keep CLI conversations in CLI-scoped history
+
+### Fixes
+- Ignore remote cancellations for a different active output
+- Retry terminal remote status after transient delivery errors
+
 ## 0.2.4
 
 ### Features

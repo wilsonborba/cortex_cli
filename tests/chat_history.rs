@@ -21,6 +21,7 @@ impl ChatApi for Fixture {
             chat: ChatSummary {
                 session_id: id.into(),
                 app_id: self.app.into(),
+                chat_origin: "cli".into(),
                 title: "fixture".into(),
                 updated_at: "2026-01-01T00:00:00Z".into(),
                 model_id: Some("cortex-t0".into()),
@@ -51,6 +52,7 @@ fn latest_uses_actual_time_not_pin_order_and_excludes_other_apps() {
     let row = |id: &str, app: &str, time: &str| ChatSummary {
         session_id: id.into(),
         app_id: app.into(),
+        chat_origin: "cli".into(),
         title: "fixture".into(),
         updated_at: time.into(),
         model_id: Some("cortex-t0".into()),

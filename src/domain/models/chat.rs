@@ -58,6 +58,8 @@ impl fmt::Display for ChatFailure {
 pub struct ChatSummary {
     pub session_id: String,
     pub app_id: String,
+    #[serde(default)]
+    pub chat_origin: String,
     pub title: String,
     pub updated_at: String,
     #[serde(default)]
