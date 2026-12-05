@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.1
+
+### Features
+- Enable explicitly selected Annotations notes in Cortex chat through the existing temporary-context flow.
+
+### Maintenance
+- Prepare CLI 0.2.1 release metadata.
+
 ## 0.2.0
 
 ### Features
