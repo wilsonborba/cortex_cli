@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.3
+
+- Interactive startup offers to install a new stable CLI release immediately or skip that exact version until the next release. Run `cortex update` to install a skipped release.
+- Native Termux now keeps the device session across CLI restarts and upgrades using Android Keystore.
+
 ## 0.3.2
 
 Compact chat shows one live step and clears it on completion. Ctrl+O toggles session work history. /logs includes connection diagnostics. The footer displays the session and connection, and prompts carry separate source labels. Resume by number, ID or title. View bordered statistics and colored bars in a dismissible panel with named detail groups.

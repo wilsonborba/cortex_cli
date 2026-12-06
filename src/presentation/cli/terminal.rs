@@ -830,7 +830,7 @@ fn active_status(state: &ChatState, elapsed: Option<Duration>, expanded: bool) -
     if elapsed.is_none() || state.complete {
         return Vec::new();
     }
-    let lines = if let Some(action) = state.pending_action.as_ref() {
+    if let Some(action) = state.pending_action.as_ref() {
         let (verb, target) = action_task_description(&action.request);
         let status = match action.receipt.status.as_str() {
             "pending" => "Waiting for approval",
@@ -871,8 +871,7 @@ fn active_status(state: &ChatState, elapsed: Option<Duration>, expanded: bool) -
         vec![line]
     } else {
         Vec::new()
-    };
-    lines
+    }
 }
 
 /// Only the work view owns these lines. Redrawing or closing it never commits

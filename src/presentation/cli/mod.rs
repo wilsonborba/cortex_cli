@@ -12,4 +12,5 @@ mod markdown;
 pub mod providers;
 pub mod slash;
 pub mod terminal;
+mod update;
 pub mod outputs {}

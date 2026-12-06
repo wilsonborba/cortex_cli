@@ -8,6 +8,7 @@ use std::ffi::OsString;
 pub enum Command {
     Help,
     Version,
+    Update,
     Login,
     Logout,
     Provider(ProviderCommand),
@@ -73,6 +74,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, ParseE
         match values[0].as_str() {
             "--help" | "-h" => return Ok(Command::Help),
             "--version" | "-V" => return Ok(Command::Version),
+            "update" => return Ok(Command::Update),
             "login" => return Ok(Command::Login),
             "logout" => return Ok(Command::Logout),
             _ => {}
