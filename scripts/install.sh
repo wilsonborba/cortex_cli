@@ -145,7 +145,7 @@ if [[ -d "$INSTALL_DIR/cortex" ]]; then
   exit 1
 fi
 if ((!DRY_RUN)) && ! can_write_directory "$INSTALL_DIR"; then
-  if ((DEFAULT_INSTALL)) && [[ "$INSTALL_DIR" == /usr/local/bin ]] && command -v sudo >/dev/null 2>&1; then
+  if [[ "$INSTALL_DIR" == /usr/local/bin ]] && command -v sudo >/dev/null 2>&1; then
     ELEVATE=1
   else
     echo "Installation directory is not writable: $INSTALL_DIR" >&2
