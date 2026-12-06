@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1
+
+- Attach local images and documents to the next terminal prompt with `/attach <path>`.
+
 ## 0.3.0
 
 ### Features

@@ -3,6 +3,7 @@
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlashCommand {
     Help,
+    Attach(String),
     Status,
     Stats,
     Models,
@@ -28,6 +29,11 @@ pub struct CommandSuggestion {
 }
 
 pub const COMMANDS: &[CommandSuggestion] = &[
+    CommandSuggestion {
+        command: "/attach",
+        description: "attach a local image or document by path to the next prompt",
+        remote_safe: false,
+    },
     CommandSuggestion {
         command: "/help",
         description: "show available commands",
@@ -172,6 +178,8 @@ pub fn parse(input: &str) -> Result<Option<SlashCommand>, ParseError> {
         return Ok(None);
     }
     let command = match input {
+        "/attach" => SlashCommand::Attach(String::new()),
+        _ if input.starts_with("/attach ") => SlashCommand::Attach(input[8..].trim().to_owned()),
         "/help" => SlashCommand::Help,
         "/status" => SlashCommand::Status,
         "/stats" => SlashCommand::Stats,
@@ -257,6 +265,7 @@ pub fn valid_token(input: &str) -> Option<&'static str> {
         .iter()
         .any(|entry| entry.command.split_whitespace().next() == Some(token))
         .then_some(match token {
+            "/attach" => "/attach",
             "/help" => "/help",
             "/status" => "/status",
             "/stats" => "/stats",
