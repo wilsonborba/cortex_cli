@@ -78,6 +78,17 @@ Debian and Ubuntu provide these as `libdbus-1-dev`, `libasound2-dev` and
 microphone capture. Voice transcription downloads a local model on first use.
 The HTTP and app-context adapters use Rust cryptography.
 
+## CLI updates
+
+Interactive startup checks the public stable CLI release before sign-in. Press
+`i` and Enter to install it and reopen Cortex with the same arguments, or `s`
+and Enter to skip that release across launches. Enter by itself continues for
+this launch. Each skipped release is remembered under
+`$XDG_CONFIG_HOME/cortex/skipped-updates` (default `~/.config/cortex/skipped-updates`).
+Run `cortex update` to install the latest stable release even if you skipped it.
+The updater verifies the package and replaces the running executable in its
+original installation directory. Scripted prompts, version and help skip the check.
+
 ## Sign in
 
 ```sh
@@ -95,9 +106,10 @@ The success message shows the approximate login location when available. A count
 code is used when no localized country name is available. Unknown location shows
 `Logged in`.
 
-On Termux, secure credential persistence is unavailable. Start `cortex` and
-complete login in the same process; each new invocation needs a new login.
-A separate `cortex login` cannot persist a session for the next command.
+On Termux, Cortex saves your login in the app-private directory using an
+AES-GCM key in Android Keystore. Both the key and the encrypted session survive
+CLI binary updates. After upgrading from 0.3.2 or earlier, sign in once to
+create that saved session. Clearing Termux app data also clears this login.
 Provider key storage, telemetry consent and microphone dictation are unavailable
 on Termux. The CLI does not use mock storage or save tokens in plain files.
 Desktop microphone and keyring support remain available as described below.
