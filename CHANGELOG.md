@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.4
+
+- Flush streamed Remote AnswerPart chunks promptly without waiting for 1 KiB buffers so CLI and Remote clients receive responses closer together.
+- Stop Remote listener reconnect loops cleanly when a session is deleted on the server (error 1051).
+
 ## 0.3.3
 
 - Interactive startup offers to install a new stable CLI release immediately or skip that exact version until the next release. Run `cortex update` to install a skipped release.

@@ -2296,6 +2296,10 @@ fn remote_listener_with<F>(
                 }
                 online.store(false, Ordering::Relaxed);
             }
+            Err(ChatFailure::Rejected(Some(1051))) => {
+                online.store(false, Ordering::Relaxed);
+                break;
+            }
             Err(_) => online.store(false, Ordering::Relaxed),
         }
         if stop.load(Ordering::Relaxed) {
@@ -2397,7 +2401,10 @@ fn follow_remote_turn<G: ChatApi>(
     context: Option<&RemoteTurnContext>,
     mut on_event: impl FnMut(StreamEvent) -> Result<(), ChatFailure>,
 ) -> Result<(), ChatFailure> {
+    const ANSWER_FLUSH_BYTES: usize = 96;
+    const ANSWER_FLUSH_INTERVAL: Duration = Duration::from_millis(200);
     let mut answer = String::new();
+    let mut last_answer_flush = Instant::now();
     let result = follow_transport(api, stream, state, |event| {
         let turn_id = context.and_then(|context| context.observe_event(&event));
         let accept_stage = event.name == "stage"
@@ -2407,13 +2414,16 @@ fn follow_remote_turn<G: ChatApi>(
             accept_stage || context.is_none_or(RemoteTurnContext::wait_for_binding);
         if event.name == "token" && publisher.is_some() && binding_allows_publish {
             answer.push_str(event.data["text"].as_str().unwrap_or(""));
-            if answer.len() >= 1024 {
+            if answer.len() >= ANSWER_FLUSH_BYTES
+                || (!answer.is_empty() && last_answer_flush.elapsed() >= ANSWER_FLUSH_INTERVAL)
+            {
                 publish_turn_event(
                     publisher,
                     RemoteEventKind::AnswerPart,
                     json!({"text":std::mem::take(&mut answer)}),
                     turn_id.as_deref(),
                 );
+                last_answer_flush = Instant::now();
             }
         } else if publisher.is_none() || binding_allows_publish {
             if !answer.is_empty() {
@@ -2423,6 +2433,7 @@ fn follow_remote_turn<G: ChatApi>(
                     json!({"text":std::mem::take(&mut answer)}),
                     turn_id.as_deref(),
                 );
+                last_answer_flush = Instant::now();
             }
             // The main loop binds this accepted chat to the current remote
             // session before it publishes the acceptance receipt.
@@ -8666,6 +8677,92 @@ mod tests {
         cursor.store(event.id, Ordering::Relaxed);
         listener.join().unwrap();
         assert_eq!(*requested_cursors.lock().unwrap(), vec![0, 7]);
+    }
+
+    #[test]
+    fn remote_listener_stops_when_session_is_deleted_1051() {
+        let cursor = Arc::new(AtomicU64::new(0));
+        let online = Arc::new(AtomicBool::new(true));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (sender, _receiver) = mpsc::channel();
+        let attempts = Arc::new(AtomicU64::new(0));
+        let counter = attempts.clone();
+        remote_listener_with(
+            move |_| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                Err(ChatFailure::Rejected(Some(1051)))
+            },
+            cursor,
+            sender,
+            online.clone(),
+            stop,
+        );
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        assert!(!online.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn follow_remote_turn_flushes_answer_parts_under_1024_bytes() {
+        struct StubApi;
+        impl ChatApi for StubApi {
+            fn chats(&self) -> Result<Vec<crate::domain::models::chat::ChatSummary>, ChatFailure> {
+                Ok(Vec::new())
+            }
+            fn send(&self, _: Option<&str>, _: &str) -> Result<Box<dyn Read + Send>, ChatFailure> {
+                unreachable!()
+            }
+            fn history(&self, _: &str) -> Result<ChatPage, ChatFailure> {
+                unreachable!()
+            }
+            fn reconnect(
+                &self,
+                _: &str,
+                _: &str,
+                _: u64,
+            ) -> Result<Box<dyn Read + Send>, ChatFailure> {
+                unreachable!()
+            }
+            fn cancel(&self, _: &str, _: &str) -> Result<(), ChatFailure> {
+                Ok(())
+            }
+        }
+
+        let chunk = "a".repeat(120);
+        let payload = format!(
+            concat!(
+                "id: 1\nevent: token\ndata: {{\"message\":\"tok\",\"data\":{{\"text\":\"{chunk}\"}}}}\n\n",
+                "id: 2\nevent: token\ndata: {{\"message\":\"tok\",\"data\":{{\"text\":\"tail\"}}}}\n\n",
+                "id: 3\nevent: done\ndata: {{\"message\":\"done\",\"data\":{{\"session_id\":\"10000000-0000-4000-8000-000000000001\",\"output_id\":\"20000000-0000-4000-8000-000000000002\",\"total_ms\":10}}}}\n\n",
+            ),
+            chunk = chunk
+        );
+        let (sender, receiver) = mpsc::sync_channel(8);
+        let publisher = RemotePublisher {
+            sender,
+            failed: Arc::new(AtomicBool::new(false)),
+        };
+        let mut state = ChatState::default();
+        follow_remote_turn(
+            &StubApi,
+            Box::new(Cursor::new(payload.into_bytes())),
+            &mut state,
+            Some(&publisher),
+            None,
+            |_| Ok(()),
+        )
+        .unwrap();
+
+        let events = std::iter::from_fn(|| receiver.try_recv().ok()).collect::<Vec<_>>();
+        let answer_chunks: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                PublishMessage::Event(RemoteEventKind::AnswerPart, v) => {
+                    v["text"].as_str().map(str::to_owned)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answer_chunks, vec![chunk, "tail".to_string()]);
     }
 
     #[test]
