@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.2
+
+Compact chat shows one live step and clears it on completion. Ctrl+O toggles session work history. /logs includes connection diagnostics. The footer displays the session and connection, and prompts carry separate source labels. Resume by number, ID or title. View bordered statistics and colored bars in a dismissible panel with named detail groups.
+
 ## 0.3.1
 
 - Attach local images and documents to the next terminal prompt with `/attach <path>`.
