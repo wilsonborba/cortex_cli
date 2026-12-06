@@ -134,7 +134,7 @@ jobs:
           rustup toolchain install 1.91.1 --profile minimal
           rustup default 1.91.1
           rustup target add "$RELEASE_TARGET"
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'ndk;28.2.13676358'
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'ndk;28.2.13676358' 'platforms;android-35' 'build-tools;35.0.0'
       - name: Cross-build native Termux CLI
         env:
           RELEASE_TARGET: ${{ matrix.target }}

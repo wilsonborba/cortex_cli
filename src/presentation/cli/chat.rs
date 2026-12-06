@@ -286,11 +286,9 @@ fn session() -> io::Result<Arc<Session>> {
     let mut service = AuthService::new(gateway, OsSessionStore);
     if !service.restore().unwrap_or(false) {
         if !io::stdin().is_terminal() {
-            return Err(failure(if cfg!(target_os = "android") {
-                "Start cortex in an interactive terminal and sign in within that process. Termux does not save login between commands."
-            } else {
-                "Sign in first with cortex login in an interactive terminal."
-            }));
+            return Err(failure(
+                "Sign in first with cortex login in an interactive terminal.",
+            ));
         }
         let pending = service.start().map_err(failure)?;
         let link = login_context::browser_url(pending).map_err(failure)?;
@@ -4237,6 +4235,9 @@ pub fn execute(mut options: ChatOptions, out: &mut impl Write) -> io::Result<()>
     }
     if !options.note_ids.is_empty() && !settings::ANNOTATIONS_SOURCE_ENABLED {
         return Err(failure(ChatFailure::SourceUnavailable));
+    }
+    if options.prompt.is_none() {
+        super::update::startup(out)?;
     }
     let signed_in = session()?;
     let context = if options.note_ids.is_empty() {
