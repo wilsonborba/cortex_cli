@@ -3,6 +3,8 @@
 Cortex in the terminal for Linux, macOS and Termux on Android 8 or newer. Sign in through the normal Asodya
 browser flow, then use an inline conversation or print one answer.
 
+In interactive chat, type `/attach "/path/to/my screenshot.png"` and press Enter. Then type your question and press Enter. Repeat `/attach` for additional files. For a single prompt, run `cortex --attach "./my screenshot.png" -p "What does this show?"`. In Android Remote, use the paperclip.
+
 ## Build and install
 
 Install Rust 1.91.1 or newer with Cargo, rustfmt and Clippy. From this repository:

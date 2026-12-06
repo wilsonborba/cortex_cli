@@ -347,6 +347,32 @@ impl CortexClient {
 }
 
 impl CortexClient {
+    fn upload_part(&self, part: multipart::Part) -> Result<String, ChatFailure> {
+        let form = multipart::Form::new()
+            .text("app_id", "cortex")
+            .text("temporary", "true")
+            .part("file", part);
+        let response = self
+            .authenticated(
+                self.client
+                    .post(format!("{}/files", self.base))
+                    .timeout(Duration::from_secs(20))
+                    .multipart(form),
+                true,
+            )
+            .send()
+            .map_err(|_| ChatFailure::Connection)?;
+        let response = Self::checked(response)?;
+        if response.status().as_u16() != 201 {
+            return Err(ChatFailure::InvalidResponse);
+        }
+        let value = Self::json(response)?;
+        value["data"]["file_id"]
+            .as_str()
+            .filter(|id| valid_id(id))
+            .map(str::to_owned)
+            .ok_or(ChatFailure::InvalidResponse)
+    }
     fn send_request(
         &self,
         chat: Option<&str>,
@@ -478,30 +504,20 @@ impl ChatApi for CortexClient {
             .file_name(name.to_owned())
             .mime_str("text/plain; charset=utf-8")
             .map_err(|_| ChatFailure::InvalidInput)?;
-        let form = multipart::Form::new()
-            .text("app_id", "cortex")
-            .text("temporary", "true")
-            .part("file", part);
-        let response = self
-            .authenticated(
-                self.client
-                    .post(format!("{}/files", self.base))
-                    .timeout(Duration::from_secs(20))
-                    .multipart(form),
-                true,
-            )
-            .send()
-            .map_err(|_| ChatFailure::Connection)?;
-        let response = Self::checked(response)?;
-        if response.status().as_u16() != 201 {
-            return Err(ChatFailure::InvalidResponse);
-        }
-        let value = Self::json(response)?;
-        value["data"]["file_id"]
-            .as_str()
-            .filter(|id| valid_id(id))
-            .map(str::to_owned)
-            .ok_or(ChatFailure::InvalidResponse)
+        self.upload_part(part)
+    }
+
+    fn upload_attachment(
+        &self,
+        name: &str,
+        mime: &str,
+        bytes: Vec<u8>,
+    ) -> Result<String, ChatFailure> {
+        let part = multipart::Part::bytes(bytes)
+            .file_name(name.to_owned())
+            .mime_str(mime)
+            .map_err(|_| ChatFailure::InvalidInput)?;
+        self.upload_part(part)
     }
     fn send(&self, chat: Option<&str>, text: &str) -> Result<Box<dyn Read + Send>, ChatFailure> {
         self.send_with_files(chat, text, &[])
