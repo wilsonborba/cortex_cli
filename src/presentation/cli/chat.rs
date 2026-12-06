@@ -3,7 +3,7 @@
 use super::{
     auth::finish_from_input,
     commands::ChatOptions,
-    slash::{self, SlashCommand},
+    slash::{self, SlashCommand, StatsGroup},
     terminal::{self, Editor, RawTerminal, StatsBarColor, StatsDisplayLine, Surface, clipped},
 };
 use crate::{
@@ -1169,6 +1169,7 @@ struct RemoteCommandQueue {
 }
 
 struct QueuedRemotePrompt {
+    source: &'static str,
     command_id: u64,
     text: String,
     file_ids: Vec<String>,
@@ -1179,6 +1180,11 @@ fn queued_remote_prompt(event: &RemoteEvent) -> Option<QueuedRemotePrompt> {
         .prompt()
         .ok()
         .map(|(text, file_ids)| QueuedRemotePrompt {
+            source: match event.payload.get("source").and_then(|s| s.as_str()) {
+                Some("phone") => "Phone",
+                Some("web") => "Web",
+                _ => "Remote",
+            },
             command_id: event.id,
             text: text.to_owned(),
             file_ids,
@@ -1391,6 +1397,7 @@ fn command_result_payload(prompt: &QueuedRemotePrompt, status: &str, message: &s
 
 #[derive(Debug, PartialEq, Eq)]
 enum SlashAction {
+    ShowLogs,
     Continue,
     Quit,
     Resume(String),
@@ -1425,15 +1432,36 @@ fn resume_target(
     if valid_id(selector) {
         return Ok(selector.to_ascii_lowercase());
     }
-    let index = selector
-        .parse::<usize>()
-        .ok()
-        .filter(|index| *index > 0)
-        .ok_or("Choose a displayed number or provide a conversation UUID.")?;
-    choices
-        .get(index - 1)
-        .map(|chat| chat.session_id.to_ascii_lowercase())
-        .ok_or("That resume number is not in the current list. Run /resume to refresh it.")
+    let selector = selector.trim();
+    if let Ok(index) = selector.parse::<usize>() {
+        return index
+            .checked_sub(1)
+            .filter(|index| *index < 12)
+            .and_then(|index| choices.get(index))
+            .map(|c| c.session_id.clone())
+            .ok_or("Choose a number from the displayed list.");
+    }
+    if selector.is_empty() {
+        return Err("Enter a number, conversation ID, or title.");
+    }
+    let term = selector.to_lowercase();
+    let exact = choices
+        .iter()
+        .filter(|c| c.title.trim().to_lowercase() == term)
+        .collect::<Vec<_>>();
+    let matches = if exact.is_empty() {
+        choices
+            .iter()
+            .filter(|c| c.title.trim().to_lowercase().starts_with(&term))
+            .collect()
+    } else {
+        exact
+    };
+    match matches.as_slice() {
+        [chat] => Ok(chat.session_id.clone()),
+        [] => Err("No saved conversation matches that title."),
+        _ => Err("Several conversations match. Enter more of the title, a number, or the full ID."),
+    }
 }
 
 fn remote_resume_target(
@@ -1454,13 +1482,35 @@ fn remote_resume_target(
         .ok_or("That conversation is not in your saved top-level CLI history.")
 }
 
+fn resume_menu(chats: &[crate::domain::models::chat::ChatSummary]) -> String {
+    let mut lines = vec![format!(
+        "Saved conversations   {} of {}",
+        chats.len().min(12),
+        chats.len()
+    )];
+    for (index, chat) in chats.iter().take(12).enumerate() {
+        let title = clean(&chat.title)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let title = if title.is_empty() { "Untitled" } else { &title };
+        let date = clean(&chat.updated_at).replace('T', " ");
+        lines.push(format!(
+            "\n  [{}] {title}\n      Updated {}\n  {}",
+            index + 1,
+            date.trim_end_matches('Z'),
+            clean(&chat.session_id)
+        ));
+    }
+    lines.join("\n")
+}
+
 fn show_resume_choices(
     api: Option<&dyn ChatApi>,
     choices: &mut Vec<crate::domain::models::chat::ChatSummary>,
     surface: &mut Surface,
     out: &mut impl Write,
 ) -> io::Result<SlashAction> {
-    const DISPLAY_LIMIT: usize = 12;
     let Some(api) = api else {
         surface.error(
             out,
@@ -1475,24 +1525,8 @@ fn show_resume_choices(
             Ok(SlashAction::Continue)
         }
         Ok(chats) => {
-            let total = chats.len();
-            *choices = chats.into_iter().take(DISPLAY_LIMIT).collect();
-            let mut lines = vec![format!(
-                "\nSaved CLI conversations (showing {} of {}):",
-                choices.len(),
-                total
-            )];
-            for (index, chat) in choices.iter().enumerate() {
-                lines.push(format!(
-                    "  {:>2}. {}  ·  {}  ·  {}",
-                    index + 1,
-                    clean(&chat.title),
-                    clean(&chat.updated_at),
-                    chat.session_id
-                ));
-            }
-            lines.push("Resume with /resume <number> (or /resume <UUID>).".into());
-            surface.text(out, &format!("{}\n", lines.join("\n")))?;
+            *choices = chats;
+            surface.resume_list(out, &resume_menu(choices))?;
             Ok(SlashAction::Continue)
         }
         Err(_) => {
@@ -1504,8 +1538,9 @@ fn show_resume_choices(
 }
 
 fn render_history(page: &ChatPage, surface: &mut Surface, out: &mut impl Write) -> io::Result<()> {
+    surface.title(&page.chat.title);
     for input in &page.inputs {
-        surface.begin_user_turn(out)?;
+        surface.begin_input_turn(out, "Input")?;
         surface.text(out, &format!("{}\n", clean(&input.text)))?;
         for output in page
             .outputs
@@ -1568,8 +1603,8 @@ fn switch_to_conversation<G: ChatApi + 'static>(
     }
 
     surface.text(out, &format!("\n── Resuming: {title} ──\n"))?;
-    render_history(&page, surface, out)?;
     surface.reset_conversation_state();
+    render_history(&page, surface, out)?;
 
     *chat = Some(target.clone());
     *state = ChatState {
@@ -1688,212 +1723,234 @@ fn select_model(api: Option<&dyn ChatApi>, requested: &str) -> Result<Option<Str
     found.then(|| Some(requested.to_owned())).ok_or_else(|| "That model ID is not in the current Cortex catalog. Run /model to see available IDs; selection was not changed.".to_owned())
 }
 
-fn stats_display_lines(api: Option<&dyn ChatApi>, chat_id: Option<&str>) -> Vec<StatsDisplayLine> {
-    let mut lines = vec![StatsDisplayLine::Text("Cortex server metrics".into())];
+fn stats_display_lines(
+    api: Option<&dyn ChatApi>,
+    chat_id: Option<&str>,
+    group: StatsGroup,
+) -> Vec<StatsDisplayLine> {
+    let mut lines = Vec::new();
     let Some(api) = api else {
         lines.push(StatsDisplayLine::Text(
             "No authenticated Cortex session; metrics unavailable.".into(),
         ));
         return lines;
     };
-    if let Some(chat_id) = chat_id {
-        match api.history(chat_id) {
-            Ok(page) => {
-                let runs = page
-                    .outputs
-                    .iter()
-                    .filter_map(|output| output.run.as_ref())
-                    .collect::<Vec<_>>();
-                if runs.is_empty() {
-                    lines.push(StatsDisplayLine::Text(
-                        "Current conversation · run metrics unreported".into(),
-                    ));
-                } else {
-                    let total_ms = runs.iter().map(|run| run.total_ms).sum::<u64>();
-                    let tokens = runs
+    if matches!(group, StatsGroup::Overview | StatsGroup::Session) {
+        if let Some(chat_id) = chat_id {
+            match api.history(chat_id) {
+                Ok(page) => {
+                    let runs = page
+                        .outputs
                         .iter()
-                        .filter_map(|run| run.tokens.as_ref())
+                        .filter_map(|output| output.run.as_ref())
                         .collect::<Vec<_>>();
-                    let input = tokens.iter().map(|v| v.input).sum::<u64>();
-                    let output = tokens.iter().map(|v| v.output).sum::<u64>();
-                    let total = tokens.iter().map(|v| v.total).sum::<u64>();
-                    lines.push(StatsDisplayLine::Text(format!(
-                        "Current page · {} {}",
-                        page.outputs.len(),
-                        if page.outputs.len() == 1 {
-                            "output"
-                        } else {
-                            "outputs"
-                        },
-                    )));
+                    if runs.is_empty() {
+                        lines.push(StatsDisplayLine::Text(
+                            "Current conversation · run metrics unreported".into(),
+                        ));
+                    } else {
+                        let total_ms = runs.iter().map(|run| run.total_ms).sum::<u64>();
+                        let tokens = runs
+                            .iter()
+                            .filter_map(|run| run.tokens.as_ref())
+                            .collect::<Vec<_>>();
+                        let input = tokens.iter().map(|v| v.input).sum::<u64>();
+                        let output = tokens.iter().map(|v| v.output).sum::<u64>();
+                        let total = tokens.iter().map(|v| v.total).sum::<u64>();
+                        lines.push(StatsDisplayLine::Text(format!(
+                            "Current page · {} {}",
+                            page.outputs.len(),
+                            if page.outputs.len() == 1 {
+                                "output"
+                            } else {
+                                "outputs"
+                            },
+                        )));
+                        lines.push(StatsDisplayLine::Table {
+                            headers: vec!["Metric".into(), "Value".into()],
+                            rows: vec![
+                                vec![
+                                    "Timed outputs".into(),
+                                    format!("{}/{}", runs.len(), page.outputs.len()),
+                                ],
+                                vec![
+                                    "Token coverage".into(),
+                                    format!("{}/{} outputs", tokens.len(), page.outputs.len()),
+                                ],
+                                vec!["Total time".into(), format!("{total_ms} ms")],
+                                vec![
+                                    "Input tokens".into(),
+                                    if tokens.is_empty() {
+                                        "unreported".into()
+                                    } else {
+                                        input.to_string()
+                                    },
+                                ],
+                                vec![
+                                    "Output tokens".into(),
+                                    if tokens.is_empty() {
+                                        "unreported".into()
+                                    } else {
+                                        output.to_string()
+                                    },
+                                ],
+                                vec![
+                                    "Total tokens".into(),
+                                    if tokens.is_empty() {
+                                        "unreported".into()
+                                    } else {
+                                        total.to_string()
+                                    },
+                                ],
+                            ],
+                        });
+                    }
+                }
+                Err(_) => lines.push(StatsDisplayLine::Text(
+                    "Current conversation · history metrics unavailable".into(),
+                )),
+            }
+        } else {
+            lines.push(StatsDisplayLine::Text(
+                "Current conversation · no conversation selected".into(),
+            ));
+        }
+    }
+    if group == StatsGroup::Overview {
+        for line in &mut lines {
+            if let StatsDisplayLine::Table { rows, .. } = line {
+                rows.retain(|row| matches!(row[0].as_str(), "Total tokens" | "Total time"));
+            }
+        }
+    }
+    if group == StatsGroup::Session {
+        return lines;
+    }
+    if matches!(group, StatsGroup::Overview | StatsGroup::Usage) {
+        match api.telemetry_data("/telemetry/usage") {
+            Ok(value) => {
+                let data = &value["data"];
+                let window = data["window_hours"]
+                    .as_u64()
+                    .map(|n| format!("{n} h"))
+                    .unwrap_or_else(|| "unreported".into());
+                let input = data["tokens"]["input"].as_u64();
+                let output = data["tokens"]["output"].as_u64();
+                let total = data["tokens"]["total"].as_u64();
+                lines.push(StatsDisplayLine::Text(format!("Usage · rolling {window}")));
+                if group == StatsGroup::Usage || total.is_none_or(|n| n == 0) {
                     lines.push(StatsDisplayLine::Table {
-                        headers: vec!["Metric".into(), "Value".into()],
+                        headers: vec!["Metric".into(), "Tokens".into()],
                         rows: vec![
                             vec![
-                                "Timed outputs".into(),
-                                format!("{}/{}", runs.len(), page.outputs.len()),
+                                "Input".into(),
+                                input.map_or("unreported".into(), |n| n.to_string()),
                             ],
                             vec![
-                                "Token coverage".into(),
-                                format!("{}/{} outputs", tokens.len(), page.outputs.len()),
-                            ],
-                            vec!["Total time".into(), format!("{total_ms} ms")],
-                            vec![
-                                "Input tokens".into(),
-                                if tokens.is_empty() {
-                                    "unreported".into()
-                                } else {
-                                    input.to_string()
-                                },
+                                "Output".into(),
+                                output.map_or("unreported".into(), |n| n.to_string()),
                             ],
                             vec![
-                                "Output tokens".into(),
-                                if tokens.is_empty() {
-                                    "unreported".into()
-                                } else {
-                                    output.to_string()
-                                },
-                            ],
-                            vec![
-                                "Total tokens".into(),
-                                if tokens.is_empty() {
-                                    "unreported".into()
-                                } else {
-                                    total.to_string()
-                                },
+                                "Total".into(),
+                                total.map_or("unreported".into(), |n| n.to_string()),
                             ],
                         ],
                     });
                 }
+                if let Some(total) = total.filter(|n| *n > 0) {
+                    if let Some(input) = input {
+                        lines.push(StatsDisplayLine::Bar {
+                            label: "Input share".into(),
+                            value: format!("{input} / {total}"),
+                            current: input,
+                            total,
+                            color: StatsBarColor::Input,
+                        });
+                    }
+                    if let Some(output) = output {
+                        lines.push(StatsDisplayLine::Bar {
+                            label: "Output share".into(),
+                            value: format!("{output} / {total}"),
+                            current: output,
+                            total,
+                            color: StatsBarColor::Output,
+                        });
+                    }
+                }
             }
             Err(_) => lines.push(StatsDisplayLine::Text(
-                "Current conversation · history metrics unavailable".into(),
+                "Usage · unreported (endpoint unavailable)".into(),
             )),
         }
-    } else {
-        lines.push(StatsDisplayLine::Text(
-            "Current conversation · no conversation selected".into(),
-        ));
+        return lines;
     }
-    let mut usage_lines = Vec::new();
-    match api.telemetry_data("/telemetry/usage") {
-        Ok(value) => {
-            let data = &value["data"];
-            let window = data["window_hours"]
-                .as_u64()
-                .map(|n| format!("{n} h"))
-                .unwrap_or_else(|| "unreported".into());
-            let input = data["tokens"]["input"].as_u64();
-            let output = data["tokens"]["output"].as_u64();
-            let total = data["tokens"]["total"].as_u64();
-            usage_lines.push(StatsDisplayLine::Text(format!("Usage · rolling {window}")));
-            usage_lines.push(StatsDisplayLine::Table {
-                headers: vec!["Metric".into(), "Tokens".into()],
-                rows: vec![
-                    vec![
-                        "Input".into(),
-                        input.map_or("unreported".into(), |n| n.to_string()),
+    if group == StatsGroup::Runs {
+        match api.telemetry_data("/telemetry/stats") {
+            Ok(value)
+                if value["data"]
+                    .as_array()
+                    .is_some_and(|rows| !rows.is_empty()) =>
+            {
+                let all_rows = value["data"].as_array().expect("guard checked array");
+                let total_rows = all_rows.len();
+                let rows: Vec<Vec<String>> = all_rows
+                    .iter()
+                    .map(|row| {
+                        let kind = &row["kind"];
+                        let field = |name: &str| {
+                            row[name]
+                                .as_f64()
+                                .map(|n| format!("{n:.1}"))
+                                .unwrap_or_else(|| "unreported".into())
+                        };
+                        vec![
+                            format!(
+                                "{} / thinking {}",
+                                kind["web_mode"].as_str().unwrap_or("unreported"),
+                                kind["thinking"].as_bool().map_or("unreported", |b| if b {
+                                    "on"
+                                } else {
+                                    "off"
+                                })
+                            ),
+                            row["total_runs"]
+                                .as_u64()
+                                .map_or("unreported".into(), |n| n.to_string()),
+                            row["avg_latency_ms"]
+                                .as_f64()
+                                .map_or("unreported".into(), |n| format!("{n:.0} ms")),
+                            field("avg_input_tokens"),
+                            field("avg_output_tokens"),
+                            row["success_rate"]
+                                .as_f64()
+                                .map_or("unreported".into(), |n| format!("{:.0}%", n * 100.0)),
+                        ]
+                    })
+                    .collect::<Vec<_>>();
+                lines.push(StatsDisplayLine::Text(format!(
+                    "Runs · showing {} of {total_rows} aggregate groups",
+                    rows.len()
+                )));
+                lines.push(StatsDisplayLine::Table {
+                    headers: vec![
+                        "Mode".into(),
+                        "Runs".into(),
+                        "Avg time".into(),
+                        "Avg in tok".into(),
+                        "Avg out tok".into(),
+                        "Success".into(),
                     ],
-                    vec![
-                        "Output".into(),
-                        output.map_or("unreported".into(), |n| n.to_string()),
-                    ],
-                    vec![
-                        "Total".into(),
-                        total.map_or("unreported".into(), |n| n.to_string()),
-                    ],
-                ],
-            });
-            if let Some(total) = total.filter(|n| *n > 0) {
-                if let Some(input) = input {
-                    usage_lines.push(StatsDisplayLine::Bar {
-                        label: "Input share".into(),
-                        value: format!("{input} / {total}"),
-                        current: input,
-                        total,
-                        color: StatsBarColor::Input,
-                    });
-                }
-                if let Some(output) = output {
-                    usage_lines.push(StatsDisplayLine::Bar {
-                        label: "Output share".into(),
-                        value: format!("{output} / {total}"),
-                        current: output,
-                        total,
-                        color: StatsBarColor::Output,
-                    });
-                }
+                    rows,
+                });
             }
+            Ok(_) => lines.push(StatsDisplayLine::Text(
+                "Run aggregates · unreported (no rows)".into(),
+            )),
+            Err(_) => lines.push(StatsDisplayLine::Text(
+                "Run aggregates · unreported (endpoint unavailable)".into(),
+            )),
         }
-        Err(_) => usage_lines.push(StatsDisplayLine::Text(
-            "Usage · unreported (endpoint unavailable)".into(),
-        )),
-    }
-    match api.telemetry_data("/telemetry/stats") {
-        Ok(value)
-            if value["data"]
-                .as_array()
-                .is_some_and(|rows| !rows.is_empty()) =>
-        {
-            let all_rows = value["data"].as_array().expect("guard checked array");
-            let total_rows = all_rows.len();
-            let rows: Vec<Vec<String>> = all_rows
-                .iter()
-                .take(6)
-                .map(|row| {
-                    let kind = &row["kind"];
-                    let field = |name: &str| {
-                        row[name]
-                            .as_f64()
-                            .map(|n| format!("{n:.1}"))
-                            .unwrap_or_else(|| "unreported".into())
-                    };
-                    vec![
-                        format!(
-                            "{} / thinking {}",
-                            kind["web_mode"].as_str().unwrap_or("unreported"),
-                            kind["thinking"].as_bool().map_or("unreported", |b| if b {
-                                "on"
-                            } else {
-                                "off"
-                            })
-                        ),
-                        row["total_runs"]
-                            .as_u64()
-                            .map_or("unreported".into(), |n| n.to_string()),
-                        row["avg_latency_ms"]
-                            .as_f64()
-                            .map_or("unreported".into(), |n| format!("{n:.0} ms")),
-                        field("avg_input_tokens"),
-                        field("avg_output_tokens"),
-                        row["success_rate"]
-                            .as_f64()
-                            .map_or("unreported".into(), |n| format!("{:.0}%", n * 100.0)),
-                    ]
-                })
-                .collect::<Vec<_>>();
-            lines.push(StatsDisplayLine::Text(format!(
-                "Runs · showing {} of {total_rows} aggregate groups",
-                rows.len()
-            )));
-            lines.push(StatsDisplayLine::Table {
-                headers: vec![
-                    "Mode".into(),
-                    "Runs".into(),
-                    "Avg time".into(),
-                    "Avg in tok".into(),
-                    "Avg out tok".into(),
-                    "Success".into(),
-                ],
-                rows,
-            });
-        }
-        Ok(_) => lines.push(StatsDisplayLine::Text(
-            "Run aggregates · unreported (no rows)".into(),
-        )),
-        Err(_) => lines.push(StatsDisplayLine::Text(
-            "Run aggregates · unreported (endpoint unavailable)".into(),
-        )),
+        return lines;
     }
     match api.telemetry_data("/telemetry/timing") {
         Ok(value)
@@ -1905,7 +1962,6 @@ fn stats_display_lines(api: Option<&dyn ChatApi>, chat_id: Option<&str>) -> Vec<
             let total_rows = all_rows.len();
             let rows: Vec<Vec<String>> = all_rows
                 .iter()
-                .take(6)
                 .map(|row| {
                     vec![
                         format!(
@@ -1937,152 +1993,22 @@ fn stats_display_lines(api: Option<&dyn ChatApi>, chat_id: Option<&str>) -> Vec<
             "Expected timing · unreported (endpoint unavailable)".into(),
         )),
     }
-    lines.extend(usage_lines);
     lines
 }
 
-fn stats_summary(api: Option<&dyn ChatApi>, chat_id: Option<&str>) -> String {
-    let Some(api) = api else {
-        return "Cortex statistics are unavailable without an authenticated session.".into();
-    };
-    let mut lines = vec!["Cortex usage and run metrics (server-reported):".to_owned()];
-    if let Some(chat_id) = chat_id {
-        match api.history(chat_id) {
-            Ok(page) => {
-                let measured = page
-                    .outputs
-                    .iter()
-                    .filter_map(|output| output.run.as_ref())
-                    .collect::<Vec<_>>();
-                if measured.is_empty() {
-                    lines.push(
-                        "Current conversation: output token and timing metrics unreported.".into(),
-                    );
-                } else {
-                    let total_ms = measured.iter().map(|run| run.total_ms).sum::<u64>();
-                    lines.push(format!(
-                        "Current conversation history page ({} outputs with timing data): {} ms total.",
-                        measured.len(), total_ms
-                    ));
-                    let token_runs = measured
-                        .iter()
-                        .filter_map(|run| run.tokens.as_ref())
-                        .collect::<Vec<_>>();
-                    if !token_runs.is_empty() {
-                        let input = token_runs.iter().map(|tokens| tokens.input).sum::<u64>();
-                        let output = token_runs.iter().map(|tokens| tokens.output).sum::<u64>();
-                        let total = token_runs.iter().map(|tokens| tokens.total).sum::<u64>();
-                        let note = if token_runs.len() == measured.len() {
-                            ""
-                        } else {
-                            " (partial; other outputs unreported)"
-                        };
-                        lines.push(format!("Current conversation tokens: input {input}, output {output}, total {total}{note}."));
-                    } else {
-                        lines.push("Current conversation tokens: unreported.".into());
-                    }
-                }
-            }
-            Err(_) => lines.push(
-                "Current conversation metrics: unreported (history endpoint unavailable).".into(),
-            ),
-        }
-    } else {
-        lines.push("Current conversation metrics: unreported (no conversation selected).".into());
-    }
-    match api.telemetry_data("/telemetry/usage") {
-        Ok(value) => {
-            let data = &value["data"];
-            let hours = data["window_hours"]
-                .as_i64()
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "unreported".into());
-            let tokens = &data["tokens"];
-            let field = |key: &str| {
-                tokens[key]
-                    .as_u64()
-                    .map(|n| n.to_string())
-                    .unwrap_or_else(|| "unreported".into())
-            };
-            lines.push(format!(
-                "Usage window: {hours} hours; tokens input {}, output {}, total {}.",
-                field("input"),
-                field("output"),
-                field("total")
-            ));
-        }
-        Err(_) => lines.push("Usage totals: unreported (usage endpoint unavailable).".into()),
-    }
-    match api.telemetry_data("/telemetry/stats") {
-        Ok(value)
-            if value["data"]
-                .as_array()
-                .is_some_and(|rows| !rows.is_empty()) =>
-        {
-            for row in value["data"].as_array().into_iter().flatten().take(6) {
-                let kind = &row["kind"];
-                let web = kind["web_mode"].as_str().unwrap_or("unreported");
-                let thinking = kind["thinking"]
-                    .as_bool()
-                    .map(|b| if b { "on" } else { "off" })
-                    .unwrap_or("unreported");
-                let runs = row["total_runs"]
-                    .as_u64()
-                    .map(|n| n.to_string())
-                    .unwrap_or_else(|| "unreported".into());
-                let ms = row["avg_latency_ms"]
-                    .as_f64()
-                    .map(|n| format!("{n:.0} ms"))
-                    .unwrap_or_else(|| "unreported".into());
-                let input = row["avg_input_tokens"]
-                    .as_f64()
-                    .map(|n| format!("{n:.1}"))
-                    .unwrap_or_else(|| "unreported".into());
-                let output = row["avg_output_tokens"]
-                    .as_f64()
-                    .map(|n| format!("{n:.1}"))
-                    .unwrap_or_else(|| "unreported".into());
-                lines.push(format!("Runs web={web}, thinking={thinking}: {runs}; average latency {ms}; average tokens input {input}, output {output}."));
+fn stats_summary(lines: &[StatsDisplayLine]) -> String {
+    let mut text = Vec::new();
+    for line in lines {
+        match line {
+            StatsDisplayLine::Text(s) => text.push(s.clone()),
+            StatsDisplayLine::Bar { label, value, .. } => text.push(format!("{label}  {value}")),
+            StatsDisplayLine::Table { headers, rows } => {
+                text.push(headers.join("  |  "));
+                text.extend(rows.iter().map(|row| row.join("  |  ")));
             }
         }
-        Ok(_) => lines.push("Run counts and averages: unreported (no rows returned).".into()),
-        Err(_) => {
-            lines.push("Run counts and averages: unreported (stats endpoint unavailable).".into())
-        }
     }
-    match api.telemetry_data("/telemetry/timing") {
-        Ok(value)
-            if value["data"]
-                .as_array()
-                .is_some_and(|rows| !rows.is_empty()) =>
-        {
-            let reported = value["data"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|row| {
-                    let ms = row["expected_ms"].as_u64()?;
-                    let kind = &row["kind"];
-                    Some(format!(
-                        "{} web / thinking {}: {ms} ms",
-                        kind["web_mode"].as_str()?,
-                        kind["thinking"]
-                            .as_bool()
-                            .map(|v| if v { "on" } else { "off" })?
-                    ))
-                })
-                .take(6)
-                .collect::<Vec<_>>();
-            lines.push(if reported.is_empty() {
-                "Timing averages: unreported.".into()
-            } else {
-                format!("Expected timings: {}.", reported.join("; "))
-            });
-        }
-        Ok(_) => lines.push("Expected timings: unreported (no rows returned).".into()),
-        Err(_) => lines.push("Expected timings: unreported (timing endpoint unavailable).".into()),
-    }
-    lines.join("\n")
+    text.join("\n")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2157,7 +2083,7 @@ fn execute_slash(
             {
                 match sorted_cli_chats(api) {
                     Ok(chats) => {
-                        *resume_choices = chats.into_iter().take(12).collect();
+                        *resume_choices = chats;
                     }
                     Err(_) => {
                         surface
@@ -2176,16 +2102,29 @@ fn execute_slash(
         }
         command => command,
     };
-    let local_stats = matches!(&command, SlashCommand::Stats) && !remote_request;
-    let stats_lines = local_stats.then(|| stats_display_lines(command_api, chat_id));
+    if let SlashCommand::Stats(group) = command {
+        let lines = stats_display_lines(command_api, chat_id, group);
+        if remote_request {
+            if let (Some(publisher), Some(prompt)) = (publisher.as_ref(), remote_prompt) {
+                publisher.publish(
+                    RemoteEventKind::Progress,
+                    command_result_payload(prompt, "completed", &stats_summary(&lines)),
+                );
+            }
+        } else {
+            surface.stats(out, &lines)?;
+        }
+        return Ok(SlashAction::Continue);
+    }
     let (message, result_status) =
         match command {
+            SlashCommand::Logs => return Ok(SlashAction::ShowLogs),
             SlashCommand::Help if remote_request => (
                 "Commands: /help, /status, /stats, /resume <UUID>, /model, /web on|off|fast|medium|deep, /memory on|off, /topic, /thinking on|off, /rc on".to_owned(),
                 "completed",
             ),
             SlashCommand::Help => (
-                "Commands: /help, /status, /stats, /resume, /resume <number|UUID>, /model [id], /web on|off|fast|medium|deep, /memory on|off, /topic [text|clear], /thinking on|off, /rc on, /attach <file path>, /quit".to_owned(),
+                "Commands: /help, /logs, /status, /stats, /resume, /resume <number|ID|title>, /model [id], /web on|off|fast|medium|deep, /memory on|off, /topic [text|clear], /thinking on|off, /rc on, /attach <file path>, /quit".to_owned(),
                 "completed",
             ),
             SlashCommand::Attach(_) => ("Use /attach <file path> in the local terminal.".to_owned(), "unsupported"),
@@ -2199,8 +2138,7 @@ fn execute_slash(
                     if remote.is_some() { "enabled" } else { "disabled" }),
                 "completed",
             ),
-            SlashCommand::Stats if remote_request => (stats_summary(command_api, chat_id), "completed"),
-            SlashCommand::Stats => ("Statistics displayed.".to_owned(), "completed"),
+            SlashCommand::Stats(_) => unreachable!("handled above"),
             SlashCommand::Models => (model_summary(command_api, agent_options.model_id.as_deref()), "completed"),
             SlashCommand::SelectModel(id) => match select_model(command_api, &id) {
                 Ok(selected) => {
@@ -2285,11 +2223,7 @@ fn execute_slash(
             }
             SlashCommand::Resume(_) => unreachable!("resume handled before command dispatch"),
         };
-    if let Some(lines) = stats_lines.as_deref() {
-        surface.stats(out, lines)?;
-    } else {
-        surface.text(out, &format!("\n{message}\n"))?;
-    }
+    surface.text(out, &format!("\n{message}\n"))?;
     if remote_request && let (Some(publisher), Some(prompt)) = (publisher.as_ref(), remote_prompt) {
         publisher.publish(
             RemoteEventKind::Progress,
@@ -3634,6 +3568,9 @@ fn apply_chat_event(
         None
     };
     let applied = state.apply(event)?;
+    if applied {
+        surface.record_event(state, &event.name);
+    }
     if applied
         && state.pending_action.is_none()
         && let Some((request, result)) = recovered
@@ -4330,19 +4267,8 @@ pub fn execute(mut options: ChatOptions, out: &mut impl Write) -> io::Result<()>
             writeln!(out, "No saved CLI conversations were found.")?;
             return Ok(());
         }
-        let shown = chats.iter().take(12).cloned().collect::<Vec<_>>();
-        writeln!(out, "Saved CLI conversations:")?;
-        for (index, chat) in shown.iter().enumerate() {
-            writeln!(
-                out,
-                "  {:>2}. {}  ·  {}  ·  {}",
-                index + 1,
-                clean(&chat.title),
-                clean(&chat.updated_at),
-                chat.session_id
-            )?;
-        }
-        write!(out, "Choose a number or UUID (Enter cancels): ")?;
+        writeln!(out, "{}", resume_menu(&chats))?;
+        write!(out, "\nNumber, ID, or title (Enter cancels): ")?;
         out.flush()?;
         let mut selection = String::new();
         io::stdin().read_line(&mut selection)?;
@@ -4351,7 +4277,7 @@ pub fn execute(mut options: ChatOptions, out: &mut impl Write) -> io::Result<()>
             writeln!(out, "Resume canceled.")?;
             return Ok(());
         }
-        let target = resume_target(selection, &shown).map_err(failure)?;
+        let target = resume_target(selection, &chats).map_err(failure)?;
         options.resume_selector = false;
         options.conversation = Some(target);
     }
@@ -4640,14 +4566,11 @@ fn interactive<G: ChatApi + 'static>(
             let online = remote.listener_online.load(Ordering::Relaxed);
             if online != remote_online {
                 remote_online = online;
-                surface.text(
-                    out,
-                    if online {
-                        "\nPhone connection restored.\n"
-                    } else {
-                        "\nPhone connection interrupted. Reconnecting.\n"
-                    },
-                )?;
+                surface.diagnostic(if online {
+                    "Phone connection restored."
+                } else {
+                    "Phone connection interrupted. Reconnecting."
+                });
                 dirty = true;
             }
             controls.active = receiver.is_some();
@@ -4662,7 +4585,7 @@ fn interactive<G: ChatApi + 'static>(
             )?;
             if remote.publisher.failed.load(Ordering::Relaxed) && !remote_delivery_reported {
                 remote_delivery_reported = true;
-                surface.error(out, "Phone updates stopped after a connection error.")?;
+                surface.diagnostic("Phone updates stopped after a connection error.");
                 dirty = true;
             }
         }
@@ -4875,10 +4798,10 @@ fn interactive<G: ChatApi + 'static>(
                     let message = event.data["message"].as_str().unwrap_or("");
                     match event.name.as_str() {
                         "progress" if !message.is_empty() => {
-                            surface.text(out, &format!("\nChild: {}\n", clean(message)))?;
+                            surface.work(&format!("Child: {}", clean(message)));
                         }
                         "completed" => {
-                            surface.text(out, "\nChild task completed.\n")?;
+                            surface.work("Child task completed.");
                             if child_tracker
                                 .as_mut()
                                 .is_some_and(|tracker| observe_child_lifecycle(tracker, &event))
@@ -4931,10 +4854,7 @@ fn interactive<G: ChatApi + 'static>(
                             &status,
                         );
                     }
-                    surface.text(
-                        out,
-                        &format!("\nChild status confirmed by Cortex: {status}.\n"),
-                    )?;
+                    surface.work(&format!("Child status confirmed by Cortex: {status}."));
                     dirty = true;
                 }
                 BoundChildMessage::Error(error) => {
@@ -5210,24 +5130,23 @@ fn interactive<G: ChatApi + 'static>(
                                     {
                                         surface.approval(out, action, false)?;
                                     } else if state.child_id.is_some() {
-                                        surface.text(
-                                            out,
-                                            &format!(
-                                                "\nChild · {} · started\n{}\n",
-                                                dispatched_request
-                                                    .as_ref()
-                                                    .and_then(|request| request.arguments["role"]
-                                                        .as_str())
-                                                    .map(clean)
-                                                    .unwrap_or_else(|| "task".to_owned()),
-                                                dispatched_request
-                                                    .as_ref()
-                                                    .and_then(|request| request.arguments["task"]
-                                                        .as_str())
-                                                    .map(clean)
-                                                    .unwrap_or_default()
-                                            ),
-                                        )?;
+                                        surface.work(&format!(
+                                            "Child · {} · started\n{}",
+                                            dispatched_request
+                                                .as_ref()
+                                                .and_then(
+                                                    |request| request.arguments["role"].as_str()
+                                                )
+                                                .map(clean)
+                                                .unwrap_or_else(|| "task".to_owned()),
+                                            dispatched_request
+                                                .as_ref()
+                                                .and_then(
+                                                    |request| request.arguments["task"].as_str()
+                                                )
+                                                .map(clean)
+                                                .unwrap_or_default()
+                                        ));
                                     }
                                 }
                                 if state.complete {
@@ -5336,7 +5255,7 @@ fn interactive<G: ChatApi + 'static>(
         {
             let prompt_intent = slash::classify(&prompt.text);
             if prompt_intent != slash::InputIntent::Prompt {
-                surface.begin_phone_turn(out)?;
+                surface.begin_input_turn(out, prompt.source)?;
                 surface.text(out, &format!("{}\n", clean(&prompt.text)))?;
                 match prompt_intent {
                     slash::InputIntent::Command(command) => {
@@ -5427,6 +5346,10 @@ fn interactive<G: ChatApi + 'static>(
                                     );
                                 }
                             }
+                            SlashAction::ShowLogs => {
+                                expanded = true;
+                                surface.latest_work(true);
+                            }
                             SlashAction::Continue => {}
                         }
                     }
@@ -5444,7 +5367,8 @@ fn interactive<G: ChatApi + 'static>(
                 dirty = true;
                 continue;
             }
-            surface.begin_phone_turn(out)?;
+            surface.work_turn(&prompt.text);
+            surface.begin_input_turn(out, prompt.source)?;
             surface.text(out, &format!("{}\n", clean(&prompt.text)))?;
             state = ChatState {
                 chat_id: chat.clone(),
@@ -5501,6 +5425,10 @@ fn interactive<G: ChatApi + 'static>(
             let command_suggestions = slash::suggestions(&editor.text);
             let visible_suggestions =
                 command_selection.visible(&command_suggestions, usize::from(height));
+            surface.set_link(remote.as_ref().map(|r| {
+                r.listener_online.load(Ordering::Relaxed)
+                    && !r.publisher.failed.load(Ordering::Relaxed)
+            }));
             surface.paint_with_commands(
                 out,
                 &state,
@@ -5532,7 +5460,10 @@ fn interactive<G: ChatApi + 'static>(
                 surface.resize(out, w, h)?;
                 height = h;
             }
-            Event::Paste(text) if receiver.is_none() => editor.insert(&text),
+            Event::Paste(text) if receiver.is_none() => {
+                surface.close_stats();
+                editor.insert(&text);
+            }
             Event::Key(key)
                 if !cfg!(target_os = "android")
                     && key.kind == KeyEventKind::Release
@@ -5579,26 +5510,39 @@ fn interactive<G: ChatApi + 'static>(
                     reports_key_releases,
                 );
                 let control = key.modifiers.contains(KeyModifiers::CONTROL);
+                if surface.stats_open() {
+                    match key.code {
+                        KeyCode::PageUp | KeyCode::Up => {
+                            surface.stats_page(false);
+                            continue;
+                        }
+                        KeyCode::PageDown | KeyCode::Down => {
+                            surface.stats_page(true);
+                            continue;
+                        }
+                        KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
+                            surface.close_stats();
+                            continue;
+                        }
+                        _ => surface.close_stats(),
+                    }
+                }
                 if expanded && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
                     surface.scroll_details(if key.code == KeyCode::PageUp { 1 } else { -1 });
                     continue;
                 }
                 if control && matches!(key.code, KeyCode::Char('o' | 'O')) {
                     expanded = !expanded;
+                    surface.latest_work(false);
                     #[cfg(test)]
                     tests::DETAIL_STATES.lock().unwrap().push(expanded);
                     continue;
                 }
                 if control && matches!(key.code, KeyCode::Char('t' | 'T')) {
-                    thinking_visible = !thinking_visible;
-                    surface.text(
-                        out,
-                        if thinking_visible {
-                            "\nServer-provided thinking is visible.\n"
-                        } else {
-                            "\nServer-provided thinking is hidden.\n"
-                        },
-                    )?;
+                    thinking_visible = !expanded || !thinking_visible;
+                    expanded = true;
+                    surface.latest_work(false);
+
                     continue;
                 }
                 if recording.is_some() {
@@ -5842,6 +5786,7 @@ fn interactive<G: ChatApi + 'static>(
                                     )?;
                                     continue;
                                 }
+                                let picking = matches!(command, SlashCommand::Resume(None));
                                 let action = execute_slash(
                                     command,
                                     &text,
@@ -5858,6 +5803,9 @@ fn interactive<G: ChatApi + 'static>(
                                     &mut surface,
                                     out,
                                 )?;
+                                if picking && !resume_choices.is_empty() {
+                                    editor.insert("/resume ");
+                                }
                                 match action {
                                     SlashAction::Quit => {
                                         surface.clear(out)?;
@@ -5892,6 +5840,10 @@ fn interactive<G: ChatApi + 'static>(
                                             &mut surface,
                                             out,
                                         )?;
+                                    }
+                                    SlashAction::ShowLogs => {
+                                        expanded = true;
+                                        surface.latest_work(true);
                                     }
                                     SlashAction::Continue => {}
                                 }
@@ -5938,6 +5890,7 @@ fn interactive<G: ChatApi + 'static>(
                         file_ids.append(&mut local_attachments);
                         editor.take();
                         pending_context_files = None;
+                        surface.work_turn(&text);
                         surface.begin_user_turn(out)?;
                         surface.text(out, &format!("{}\n", clean(&text)))?;
                         assistant_started = false;
@@ -6190,34 +6143,20 @@ mod tests {
     #[test]
     fn slash_stats_and_model_selection_use_real_cortex_contract_values() {
         let fixture = PaletteFixture;
-        let stats = stats_summary(Some(&fixture), Some("10000000-0000-4000-8000-000000000001"));
-        assert!(stats.contains("tokens input 120, output 35, total 155"));
-        assert!(stats.contains("history page (1 outputs with timing data): 1240 ms"));
-        assert!(stats.contains("input 48, output 16, total 64"));
-        assert!(stats.contains("4800 ms"));
-        let display =
-            stats_display_lines(Some(&fixture), Some("10000000-0000-4000-8000-000000000001"));
-        assert!(display.iter().any(|line| matches!(line, StatsDisplayLine::Table { headers, .. } if headers.contains(&"Success".into()))));
-        assert!(display.iter().any(|line| matches!(line, StatsDisplayLine::Bar { label, current: 120, total: 155, .. } if label == "Input share")));
-        assert!(display.iter().any(
-            |line| matches!(line, StatsDisplayLine::Text(text) if text.contains("rolling 24 h"))
-        ));
-        assert!(display.iter().any(|line| matches!(line,
-            StatsDisplayLine::Table { headers, rows }
-                if headers.len() == 2
-                    && headers[0] == "Metric"
-                    && headers[1] == "Value"
-                    && rows.iter().any(|row| row.len() == 2
-                        && row[0] == "Token coverage"
-                        && row[1] == "1/1 outputs")
-        )));
-        assert!(
-            display
-                .iter()
-                .rev()
-                .take(2)
-                .all(|line| matches!(line, StatsDisplayLine::Bar { .. }))
-        );
+        let group = |g| {
+            stats_summary(&stats_display_lines(
+                Some(&fixture),
+                Some("10000000-0000-4000-8000-000000000001"),
+                g,
+            ))
+        };
+        let overview = group(StatsGroup::Overview);
+        assert!(overview.contains("1240 ms") && overview.contains("120 / 155"));
+        assert!(!overview.contains("Expected timing"));
+        assert!(group(StatsGroup::Session).contains("Token coverage"));
+        assert!(group(StatsGroup::Runs).contains("Success"));
+        assert!(group(StatsGroup::Timing).contains("4800 ms"));
+        assert!(group(StatsGroup::Usage).contains("rolling 24 h"));
         assert_eq!(
             select_model(Some(&fixture), "cortex-t0").unwrap(),
             Some("cortex-t0".into())
@@ -6238,6 +6177,7 @@ mod tests {
         let lines = stats_display_lines(
             Some(&PaletteFixture),
             Some("10000000-0000-4000-8000-000000000001"),
+            StatsGroup::Overview,
         );
         surface.stats(&mut out, &lines).unwrap();
         let _ = crossterm::event::read().unwrap();
@@ -6255,6 +6195,10 @@ mod tests {
             updated_at: "2026-12-05T00:00:00Z".into(),
             model_id: None,
         }];
+        assert_eq!(resume_target("1", &chats), Ok(uuid.into()));
+        assert_eq!(resume_target("sAvEd", &chats), Ok(uuid.into()));
+        assert_eq!(resume_target(uuid, &chats), Ok(uuid.into()));
+        assert!(resume_target("saved", &[chats[0].clone(), chats[0].clone()]).is_err());
         assert_eq!(remote_resume_target(uuid, &chats), Ok(uuid.into()));
         assert!(remote_resume_target("not-a-uuid", &chats).is_err());
         assert!(remote_resume_target("20000000-0000-4000-8000-000000000002", &chats).is_err());
@@ -6270,13 +6214,18 @@ mod tests {
     fn remote_result_serialization_keeps_model_and_stats_text_in_bounded_typed_field() {
         let fixture = PaletteFixture;
         let prompt = QueuedRemotePrompt {
+            source: "Phone",
             command_id: 77,
             text: "/stats".into(),
             file_ids: Vec::new(),
         };
         for full_text in [
             model_summary(Some(&fixture), Some("cortex-t0")),
-            stats_summary(Some(&fixture), Some("10000000-0000-4000-8000-000000000001")),
+            stats_summary(&stats_display_lines(
+                Some(&fixture),
+                Some("10000000-0000-4000-8000-000000000001"),
+                StatsGroup::Overview,
+            )),
         ] {
             assert!(full_text.contains('\n'));
             let payload = command_result_payload(&prompt, "completed", &full_text);
@@ -6323,6 +6272,7 @@ mod tests {
     #[test]
     fn command_result_statuses_match_the_remote_contract_for_all_outcomes() {
         let prompt = QueuedRemotePrompt {
+            source: "Phone",
             command_id: 101,
             text: "/help".into(),
             file_ids: Vec::new(),
@@ -9466,9 +9416,10 @@ mod tests {
         }
 
         fn chats(&self) -> Result<Vec<ChatSummary>, ChatFailure> {
-            Ok(Vec::new())
+            Ok(vec![
+                self.history("10000000-0000-4000-8000-000000000001")?.chat,
+            ])
         }
-
         fn history(&self, _: &str) -> Result<ChatPage, ChatFailure> {
             Ok(ChatPage {
                 chat: ChatSummary {
