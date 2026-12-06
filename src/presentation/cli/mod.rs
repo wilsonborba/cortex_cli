@@ -1,6 +1,7 @@
 //! Inline terminal interaction. Commands parse, handlers coordinate,
 //! formatters render, and outputs define machine-facing responses.
 
+mod attachments;
 pub mod auth;
 pub mod brand;
 pub mod chat;
