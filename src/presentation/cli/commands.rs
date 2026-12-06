@@ -30,6 +30,7 @@ pub struct ChatOptions {
     pub resume_selector: bool,
     pub continue_latest: bool,
     pub remote_control: bool,
+    pub attachment_paths: Vec<String>,
     pub note_ids: Vec<String>,
     pub provider: Option<Provider>,
     pub model: Option<String>,
@@ -123,6 +124,13 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, ParseE
                 }
                 options.continue_latest = true;
             }
+            "--attach" => {
+                let path = args
+                    .next()
+                    .filter(|path| !path.is_empty())
+                    .ok_or(ParseError)?;
+                options.attachment_paths.push(path.clone());
+            }
             "--note-id" => {
                 let id = args.next().ok_or(ParseError)?;
                 if !crate::domain::models::chat::valid_id(id)
@@ -177,7 +185,10 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, ParseE
         return Err(ParseError);
     }
     if options.provider.is_some()
-        && (!options.note_ids.is_empty() || execution_mode_given || options.web)
+        && (!options.note_ids.is_empty()
+            || !options.attachment_paths.is_empty()
+            || execution_mode_given
+            || options.web)
     {
         return Err(ParseError);
     }

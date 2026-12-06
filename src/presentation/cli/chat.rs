@@ -661,6 +661,7 @@ struct LocalActionSession {
 
 #[derive(Default)]
 struct InteractiveRuntime {
+    attachments: Vec<String>,
     mode: ExecutionMode,
     web: bool,
     phone_api: Option<Arc<CortexClient>>,
@@ -2184,9 +2185,10 @@ fn execute_slash(
                 "completed",
             ),
             SlashCommand::Help => (
-                "Commands: /help, /status, /stats, /resume, /resume <number|UUID>, /model [id], /web on|off|fast|medium|deep, /memory on|off, /topic [text|clear], /thinking on|off, /rc on, /quit".to_owned(),
+                "Commands: /help, /status, /stats, /resume, /resume <number|UUID>, /model [id], /web on|off|fast|medium|deep, /memory on|off, /topic [text|clear], /thinking on|off, /rc on, /attach <file path>, /quit".to_owned(),
                 "completed",
             ),
+            SlashCommand::Attach(_) => ("Use /attach <file path> in the local terminal.".to_owned(), "unsupported"),
             SlashCommand::Status => (
                 format!("Next prompt settings: model {}; web {}; memory {}; topic {}; thinking {}. Phone control {}.",
                     agent_options.model_id.as_deref().unwrap_or("server default"),
@@ -4147,11 +4149,7 @@ impl RemoteCommandQueue {
                 RemoteEventKind::Prompt => match queued_remote_prompt(&event) {
                     Some(prompt) => {
                         accepted_prompt = Some(prompt);
-                        if controls.active {
-                            "prompt_queued"
-                        } else {
-                            "prompt_received"
-                        }
+                        "command_received"
                     }
                     None => "invalid_prompt",
                 },
@@ -4241,14 +4239,23 @@ impl RemoteCommandQueue {
                 self.retry_attempt = self.retry_attempt.saturating_add(1);
                 break;
             }
-            if remote
+            match remote
                 .commands
                 .acknowledge_command(&remote.session_id, event.id, status)
-                .is_err()
             {
-                self.retry_at = Instant::now() + reconnect_delay(self.retry_attempt);
-                self.retry_attempt = self.retry_attempt.saturating_add(1);
-                break;
+                Ok(()) => {}
+                Err(ChatFailure::Rejected(Some(1065))) => {
+                    remote.cursor.fetch_max(event.id, Ordering::Relaxed);
+                    self.pending.pop_front();
+                    self.seen.remove(&event.id);
+                    self.retry_attempt = 0;
+                    continue;
+                }
+                Err(_) => {
+                    self.retry_at = Instant::now() + reconnect_delay(self.retry_attempt);
+                    self.retry_attempt = self.retry_attempt.saturating_add(1);
+                    break;
+                }
             }
             self.retry_attempt = 0;
             self.retry_at = Instant::now();
@@ -4361,6 +4368,15 @@ pub fn execute(mut options: ChatOptions, out: &mut impl Write) -> io::Result<()>
     if options.continue_latest && chat.is_none() {
         return Err(failure("No Cortex conversation is available to continue."));
     }
+    let mut attachment_ids = Vec::new();
+    for path in options.attachment_paths {
+        let (name, id) = super::attachments::upload(api.as_ref(), std::path::Path::new(&path))
+            .map_err(failure)?;
+        if options.prompt.is_none() {
+            writeln!(out, "Attached {} to the next local prompt.", clean(&name))?;
+        }
+        attachment_ids.push(id);
+    }
     if let Some(prompt) = options.prompt {
         if history
             .as_ref()
@@ -4372,10 +4388,11 @@ pub fn execute(mut options: ChatOptions, out: &mut impl Write) -> io::Result<()>
         {
             return Err(failure(ChatFailure::RunningOutput));
         }
-        let files = upload_context(&context, false, |document| {
+        let mut files = upload_context(&context, false, |document| {
             api.upload_temporary_text("selected-annotations.txt", document)
         })
         .map_err(failure)?;
+        files.append(&mut attachment_ids);
         let mut state = ChatState {
             chat_id: chat.clone(),
             ..Default::default()
@@ -4410,6 +4427,7 @@ pub fn execute(mut options: ChatOptions, out: &mut impl Write) -> io::Result<()>
         telemetry,
         out,
         InteractiveRuntime {
+            attachments: attachment_ids,
             mode: options.execution_mode,
             web: options.web,
             phone_api: remote_api,
@@ -4570,6 +4588,7 @@ fn interactive<G: ChatApi + 'static>(
     let mut resume_choices = Vec::new();
     let mut thinking_visible = true;
     let mut context_uploaded = context.text.is_empty();
+    let mut local_attachments = runtime.attachments;
     let mut pending_context_files: Option<Vec<String>> = None;
     let mut expanded = false;
     let mut receiver: Option<mpsc::Receiver<Result<StreamEvent, ChatFailure>>> = None;
@@ -5387,6 +5406,11 @@ fn interactive<G: ChatApi + 'static>(
                                     &mut surface,
                                     out,
                                 )?;
+                                if switched {
+                                    local_attachments.clear();
+                                    pending_context_files = None;
+                                    context_uploaded = context.text.is_empty();
+                                }
                                 if let Some(publisher) = remote_publisher.as_ref() {
                                     let message = if switched {
                                         "Conversation resumed on CLI."
@@ -5749,10 +5773,14 @@ fn interactive<G: ChatApi + 'static>(
                         editor.insert("\n");
                     }
                     KeyCode::Enter => {
-                        if editor.text.trim().is_empty() {
-                            continue;
-                        }
-                        let text = editor.text.clone();
+                        let text = if editor.text.trim().is_empty() {
+                            if local_attachments.is_empty() {
+                                continue;
+                            }
+                            "Describe the attached files.".to_owned()
+                        } else {
+                            editor.text.clone()
+                        };
                         let suggestions = slash::suggestions(&text);
                         let visible = command_selection.visible(&suggestions, usize::from(height));
                         match slash::enter_intent(
@@ -5760,6 +5788,36 @@ fn interactive<G: ChatApi + 'static>(
                             visible,
                             command_selection.selected(visible.len()),
                         ) {
+                            slash::InputIntent::Command(SlashCommand::Attach(path)) => {
+                                if path.is_empty() {
+                                    surface.text(
+                                        out,
+                                        "\nUse /attach <file path>, then send your prompt.\n",
+                                    )?;
+                                } else {
+                                    let path = super::attachments::selected_path(&path);
+                                    match super::attachments::upload(api.as_ref(), &path) {
+                                        Ok((name, id)) => {
+                                            local_attachments.push(id);
+                                            surface.text(
+                                                out,
+                                                &format!(
+                                                    "\nAttached {} to the next local prompt.\n",
+                                                    clean(&name)
+                                                ),
+                                            )?;
+                                        }
+                                        Err(error) => {
+                                            surface.error(out, &error)?;
+                                            continue;
+                                        }
+                                    }
+                                }
+                                editor.take();
+                                command_selection.update(&editor.text);
+                                dirty = true;
+                                continue;
+                            }
                             slash::InputIntent::Command(command) => {
                                 editor.take();
                                 command_selection.update(&editor.text);
@@ -5807,6 +5865,7 @@ fn interactive<G: ChatApi + 'static>(
                                     }
                                     SlashAction::Resume(target) => {
                                         resume_choices.clear();
+                                        local_attachments.clear();
                                         pending_context_files = None;
                                         context_uploaded = context.text.is_empty();
                                         switch_to_conversation(
@@ -5845,7 +5904,7 @@ fn interactive<G: ChatApi + 'static>(
                             }
                             slash::InputIntent::Prompt => {}
                         }
-                        let file_ids = if let Some(files) = pending_context_files.as_ref() {
+                        let mut file_ids = if let Some(files) = pending_context_files.as_ref() {
                             files.clone()
                         } else {
                             match selected_context_files_for_submission(
@@ -5876,6 +5935,7 @@ fn interactive<G: ChatApi + 'static>(
                                 continue;
                             }
                         };
+                        file_ids.append(&mut local_attachments);
                         editor.take();
                         pending_context_files = None;
                         surface.begin_user_turn(out)?;
