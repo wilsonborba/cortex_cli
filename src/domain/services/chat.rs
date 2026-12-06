@@ -50,6 +50,14 @@ pub trait ChatApi: Send + Sync {
     fn clone_for_progress(&self) -> Option<std::sync::Arc<dyn ChatApi>> {
         None
     }
+    fn upload_attachment(
+        &self,
+        _name: &str,
+        _mime: &str,
+        _bytes: Vec<u8>,
+    ) -> Result<String, ChatFailure> {
+        Err(ChatFailure::InvalidInput)
+    }
     fn upload_temporary_text(&self, _name: &str, _text: &str) -> Result<String, ChatFailure> {
         Err(ChatFailure::SourceUnavailable)
     }
