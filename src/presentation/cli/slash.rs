@@ -1,11 +1,21 @@
 //! Small, truthful command registry for the inline prompt.
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatsGroup {
+    Overview,
+    Session,
+    Usage,
+    Runs,
+    Timing,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlashCommand {
     Help,
+    Logs,
     Attach(String),
     Status,
-    Stats,
+    Stats(StatsGroup),
     Models,
     SelectModel(String),
     WebStatus,
@@ -45,13 +55,18 @@ pub const COMMANDS: &[CommandSuggestion] = &[
         remote_safe: true,
     },
     CommandSuggestion {
+        command: "/logs",
+        description: "open session work and connection diagnostics",
+        remote_safe: false,
+    },
+    CommandSuggestion {
         command: "/stats",
-        description: "show available usage and run metrics",
+        description: "overview or group: session, usage, runs, timing",
         remote_safe: true,
     },
     CommandSuggestion {
         command: "/resume",
-        description: "list saved CLI chats locally; resume an owned chat by UUID",
+        description: "choose a saved conversation by number, ID, or title",
         remote_safe: true,
     },
     CommandSuggestion {
@@ -181,8 +196,13 @@ pub fn parse(input: &str) -> Result<Option<SlashCommand>, ParseError> {
         "/attach" => SlashCommand::Attach(String::new()),
         _ if input.starts_with("/attach ") => SlashCommand::Attach(input[8..].trim().to_owned()),
         "/help" => SlashCommand::Help,
+        "/logs" => SlashCommand::Logs,
         "/status" => SlashCommand::Status,
-        "/stats" => SlashCommand::Stats,
+        "/stats" => SlashCommand::Stats(StatsGroup::Overview),
+        "/stats session" => SlashCommand::Stats(StatsGroup::Session),
+        "/stats usage" => SlashCommand::Stats(StatsGroup::Usage),
+        "/stats runs" => SlashCommand::Stats(StatsGroup::Runs),
+        "/stats timing" => SlashCommand::Stats(StatsGroup::Timing),
         "/model" => SlashCommand::Models,
         "/web" => SlashCommand::WebStatus,
         "/web on" => SlashCommand::SetWeb {
@@ -267,6 +287,7 @@ pub fn valid_token(input: &str) -> Option<&'static str> {
         .then_some(match token {
             "/attach" => "/attach",
             "/help" => "/help",
+            "/logs" => "/logs",
             "/status" => "/status",
             "/stats" => "/stats",
             "/resume" => "/resume",
@@ -298,7 +319,8 @@ pub fn complete(suggestion: &CommandSuggestion) -> String {
 
 pub fn remote_safe(input: &str) -> bool {
     let input = input.trim();
-    if input.starts_with("/model ") || input.starts_with("/topic ") {
+    if input.starts_with("/model ") || input.starts_with("/topic ") || input.starts_with("/stats ")
+    {
         return parse(input).is_ok_and(|command| command.is_some());
     }
     if let Some(id) = input.strip_prefix("/resume ") {
@@ -397,7 +419,10 @@ mod tests {
         assert_eq!(parse("/helpful"), Err(ParseError));
         assert_eq!(parse("/unknown"), Err(ParseError));
         assert_eq!(parse("/rc off"), Err(ParseError));
-        assert_eq!(parse("/stats"), Ok(Some(SlashCommand::Stats)));
+        assert_eq!(
+            parse("/stats"),
+            Ok(Some(SlashCommand::Stats(StatsGroup::Overview)))
+        );
         assert_eq!(parse("/resume"), Ok(Some(SlashCommand::Resume(None))));
         assert_eq!(
             parse("/resume 2"),

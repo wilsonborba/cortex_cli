@@ -170,13 +170,11 @@ conversation directly. An explicit conversation shows its full saved history
 before the next prompt.
 
 Press Enter to send the prompt. Pasted line breaks stay in the prompt and do not
-send it. Ctrl+O expands or collapses real server activity for this session.
+send it. Compact mode shows the current step while working. When it finishes, the prompt and answer stay in the transcript. Ctrl+O opens or closes the session work history. Use PageUp and PageDown to browse, or type `/logs` to include connection diagnostics. The footer shows the conversation, launch directory and remote connection status. Input source labels appear above the prompt. Saved messages without source metadata use the label Input.
 Type `/` to browse implemented commands; use Up/Down to choose, Tab to
 complete, and Esc to close suggestions. `/help` lists commands. `/status`
-shows next-prompt settings, and `/stats` shows server-reported current-chat,
-usage, run, and timing metrics as terminal tables and token bars; partial or
-unavailable values stay marked. `/resume` lists saved CLI conversations and
-`/resume <number|UUID>` selects one without starting a model turn. `/model`
+shows next-prompt settings, and `/stats` opens a short overview with bordered tables and colored bars. Use `/stats session`, `/stats usage`, `/stats runs`, or `/stats timing` for details. Page through the view with PgUp/PgDn and close it with Esc. `/resume` lists saved CLI conversations and
+`/resume <number|ID|title>` selects one without starting a model turn. `/model`
 lists the current Cortex model catalog and `/model <id>` selects an available
 profile for the next prompt. `/web on|off|fast|medium|deep`, `/memory on|off`,
 and `/thinking on|off` set canonical next-input options; `/topic <text>` sets
@@ -212,7 +210,7 @@ connection failure. Before acceptance, Ctrl+C disconnects; the remote request
 may continue. Resume a running conversation without a new prompt to replay and
 follow its output. Interactive sessions can read/search project files, propose
 changes, run approved commands and delegate bounded child work. The CLI records
-actual operations and results in the transcript; Ctrl+O expands their details.
+operations and results in the session work history.
 
 The default permission mode is `ask`: project reads run directly; changes,
 commands and child work ask for a decision. `--permissions read-only` denies

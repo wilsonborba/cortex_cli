@@ -771,16 +771,15 @@ pub fn activity_lines(
     elapsed: Option<Duration>,
     height: usize,
 ) -> Vec<String> {
-    activity_lines_scrolled(
-        state,
-        expanded,
-        elapsed,
-        height,
-        usize::MAX / 4,
-        0,
-        &[],
-        true,
-    )
+    let mut log = WorkLog::default();
+    log.snapshot(state);
+    let mut lines = if expanded {
+        log.page(0, height.saturating_sub(4).max(1), 120, false)
+    } else {
+        vec![]
+    };
+    lines.extend(active_status(state, elapsed, expanded));
+    lines
 }
 
 fn action_task_description(
@@ -827,18 +826,11 @@ fn action_task_description(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn activity_lines_scrolled(
-    state: &ChatState,
-    expanded: bool,
-    elapsed: Option<Duration>,
-    height: usize,
-    columns: usize,
-    detail_page: usize,
-    committed_operations: &[crate::domain::services::chat::OperationTranscriptEntry],
-    thinking_visible: bool,
-) -> Vec<String> {
-    let mut lines = if let Some(action) = state.pending_action.as_ref() {
+fn active_status(state: &ChatState, elapsed: Option<Duration>, expanded: bool) -> Vec<String> {
+    if elapsed.is_none() || state.complete {
+        return Vec::new();
+    }
+    let lines = if let Some(action) = state.pending_action.as_ref() {
         let (verb, target) = action_task_description(&action.request);
         let status = match action.receipt.status.as_str() {
             "pending" => "Waiting for approval",
@@ -850,11 +842,7 @@ fn activity_lines_scrolled(
             .unwrap_or_default();
         vec![format!("  • {status} · {verb} {target}{elapsed}")]
     } else if state.complete {
-        let mut line = "  • Complete".to_owned();
-        if let Some(total_ms) = state.total_ms {
-            line.push_str(&format!(" · {:.1}s", total_ms as f64 / 1000.0));
-        }
-        vec![line]
+        Vec::new()
     } else if let Some(time) = elapsed {
         let task = if state.execution_waiting {
             "Waiting for previous operation"
@@ -874,7 +862,7 @@ fn activity_lines_scrolled(
             }
         };
         let mut line = format!("  • {task} · {:.1}s", time.as_secs_f64());
-        if let Some(expected) = state.expected_ms.filter(|n| *n > 0) {
+        if expanded && let Some(expected) = state.expected_ms.filter(|n| *n > 0) {
             line.push_str(&format!(
                 "  recent average {:.1}s",
                 expected as f64 / 1000.0
@@ -884,134 +872,85 @@ fn activity_lines_scrolled(
     } else {
         Vec::new()
     };
-    let count = height
-        .saturating_sub(if lines.is_empty() { 4 } else { 5 })
-        .min(8);
-    let max_operations = if expanded && height < 20 {
-        1
-    } else {
-        count.min(4)
-    };
-    let mut visible_operations = Vec::new();
-    if expanded {
-        visible_operations.extend(state.operations.iter().rev().take(max_operations).rev());
-    } else {
-        let mut uncommitted = committed_operations.to_vec();
-        for entry in &state.operations {
-            if let Some(index) = uncommitted.iter().position(|committed| committed == entry) {
-                uncommitted.remove(index);
-            } else {
-                visible_operations.push(entry);
-            }
-        }
-        if visible_operations.len() > max_operations {
-            visible_operations.drain(..visible_operations.len() - max_operations);
-        }
+    lines
+}
+
+/// Only the work view owns these lines. Redrawing or closing it never commits
+/// them to terminal scrollback. Keep memory bounded for long-running sessions.
+#[derive(Default)]
+struct WorkLog {
+    lines: std::collections::VecDeque<(String, bool)>,
+    bytes: usize,
+    truncated: bool,
+}
+
+impl WorkLog {
+    fn push(&mut self, text: &str) {
+        self.add(text, false);
     }
-    let detail_budget = height
-        .saturating_sub(5 + lines.len() + visible_operations.len() * 2 + 1)
-        .min(64);
-    let operation_rows = visible_operations
-        .iter()
-        .enumerate()
-        .flat_map(|(index, entry)| {
-            let show_details = expanded && index + 1 == visible_operations.len();
-            let mut rows = operation_rows(entry, show_details, detail_page, detail_budget, columns);
-            if expanded && committed_operations.contains(entry) {
-                // The permanent transcript already owns the operation header
-                // and outcome. Details are an attachment to it, not a new job.
-                if show_details {
-                    rows.drain(..2);
-                    rows.insert(0, format!("    Output · {}", clean(&entry.target)));
-                } else {
-                    rows.clear();
+
+    fn add(&mut self, text: &str, diagnostic: bool) {
+        for row in clean(text).lines() {
+            let line = row.to_owned();
+            self.bytes += line.len();
+            self.lines.push_back((line, diagnostic));
+            while self.lines.len() > 16384 || self.bytes > 4 * 1024 * 1024 {
+                if let Some(removed) = self.lines.pop_front() {
+                    self.bytes -= removed.0.len();
+                    self.truncated = true;
                 }
             }
-            rows
-        })
-        .collect::<Vec<_>>();
-    lines.extend(operation_rows);
-    lines.extend(
-        state
-            .notices
+        }
+    }
+
+    fn result(&mut self, entry: &crate::domain::services::chat::OperationTranscriptEntry) {
+        self.push(&operation_header(entry));
+        self.push(&format!("    └ {}", operation_outcome(entry)));
+        for line in entry.output.lines() {
+            self.push(&format!("      {line}"));
+        }
+    }
+
+    fn snapshot(&mut self, state: &ChatState) {
+        for entry in &state.activity {
+            self.push(&activity_summary(entry));
+        }
+        for notice in &state.notices {
+            self.push(&format!("  ! Notice {notice}"));
+        }
+        for operation in &state.operations {
+            self.result(operation);
+        }
+    }
+
+    fn page(&self, offset: usize, capacity: usize, width: usize, diagnostics: bool) -> Vec<String> {
+        if capacity == 0 {
+            return vec![];
+        }
+        let older = self
+            .truncated
+            .then_some("Earlier work is outside the retained history.");
+        let rows = self
+            .lines
             .iter()
             .rev()
-            .take(4)
-            .rev()
-            .map(|notice| format!("  ! Notice {notice}")),
-    );
-    let visible_activity = state
-        .activity
-        .iter()
-        .filter(|entry| {
-            expanded
-                && entry.as_str() != "accept: started"
-                && !(state.task == Some("Reading attached file")
-                    && entry.contains(" (file.read.page)"))
-        })
-        .collect::<Vec<_>>();
-    lines.extend(
-        visible_activity
-            .iter()
-            .rev()
-            .take(
-                count.saturating_sub(visible_operations.len().min(4) + state.notices.len().min(4)),
-            )
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .flat_map(|entry| activity_rows(entry)),
-    );
-    if thinking_visible && !state.thinking.is_empty() {
-        let normalized = clean(&state.thinking).replace(['\n', '\r'], " ");
-        let preview = normalized
-            .graphemes(true)
-            .rev()
-            .take(180)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect::<String>();
-        let prefix = if normalized.graphemes(true).count() > 180 {
-            "…"
-        } else {
-            ""
-        };
-        lines.push(format!("  ◦ Thinking  {prefix}{preview}"));
+            .filter(|(_, diagnostic)| diagnostics || !diagnostic)
+            .map(|(line, _)| line.as_str())
+            .chain(older)
+            .flat_map(|line| wrapped_indented(line, width).into_iter().rev());
+        // If resizing leaves the offset beyond the oldest line, keep the first page visible.
+        let mut page = std::collections::VecDeque::with_capacity(capacity);
+        for (index, row) in rows.enumerate() {
+            if index >= offset.saturating_add(capacity) {
+                break;
+            }
+            if page.len() == capacity {
+                page.pop_back();
+            }
+            page.push_front(row);
+        }
+        page.into_iter().collect()
     }
-    if !lines.is_empty() || elapsed.is_some() || !state.thinking.is_empty() {
-        lines.push(if elapsed.is_some() && !state.complete {
-            let control = if state.output_id.is_some() {
-                "Ctrl+C stop"
-            } else {
-                "Ctrl+C disconnect"
-            };
-            let thinking = if state.thinking.is_empty() {
-                ""
-            } else if thinking_visible {
-                "   Ctrl+T hide thinking"
-            } else {
-                "   Ctrl+T show thinking"
-            };
-            format!(
-                "    Ctrl+O {}   {control}{thinking}",
-                if expanded { "hide details" } else { "details" }
-            )
-        } else {
-            let thinking = if state.thinking.is_empty() {
-                ""
-            } else if thinking_visible {
-                "   Ctrl+T hide thinking"
-            } else {
-                "   Ctrl+T show thinking"
-            };
-            format!(
-                "    Ctrl+O {}{thinking}",
-                if expanded { "hide details" } else { "details" }
-            )
-        });
-    }
-    lines
 }
 
 fn activity_summary(text: &str) -> String {
@@ -1068,77 +1007,6 @@ fn activity_summary(text: &str) -> String {
             }
         }
     }
-}
-
-fn operation_rows(
-    entry: &crate::domain::services::chat::OperationTranscriptEntry,
-    expanded: bool,
-    detail_page: usize,
-    detail_budget: usize,
-    columns: usize,
-) -> Vec<String> {
-    let elapsed = if entry.elapsed_ms > 0 {
-        format!(" · {:.1}s", entry.elapsed_ms as f64 / 1000.0)
-    } else {
-        String::new()
-    };
-    let verb = operation_verb(entry);
-    let mut rows = vec![format!("  • {verb} {}{elapsed}", clean(&entry.target))];
-    rows.push(format!("    └ {}", operation_outcome(entry)));
-    if expanded {
-        let output = entry.output.lines().collect::<Vec<_>>();
-        if output.is_empty() {
-            rows.push("      No output".to_owned());
-            return rows;
-        }
-        let wrap_width = columns.saturating_sub(1).max(1);
-        let mut wrapped_output = Vec::new();
-        for (line_index, line) in output.iter().enumerate() {
-            let cleaned = clean(line);
-            let display_line = if matches!(entry.kind.as_str(), "Read" | "Search") {
-                cleaned
-            } else {
-                format!("{}: {cleaned}", line_index + 1)
-            };
-            let wrapped_line = wrapped_indented(&format!("      {display_line}"), wrap_width);
-            for (fragment_index, fragment) in wrapped_line.into_iter().enumerate() {
-                wrapped_output.push((line_index + 1, fragment_index > 0, fragment));
-            }
-        }
-        let page_capacity = detail_budget.saturating_sub(3).max(1);
-        let max_offset = wrapped_output.len().saturating_sub(1);
-        let offset = detail_page.saturating_mul(page_capacity).min(max_offset);
-        let end = wrapped_output.len().saturating_sub(offset);
-        let start = end.saturating_sub(page_capacity);
-        let first_source = wrapped_output[start].0;
-        let last_source = wrapped_output[end.saturating_sub(1)].0;
-        rows.push(format!(
-            "      Output lines {first_source}–{last_source} of {}",
-            output.len()
-        ));
-        if start > 0 {
-            rows.push(format!(
-                "      … {} earlier lines · PageUp",
-                first_source - 1
-            ));
-        }
-        for (line_number, continuation, fragment) in &wrapped_output[start..end] {
-            if *continuation {
-                rows.push(format!("         {}", fragment.trim_start()));
-            } else {
-                rows.push(fragment.clone());
-            }
-            let _ = line_number;
-        }
-        if end < wrapped_output.len() {
-            let first_later = wrapped_output[end].0;
-            rows.push(format!(
-                "      … lines {first_later}–{} later · PageDown",
-                output.len()
-            ));
-        }
-    }
-    rows
 }
 
 fn operation_verb(entry: &crate::domain::services::chat::OperationTranscriptEntry) -> String {
@@ -1431,10 +1299,6 @@ fn render_activity_line(
     write!(out, "{line}")
 }
 
-fn activity_rows(text: &str) -> Vec<String> {
-    vec![format!("  {}", activity_summary(text))]
-}
-
 /// Keep the actual physical footer visible. Transcript rows are never erased by
 /// this selection; full tool details remain in the existing details pager.
 fn panel_window(rows: usize, footer: usize, budget: usize, cursor: Option<usize>) -> Vec<usize> {
@@ -1459,6 +1323,117 @@ fn panel_window(rows: usize, footer: usize, budget: usize, cursor: Option<usize>
     keep
 }
 
+fn stats_rows(lines: &[StatsDisplayLine], width: usize) -> Vec<(String, Option<Color>)> {
+    let mut out = Vec::new();
+    for line in lines {
+        match line {
+            StatsDisplayLine::Text(text) => out.extend(
+                display_wrap_words(&clean(text), width)
+                    .into_iter()
+                    .map(|s| (s, Some(Color::Cyan))),
+            ),
+            StatsDisplayLine::Bar {
+                label,
+                value,
+                current,
+                total,
+                color,
+            } => {
+                let label = clipped(&format!("{label}  {value}"), width);
+                let n = width.saturating_sub(label.width() + 1).clamp(1, 20);
+                let filled = if *total == 0 {
+                    0
+                } else {
+                    (((*current).min(*total) as f64 / *total as f64) * n as f64).round() as usize
+                };
+                let bar = format!("{}{}", "█".repeat(filled), "░".repeat(n - filled));
+                let tint = Some(match color {
+                    StatsBarColor::Input => Color::Cyan,
+                    StatsBarColor::Output => Color::Magenta,
+                    StatsBarColor::Success => Color::Green,
+                });
+                if label.width() + 1 + n <= width {
+                    out.push((format!("{label} {bar}"), tint));
+                } else {
+                    out.push((label, None));
+                    out.push((bar, tint));
+                }
+            }
+            StatsDisplayLine::Table { headers, rows } if !headers.is_empty() => {
+                let mut sizes = headers.iter().map(|s| s.width()).collect::<Vec<_>>();
+                for row in rows {
+                    for (n, v) in sizes.iter_mut().zip(row) {
+                        *n = (*n).max(v.width());
+                    }
+                }
+                if sizes.len() > 2 && sizes.iter().sum::<usize>() + 3 * sizes.len() + 1 > width {
+                    for row in rows {
+                        let fields = headers
+                            .iter()
+                            .cloned()
+                            .zip(row.iter().cloned())
+                            .map(|(k, v)| vec![k, v])
+                            .collect::<Vec<_>>();
+                        out.extend(stats_rows(
+                            &[StatsDisplayLine::Table {
+                                headers: vec!["Metric".into(), "Value".into()],
+                                rows: fields,
+                            }],
+                            width,
+                        ));
+                    }
+                    continue;
+                }
+                let budget = width.saturating_sub(3 * sizes.len() + 1).max(sizes.len());
+                while sizes.iter().sum::<usize>() > budget {
+                    let Some(n) = sizes.iter_mut().max() else {
+                        break;
+                    };
+                    *n = n.saturating_sub(1);
+                }
+                let rule = |a: &str, b: &str, c: &str| {
+                    format!(
+                        "{a}{}{c}",
+                        sizes
+                            .iter()
+                            .map(|n| "─".repeat(n + 2))
+                            .collect::<Vec<_>>()
+                            .join(b)
+                    )
+                };
+                out.push((rule("┌", "┬", "┐"), None));
+                for (index, row) in std::iter::once(headers).chain(rows.iter()).enumerate() {
+                    let cells: Vec<_> = sizes
+                        .iter()
+                        .enumerate()
+                        .map(|(i, n)| {
+                            display_wrap_words(
+                                &clean(row.get(i).map_or("", String::as_str)),
+                                (*n).max(1),
+                            )
+                        })
+                        .collect();
+                    for part in 0..cells.iter().map(Vec::len).max().unwrap_or(1).max(1) {
+                        let text = cells
+                            .iter()
+                            .zip(&sizes)
+                            .map(|(v, n)| display_pad(v.get(part).map_or("", String::as_str), *n))
+                            .collect::<Vec<_>>()
+                            .join(" │ ");
+                        out.push((format!("│ {text} │"), (index == 0).then_some(Color::Cyan)));
+                    }
+                    if index < rows.len() {
+                        out.push((rule("├", "┼", "┤"), None));
+                    }
+                }
+                out.push((rule("└", "┴", "┘"), None));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 pub struct Surface {
     columns: usize,
     height: usize,
@@ -1467,16 +1442,22 @@ pub struct Surface {
     panel_cursor_row: u16,
     panel_cursor_column: u16,
     panel_line_widths: Vec<usize>,
-    panel_composer_start: Option<usize>,
     message_indent: String,
     has_transcript_block: bool,
     message_band: bool,
     colour: bool,
-    detail_page: usize,
+    detail_offset: usize,
+    detail_capacity: usize,
+    stats_view: Option<Vec<StatsDisplayLine>>,
+    stats_offset: usize,
+    work: WorkLog,
+    diagnostics: bool,
+    title: String,
+    directory: String,
+    link: Option<bool>,
     awaiting_approval: bool,
     response: Markdown,
     child_response: Markdown,
-    committed_operations: Vec<crate::domain::services::chat::OperationTranscriptEntry>,
 }
 impl Surface {
     pub fn new(columns: u16, height: u16, colour: bool) -> Self {
@@ -1488,216 +1469,119 @@ impl Surface {
             panel_cursor_row: 0,
             panel_cursor_column: 0,
             panel_line_widths: Vec::new(),
-            panel_composer_start: None,
             message_indent: String::new(),
             has_transcript_block: false,
             message_band: false,
             colour,
-            detail_page: 0,
+            detail_offset: 0,
+            detail_capacity: 1,
+            stats_view: None,
+            stats_offset: 0,
+            work: WorkLog::default(),
+            diagnostics: false,
+            title: String::new(),
+            directory: std::env::current_dir()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            link: None,
             awaiting_approval: false,
             response: Markdown::default(),
             child_response: Markdown::default(),
-            committed_operations: Vec::new(),
         }
     }
 
     /// Forget view-only details from the previous conversation while leaving
     /// already printed scrollback intact.
     pub fn reset_conversation_state(&mut self) {
-        self.detail_page = 0;
+        self.detail_offset = 0;
         self.awaiting_approval = false;
         self.response = Markdown::default();
         self.child_response = Markdown::default();
-        self.committed_operations.clear();
+        self.work = WorkLog::default();
+        self.title.clear();
+        self.diagnostics = false;
     }
 
-    /// Render server-reported statistics in normal scrollback, adapting each
-    /// table row and character bar to the current terminal width.
-    pub fn stats(&mut self, out: &mut impl Write, lines: &[StatsDisplayLine]) -> io::Result<()> {
+    pub fn resume_list(&mut self, out: &mut impl Write, menu: &str) -> io::Result<()> {
         self.flush_responses(out)?;
         self.clear(out)?;
         self.message_indent.clear();
-        self.message_band = false;
-        if self.colour {
-            queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
-        }
-        for line in lines {
-            match line {
-                StatsDisplayLine::Text(text) => {
-                    for part in display_wrap_words(&clean(text), self.columns.saturating_sub(1)) {
-                        self.raw_text(out, &format!("\n{part}\n"))?;
-                    }
-                }
-                StatsDisplayLine::Table { headers, rows } => {
-                    self.stats_table(out, headers, rows)?;
-                }
-                StatsDisplayLine::Bar {
-                    label,
-                    value,
-                    current,
-                    total,
-                    color,
-                } => {
-                    self.stats_bar(out, label, value, *current, *total, *color)?;
-                }
-            }
-        }
-        self.has_transcript_block = true;
         self.raw_text(out, "\n")?;
-        out.flush()
-    }
-
-    fn stats_table(
-        &mut self,
-        out: &mut impl Write,
-        headers: &[String],
-        rows: &[Vec<String>],
-    ) -> io::Result<()> {
-        if headers.is_empty() {
-            return Ok(());
-        }
-        let headers = headers.iter().map(|value| clean(value)).collect::<Vec<_>>();
-        let rows = rows
-            .iter()
-            .map(|row| row.iter().map(|value| clean(value)).collect::<Vec<_>>())
-            .collect::<Vec<_>>();
-        let mut widths = headers
-            .iter()
-            .map(|value| value.width())
-            .collect::<Vec<_>>();
-        for row in &rows {
-            for (index, value) in row.iter().enumerate().take(widths.len()) {
-                widths[index] = widths[index].max(value.width());
+        for line in menu.lines() {
+            if self.colour && (line.starts_with("Saved") || line.trim_start().starts_with('[')) {
+                queue!(
+                    out,
+                    SetForegroundColor(Color::Cyan),
+                    SetAttribute(Attribute::Bold)
+                )?;
             }
-        }
-        let table_width = widths.iter().sum::<usize>() + widths.len().saturating_sub(1) * 2 + 2;
-        if table_width <= self.columns.saturating_sub(2) {
-            self.raw_text(out, "\n  ")?;
-            if self.colour {
-                if let Some(theme) = terminal_theme() {
-                    queue!(
-                        out,
-                        SetForegroundColor(theme.command),
-                        SetAttribute(Attribute::Bold)
-                    )?;
-                } else {
-                    queue!(
-                        out,
-                        SetForegroundColor(Color::Magenta),
-                        SetAttribute(Attribute::Bold)
-                    )?;
-                }
-            }
-            self.raw_text(
-                out,
-                &headers
-                    .iter()
-                    .enumerate()
-                    .map(|(index, header)| display_pad(header, widths[index]))
-                    .collect::<Vec<_>>()
-                    .join("  "),
-            )?;
+            self.raw_text(out, line)?;
             if self.colour {
                 queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
             }
-            self.raw_text(out, "\n  ")?;
-            self.raw_text(
-                out,
-                &widths
-                    .iter()
-                    .map(|width| "─".repeat(*width))
-                    .collect::<Vec<_>>()
-                    .join("  "),
-            )?;
             self.raw_text(out, "\n")?;
-            for row in &rows {
-                self.raw_text(out, "  ")?;
-                self.raw_text(
-                    out,
-                    &row.iter()
-                        .enumerate()
-                        .take(widths.len())
-                        .map(|(index, value)| display_pad(value, widths[index]))
-                        .collect::<Vec<_>>()
-                        .join("  "),
-                )?;
-                self.raw_text(out, "\n")?;
-            }
-        } else {
-            for row in &rows {
-                if let Some((first_header, first_value)) = headers.first().zip(row.first()) {
-                    self.raw_text(out, &format!("\n  {first_header}:\n"))?;
-                    for part in display_wrap_words(first_value, self.columns.saturating_sub(6)) {
-                        self.raw_text(out, &format!("      {part}\n"))?;
-                    }
-                }
-                for (header, value) in headers.iter().skip(1).zip(row.iter().skip(1)) {
-                    self.raw_text(out, &format!("    {header}:\n"))?;
-                    for part in display_wrap_words(value, self.columns.saturating_sub(6)) {
-                        self.raw_text(out, &format!("      {part}\n"))?;
-                    }
-                }
-            }
         }
-        Ok(())
+        self.raw_text(out, "\nChoose a number, ID, or title.\n")
     }
 
-    fn stats_bar(
-        &mut self,
-        out: &mut impl Write,
-        label: &str,
-        value: &str,
-        current: u64,
-        total: u64,
-        color: StatsBarColor,
-    ) -> io::Result<()> {
-        let line_width = self.columns.saturating_sub(1).max(1);
-        if self.columns < 32 {
-            for part in display_wrap_words(&format!("  {label}:"), line_width) {
-                self.raw_text(out, &format!("\n{part}\n"))?;
-            }
-            for part in display_wrap_words(&format!("    {value}"), line_width) {
-                self.raw_text(out, &format!("{part}\n"))?;
-            }
-        } else {
-            let heading = format!("  {label}: {value}");
-            for part in display_wrap_words(&heading, line_width) {
-                self.raw_text(out, &format!("\n{part}\n"))?;
-            }
-        }
-        self.raw_text(out, "  ")?;
-        let width = self.columns.saturating_sub(6).clamp(1, 28);
-        let filled = if total == 0 {
-            0
-        } else {
-            ((current.min(total) as f64 / total as f64) * width as f64)
-                .round()
-                .clamp(0.0, width as f64) as usize
-        };
-        if self.colour && filled > 0 {
-            let theme = terminal_theme();
-            let color = match color {
-                StatsBarColor::Input => theme.map_or(Color::Cyan, |theme| theme.path),
-                StatsBarColor::Output => theme.map_or(Color::Magenta, |theme| theme.command),
-                StatsBarColor::Success => theme.map_or(Color::Green, |theme| theme.success),
-            };
-            queue!(out, SetForegroundColor(color))?;
-        }
-        self.raw_text(out, &"█".repeat(filled))?;
-        if self.colour && filled > 0 {
-            queue!(out, ResetColor)?;
-        }
-        if self.colour && width > filled {
-            let empty = terminal_theme().map_or(Color::DarkGrey, |theme| theme.placeholder);
-            queue!(out, SetForegroundColor(empty))?;
-        }
-        self.raw_text(out, &"░".repeat(width - filled))?;
-        if self.colour {
-            queue!(out, ResetColor)?;
-        }
-        self.raw_text(out, "\n")?;
-        Ok(())
+    pub fn stats(&mut self, out: &mut impl Write, lines: &[StatsDisplayLine]) -> io::Result<()> {
+        self.flush_responses(out)?;
+        self.stats_view = Some(lines.to_vec());
+        self.stats_offset = 0;
+        self.paint_stats(out)
     }
+
+    pub fn stats_open(&self) -> bool {
+        self.stats_view.is_some()
+    }
+    pub fn close_stats(&mut self) {
+        self.stats_view = None;
+    }
+    pub fn stats_page(&mut self, down: bool) {
+        let n = self.height.saturating_sub(5).max(1);
+        self.stats_offset = if down {
+            self.stats_offset.saturating_add(n)
+        } else {
+            self.stats_offset.saturating_sub(n)
+        };
+    }
+    fn paint_stats(&mut self, out: &mut impl Write) -> io::Result<()> {
+        self.clear(out)?;
+        let width = self.columns.saturating_sub(1);
+        let rows = stats_rows(self.stats_view.as_deref().unwrap_or_default(), width);
+        let cap = self.height.saturating_sub(5).max(1);
+        self.stats_offset = self.stats_offset.min(rows.len().saturating_sub(cap));
+        let mut shown = vec![("Statistics".to_string(), Some(Color::Cyan))];
+        shown.extend(rows.iter().skip(self.stats_offset).take(cap).cloned());
+        shown.push((
+            clipped("/stats session · usage · runs · timing", width),
+            None,
+        ));
+        let help = if rows.len() > cap {
+            "PgUp/PgDn browse · Esc close"
+        } else {
+            "Esc close"
+        };
+        shown.push((clipped(help, width), None));
+        for (text, color) in shown {
+            write!(out, "\r\n")?;
+            if self.colour
+                && let Some(color) = color
+            {
+                queue!(out, SetForegroundColor(color))?;
+            }
+            write!(out, "{text}")?;
+            if self.colour {
+                queue!(out, ResetColor)?;
+            }
+            self.panel_line_widths.push(text.width());
+        }
+        self.panel_rows = self.panel_line_widths.len() as u16;
+        self.panel_cursor_row = self.panel_rows.saturating_sub(1);
+        self.panel_cursor_column = self.panel_line_widths.last().copied().unwrap_or(0) as u16;
+        out.flush()
+    }
+
     pub fn clear(&mut self, out: &mut impl Write) -> io::Result<()> {
         if self.panel_rows > 0 {
             let below = self
@@ -1780,6 +1664,7 @@ impl Surface {
     }
 
     pub fn error(&mut self, out: &mut impl Write, message: &str) -> io::Result<()> {
+        self.diagnostic(message);
         self.flush_responses(out)?;
         self.clear(out)?;
         self.message_indent.clear();
@@ -1875,85 +1760,146 @@ impl Surface {
     }
 
     pub fn begin_user_turn(&mut self, out: &mut impl Write) -> io::Result<()> {
-        self.begin_turn(out, "› You", true, false)
+        self.begin_input_turn(out, "CLI")
     }
 
-    /// Print the durable start of a real local operation before it runs.
+    pub fn record_event(&mut self, state: &ChatState, event: &str) {
+        match event {
+            "stage" | "step" | "sources" | "memories" | "tool_context_accepted" => {
+                if let Some(line) = state.activity.last() {
+                    self.work.push(&activity_summary(line));
+                }
+            }
+            "notice" => {
+                if let Some(notice) = state.notices.last() {
+                    self.work.push(&format!("  ! Notice {notice}"));
+                }
+            }
+            "done" => {
+                if let Some(ms) = state.total_ms {
+                    self.work
+                        .push(&format!("  • Complete · {:.1}s", ms as f64 / 1000.0));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn title(&mut self, title: &str) {
+        self.title = clipped(title.trim(), 120);
+    }
+
+    pub fn set_link(&mut self, link: Option<bool>) {
+        self.link = link;
+    }
+
+    pub fn diagnostic(&mut self, text: &str) {
+        self.work.add(text, true);
+    }
+
+    fn footer(&self) -> (String, String, String) {
+        let width = self.columns.saturating_sub(1);
+        let status = match self.link {
+            Some(true) => "● Remote connected",
+            Some(false) => "● Remote disconnected",
+            None => "○ Remote off",
+        };
+        let status = clipped(status, width);
+        let left_width = width.saturating_sub(status.width() + 1);
+        let title = if self.title.is_empty() {
+            "New conversation"
+        } else {
+            &self.title
+        };
+        let title = clipped(title, left_width);
+        let left = format!(
+            "{title}{}",
+            " ".repeat(width.saturating_sub(title.width() + status.width()))
+        );
+        let path = clean(&self.directory);
+        let path = if path.width() > width {
+            let mut tail = String::new();
+            for g in path.graphemes(true).rev() {
+                if tail.width() + g.width() + 1 > width {
+                    break;
+                }
+                tail.insert_str(0, g);
+            }
+            format!("…{tail}")
+        } else {
+            path
+        };
+        (left, status, path)
+    }
+
+    pub fn work_turn(&mut self, prompt: &str) {
+        self.close_stats();
+        if self.title.is_empty() {
+            self.title(prompt.lines().next().unwrap_or_default());
+        }
+        self.work
+            .push(&format!("› {}", clipped(&visible_literal(prompt), 160)));
+    }
+
+    pub fn work(&mut self, text: &str) {
+        self.work.push(text);
+    }
+
     pub fn operation_start(
         &mut self,
         out: &mut impl Write,
         verb: &str,
         target: &str,
     ) -> io::Result<()> {
-        if self.message_band {
-            queue!(out, ResetColor)?;
-            self.message_band = false;
-        }
-        self.message_indent.clear();
+        let label = format!("  • {verb} {}", visible_literal(target));
+        self.work.push(&label);
+        // A synchronous local read may finish before the next event-loop paint.
         self.clear(out)?;
-        self.text(
-            out,
-            if self.has_transcript_block {
-                "\n\n  • "
-            } else {
-                "\n  • "
-            },
-        )?;
-        if self.colour {
-            queue!(out, SetAttribute(Attribute::Bold))?;
-        }
-        self.text(out, verb)?;
-        if self.colour {
-            queue!(out, SetAttribute(Attribute::Reset))?;
-            if let Some(theme) = terminal_theme() {
-                queue!(out, SetForegroundColor(theme.path))?;
-            } else {
-                queue!(out, SetForegroundColor(Color::Cyan))?;
-            }
-        }
-        self.text(out, &format!(" {}", clean(target)))?;
-        if self.colour {
-            queue!(out, ResetColor)?;
-        }
-        self.text(out, "\n")?;
-        self.has_transcript_block = true;
+        let row = clipped(&label, self.columns.saturating_sub(1));
+        write!(out, "\r\n{row}")?;
+        self.panel_rows = 1;
+        self.panel_cursor_row = 0;
+        self.panel_cursor_column = row.width() as u16;
+        self.panel_line_widths = vec![row.width()];
         out.flush()
     }
 
-    /// Print only the result row for an operation whose header was emitted at start.
     pub fn operation_result(
         &mut self,
         out: &mut impl Write,
         entry: &crate::domain::services::chat::OperationTranscriptEntry,
     ) -> io::Result<()> {
-        let outcome = operation_outcome(entry);
-        self.text(out, "    └ ")?;
-        if self.colour {
-            queue!(
-                out,
-                SetForegroundColor(operation_outcome_color(entry, terminal_theme()))
-            )?;
-        }
-        self.text(out, &outcome)?;
-        if self.colour {
-            queue!(out, ResetColor)?;
-        }
-        self.text(out, "\n")?;
-        if self.committed_operations.len() == 256 {
-            self.committed_operations.remove(0);
-        }
-        self.committed_operations.push(entry.clone());
-        self.has_transcript_block = true;
-        out.flush()
+        self.work.result(entry);
+        self.clear(out)
     }
 
-    /// Advance the expanded output page. Positive moves toward earlier output.
     pub fn scroll_details(&mut self, pages: isize) {
+        let distance = self
+            .detail_capacity
+            .max(1)
+            .saturating_mul(pages.unsigned_abs());
         if pages > 0 {
-            self.detail_page = self.detail_page.saturating_add(pages as usize).min(10_000);
+            // Clamp at the actual first page, including wrapped rows.
+            let total = self
+                .work
+                .lines
+                .iter()
+                .filter(|(_, diagnostic)| self.diagnostics || !diagnostic)
+                .map(|(line, _)| wrapped_indented(line, self.columns.saturating_sub(1)).len())
+                .sum::<usize>()
+                + usize::from(self.work.truncated);
+            self.detail_offset = self
+                .detail_offset
+                .saturating_add(distance)
+                .min(total.saturating_sub(self.detail_capacity));
         } else {
-            self.detail_page = self.detail_page.saturating_sub(pages.unsigned_abs());
+            self.detail_offset = self.detail_offset.saturating_sub(distance);
         }
+    }
+
+    pub fn latest_work(&mut self, diagnostics: bool) {
+        self.diagnostics = diagnostics;
+        self.detail_offset = 0;
     }
 
     /// Show the exact validated action proposal; this method has no authority effects.
@@ -2111,8 +2057,8 @@ impl Surface {
         self.begin_turn(out, "•", false, false)
     }
 
-    pub fn begin_phone_turn(&mut self, out: &mut impl Write) -> io::Result<()> {
-        self.begin_turn(out, "• Phone", false, true)
+    pub fn begin_input_turn(&mut self, out: &mut impl Write, source: &str) -> io::Result<()> {
+        self.begin_turn(out, source, true, true)
     }
 
     pub fn begin_child_turn(&mut self, out: &mut impl Write) -> io::Result<()> {
@@ -2147,7 +2093,8 @@ impl Surface {
         } else {
             write!(out, "  ")?;
         }
-        if marker.starts_with('›') && self.colour {
+        if user_band && self.colour {
+            queue!(out, SetAttribute(Attribute::Bold))?;
             if let Some(theme) = theme {
                 queue!(out, SetForegroundColor(theme.prompt))?;
             }
@@ -2170,7 +2117,11 @@ impl Surface {
         }
         self.message_indent = "    ".to_owned();
         if labelled {
-            write!(out, "\r\n    ")?;
+            if let Some((background, foreground)) = user_style {
+                self.begin_user_band_row(out, background, foreground, true)?;
+            } else {
+                write!(out, "\r\n    ")?;
+            }
             self.line = "    ".to_owned();
         } else {
             write!(out, " ")?;
@@ -2246,27 +2197,29 @@ impl Surface {
         command_token: Option<&str>,
         thinking_visible: bool,
     ) -> io::Result<()> {
+        if self.stats_open() && editor.is_some() && elapsed.is_none() {
+            return self.paint_stats(out);
+        }
         if state.complete || editor.is_some() {
             self.flush_responses(out)?;
         }
         self.clear(out)?;
         let theme = if self.colour { terminal_theme() } else { None };
-        let mut lines = activity_lines_scrolled(
-            state,
-            expanded,
-            elapsed,
-            self.height,
-            self.columns.saturating_sub(1),
-            self.detail_page,
-            &self.committed_operations,
-            thinking_visible,
-        );
-        let controls = lines
-            .last()
-            .filter(|line| line.trim_start().starts_with("Ctrl+"))
-            .cloned();
-        if controls.is_some() {
-            lines.pop();
+        let mut lines = active_status(state, elapsed, expanded);
+        if !expanded {
+            for line in &mut lines {
+                *line = clipped(line, self.columns.saturating_sub(1));
+            }
+        } else if thinking_visible && !state.thinking.is_empty() {
+            let tail: Vec<_> = state.thinking.graphemes(true).rev().take(180).collect();
+            let text = tail.into_iter().rev().collect::<String>();
+            lines.push(format!(
+                "  ◦ Thinking  {}",
+                clipped(
+                    &clean(&text).replace(['\n', '\r'], " "),
+                    self.columns.saturating_sub(16)
+                )
+            ));
         }
         let suggestion_limit = if self.height < 8 {
             0
@@ -2299,8 +2252,20 @@ impl Surface {
         }));
         let suggestion_range = suggestion_start..lines.len();
         let footer_start = lines.len();
-        if let Some(controls) = controls {
-            lines.push(clipped(&controls, self.columns.saturating_sub(1)));
+        if expanded {
+            lines.push(clipped(
+                if self.diagnostics {
+                    "    Session logs · PgUp/PgDn · Ctrl+O close"
+                } else {
+                    "    Work history · PgUp/PgDn · Ctrl+O close"
+                },
+                self.columns.saturating_sub(1),
+            ));
+        } else if editor.is_none() && elapsed.is_some() {
+            lines.push(clipped(
+                "    Ctrl+O work · Ctrl+C stop",
+                self.columns.saturating_sub(1),
+            ));
         }
         if self.awaiting_approval {
             if self.height >= 8 {
@@ -2322,7 +2287,6 @@ impl Surface {
         let mut cursor: Option<(u16, u16)> = None;
         let mut composer_band: Option<std::ops::Range<usize>> = None;
         let mut composer_draft: Option<std::ops::Range<usize>> = None;
-        let mut composer_start = None;
         if let Some(status) = voice_status {
             lines.push(clipped(
                 &format!("  {status}"),
@@ -2330,12 +2294,10 @@ impl Surface {
             ));
         }
         if let Some(editor) = editor {
-            self.panel_composer_start = None;
             let tinted = theme.is_some();
             let spacious_empty = editor.text.is_empty() && self.height >= 18 && tinted;
             if tinted {
                 let start = lines.len();
-                composer_start = Some(start);
                 if spacious_empty {
                     lines.push("  ".to_owned());
                 }
@@ -2361,7 +2323,6 @@ impl Surface {
                 composer_band = Some(start..lines.len());
                 cursor = Some((column, row + start as u16 + u16::from(spacious_empty)));
             } else {
-                composer_start = Some(lines.len());
                 let rule_width = self.columns.saturating_sub(4).max(1);
                 lines.push(format!("  {}", "─".repeat(rule_width)));
                 let max_rows = if self.height >= 18 {
@@ -2397,7 +2358,22 @@ impl Surface {
             } else {
                 "    Enter send   Ctrl+J newline   Hold Space dictate"
             };
-            lines.push(clipped(hint, self.columns.saturating_sub(1)));
+            let hint = if suggestion_count == 0 && !expanded {
+                if self.columns < 64 {
+                    "Enter send · Ctrl+J newline · Ctrl+O".to_owned()
+                } else {
+                    format!("    Ctrl+O work · {}", hint.trim_start())
+                }
+            } else {
+                hint.to_owned()
+            };
+            lines.push(clipped(&hint, self.columns.saturating_sub(1)));
+        }
+        let (footer_left, footer_status, footer_path) = self.footer();
+        let status_row = lines.len();
+        lines.push(format!("{footer_left}{footer_status}"));
+        if self.height >= 8 {
+            lines.push(footer_path);
         }
         let cursor_logical_row = cursor.map(|(_, row)| usize::from(row));
         let mut physical_widths = Vec::new();
@@ -2435,12 +2411,54 @@ impl Surface {
             self.height.saturating_sub(1).max(1),
             cursor_physical_row,
         );
-        let physical_composer_start = composer_start
-            .and_then(|start| keep.iter().position(|index| physical[*index].2 >= start));
+        let mut history_rows = Vec::new();
+        if expanded {
+            self.detail_capacity = self.height.saturating_sub(keep.len() + 1);
+            let fallback;
+            let log = if self.work.lines.is_empty() {
+                fallback = {
+                    let mut log = WorkLog::default();
+                    log.snapshot(state);
+                    log
+                };
+                &fallback
+            } else {
+                &self.work
+            };
+            history_rows = log.page(
+                self.detail_offset,
+                self.detail_capacity,
+                self.columns.saturating_sub(1),
+                self.diagnostics,
+            );
+            if history_rows.is_empty() && self.detail_capacity > 0 {
+                history_rows.push("  No work recorded yet.".into());
+            }
+            for row in &history_rows {
+                write!(out, "\r\n")?;
+                render_activity_line(out, row, state, theme, self.colour)?;
+                physical_widths.push(row.width());
+            }
+        }
         for index in &keep {
             let (chunk, banded, _) = &physical[*index];
             let logical = physical[*index].2;
-            if suggestion_range.contains(&logical) {
+            if logical == status_row {
+                write!(out, "\r\n{footer_left}")?;
+                if self.colour {
+                    let color = match self.link {
+                        Some(true) => Color::Green,
+                        Some(false) => Color::Red,
+                        None => Color::DarkGrey,
+                    };
+                    queue!(out, SetForegroundColor(color))?;
+                }
+                write!(out, "{footer_status}")?;
+                if self.colour {
+                    queue!(out, ResetColor)?;
+                }
+                physical_widths.push(chunk.width());
+            } else if suggestion_range.contains(&logical) {
                 self.paint_command_suggestion(
                     out,
                     chunk,
@@ -2464,8 +2482,9 @@ impl Surface {
                 physical_widths.push(chunk.width());
             }
         }
-        let cursor_physical_row =
-            cursor_physical_row.and_then(|row| keep.iter().position(|index| *index == row));
+        let cursor_physical_row = cursor_physical_row
+            .and_then(|row| keep.iter().position(|index| *index == row))
+            .map(|row| row + history_rows.len());
         if let Some((column, _row)) = cursor
             && let Some(last_row) = cursor_physical_row
         {
@@ -2478,10 +2497,9 @@ impl Surface {
             self.panel_cursor_column = column;
         }
         self.panel_rows = physical_widths.len() as u16;
-        self.panel_composer_start = physical_composer_start;
         if cursor.is_none() {
             self.panel_cursor_row = self.panel_rows.saturating_sub(1);
-            self.panel_cursor_column = 0;
+            self.panel_cursor_column = physical_widths.last().copied().unwrap_or(0) as u16;
         }
         self.panel_line_widths = physical_widths;
         out.flush()
@@ -2581,11 +2599,10 @@ impl Surface {
     }
     pub fn resize(&mut self, out: &mut impl Write, columns: u16, height: u16) -> io::Result<()> {
         let new_columns = usize::from(columns).max(8);
-        if let (Some(start), false) = (self.panel_composer_start, self.panel_line_widths.is_empty())
-        {
+        if !self.panel_line_widths.is_empty() {
             // The terminal reflows the existing inline transcript on resize. Clear only
-            // from the composer anchor down so estimates cannot erase committed rows.
-            let prefix_rows = self.panel_line_widths[start..usize::from(self.panel_cursor_row)]
+            // from the first transient row down so estimates cannot erase committed rows.
+            let prefix_rows = self.panel_line_widths[..usize::from(self.panel_cursor_row)]
                 .iter()
                 .map(|width| width.div_ceil(new_columns).max(1))
                 .sum::<usize>()
@@ -2593,15 +2610,20 @@ impl Surface {
             if prefix_rows > 0 {
                 queue!(out, MoveUp(prefix_rows.min(u16::MAX as usize) as u16))?;
             }
-            queue!(out, MoveToColumn(0), Clear(ClearType::FromCursorDown))?;
+            // Return to the transcript anchor so the repaint does not add a blank line.
+            queue!(
+                out,
+                MoveUp(1),
+                MoveToColumn(self.line.width().min(new_columns - 1) as u16),
+                Clear(ClearType::FromCursorDown)
+            )?;
         }
         // Repaint only the reflowed transient area; transcript remains above it.
         self.panel_rows = 0;
         self.panel_cursor_row = 0;
         self.panel_cursor_column = 0;
         self.panel_line_widths.clear();
-        self.panel_composer_start = None;
-        self.line.clear();
+
         self.columns = new_columns;
         self.height = usize::from(height).max(5);
         Ok(())
@@ -2652,23 +2674,19 @@ mod editor_tests {
                 color: StatsBarColor::Input,
             },
         ];
-        let mut surface = Surface::new(24, 5, false);
-        let mut output = Vec::new();
-        surface.stats(&mut output, &lines).unwrap();
-        let rendered = String::from_utf8(output).unwrap();
-        assert!(!rendered.contains('\u{1b}'));
-        assert!(rendered.contains("  Mode  入力"));
-        assert!(rendered.contains("  web"));
-        assert!(rendered.contains("Input share:"));
-        assert!(rendered.contains("12 / 20"));
-        assert!(!rendered.contains("Inpu\nt"));
-        assert!(!rendered.contains("12 /\n20"));
-        assert!(rendered.contains("123456789 tokens"));
-        assert!(
-            rendered
-                .lines()
-                .all(|line| UnicodeWidthStr::width(line) <= 24)
-        );
+        let rows = stats_rows(&lines, 23);
+        assert!(rows.iter().any(|(r, _)| r.contains('┼')));
+        assert!(rows.iter().all(|(r, _)| r.width() <= 23));
+        assert!(rows.iter().any(|(_, c)| *c == Some(Color::Cyan)));
+        let mut s = Surface::new(24, 5, false);
+        let mut buf = Vec::new();
+        s.stats(&mut buf, &lines).unwrap();
+        assert!(s.stats_open() && s.panel_rows < 5);
+        s.stats_page(true);
+        s.paint_stats(&mut buf).unwrap();
+        assert!(s.stats_offset > 0);
+        s.close_stats();
+        assert!(!s.stats_open());
     }
 
     #[test]
@@ -3051,8 +3069,8 @@ mod editor_tests {
             ..Default::default()
         };
         let collapsed = activity_lines(&state, false, Some(Duration::from_secs(2)), 24).join("\n");
-        assert!(collapsed.contains("• Read example.txt · 1.2s"));
-        assert!(collapsed.contains("└ 2 lines"));
+        assert!(!collapsed.contains("• Read example.txt · 1.2s"));
+        assert!(!collapsed.contains("└ 2 lines"));
         assert!(!collapsed.contains("2: second line"));
         let expanded = activity_lines(&state, true, Some(Duration::from_secs(2)), 24).join("\n");
         assert!(expanded.contains("• Read example.txt · 1.2s"));
@@ -3063,6 +3081,41 @@ mod editor_tests {
     }
 
     #[test]
+    fn session_work_retains_turns_and_only_logs_include_link_changes() {
+        let mut surface = Surface::new(40, 24, false);
+        surface.work_turn("First turn");
+        surface.work("Reading notes");
+        surface.diagnostic("Connection restored");
+        surface.work_turn("Second turn");
+        surface.work("Generating response");
+        let page = surface.work.page(0, 12, 39, false).join("\n");
+        for text in [
+            "First turn",
+            "Second turn",
+            "Reading notes",
+            "Generating response",
+        ] {
+            assert!(page.contains(text));
+        }
+        assert!(!page.contains("Connection restored"));
+        assert!(
+            surface
+                .work
+                .page(0, 12, 39, true)
+                .join("\n")
+                .contains("Connection restored")
+        );
+        surface.set_link(Some(false));
+        let (left, right, directory) = surface.footer();
+        assert_eq!(left.width() + right.width(), 39);
+        assert!(left.contains("First turn"));
+        assert!(right.contains("disconnected"));
+        assert!(directory.width() <= 39);
+        surface.reset_conversation_state();
+        assert!(surface.work.lines.is_empty());
+    }
+
+    #[test]
     fn explicit_turn_markers_keep_user_text_literal_and_stream_chunking_stable() {
         let mut user = Surface::new(42, 16, false);
         let mut user_output = Vec::new();
@@ -3070,7 +3123,7 @@ mod editor_tests {
         user.text(&mut user_output, "\nCortex\n is literal user content\n")
             .unwrap();
         let user_output = String::from_utf8(user_output).unwrap();
-        assert!(user_output.contains("› You"));
+        assert!(user_output.contains("CLI\r\n"));
         assert!(user_output.contains("Cortex"));
         assert_eq!(user_output.matches("  •").count(), 0);
 
@@ -3100,7 +3153,7 @@ mod editor_tests {
                 .unwrap();
             let rendered = String::from_utf8(output).unwrap();
             let user = rendered
-                .find("› You What changed?")
+                .find("CLI\r\n    What changed?")
                 .unwrap_or_else(|| panic!("{width}x{height}: {rendered:?}"));
             let answer = rendered
                 .find("• The file was")
@@ -3132,7 +3185,7 @@ mod editor_tests {
         no_color.begin_assistant_turn(&mut output).unwrap();
         no_color.assistant_text(&mut output, "Answer\n").unwrap();
         let output = String::from_utf8(output).unwrap();
-        assert!(output.contains("› You Question"));
+        assert!(output.contains("CLI\r\n    Question"));
         assert!(output.contains("• Answer"));
         assert!(!output.contains('\u{1b}'));
     }
@@ -3171,8 +3224,10 @@ mod editor_tests {
             .unwrap();
         let output = String::from_utf8(output).unwrap();
         assert_eq!(output.matches("• Read").count(), 1);
-        assert!(output.replace("\r\n", "").contains(target));
-        assert!(output.contains("└ 2 lines"));
+        assert!(!output.contains("└ 2 lines"));
+        let work = surface.work.page(0, 20, 80, false).join("\n");
+        assert!(work.contains(target));
+        assert_eq!(work.matches("└ 2 lines").count(), 1);
         assert!(surface.line.is_empty());
     }
 
@@ -3343,36 +3398,12 @@ mod editor_tests {
             activity: vec!["accept: started".into(), "answer: started".into()],
             ..Default::default()
         };
-        let collapsed = activity_lines_scrolled(
-            &state,
-            false,
-            Some(Duration::from_secs(1)),
-            24,
-            80,
-            0,
-            std::slice::from_ref(&entry),
-            true,
-        )
-        .join("\n");
-        assert!(!collapsed.contains("Read src/main.rs"));
-        assert!(!collapsed.contains("Accepted"));
-        assert!(!collapsed.contains("answer"));
-        let expanded = activity_lines_scrolled(
-            &state,
-            true,
-            Some(Duration::from_secs(1)),
-            24,
-            80,
-            0,
-            std::slice::from_ref(&entry),
-            true,
-        )
-        .join("\n");
-        assert!(!expanded.contains("• Read src/main.rs"));
-        assert!(!expanded.contains("└ 1 line"));
-        assert!(expanded.contains("Output · src/main.rs"));
-        assert!(expanded.contains("1: actual line"));
-        assert!(!expanded.contains("Accepted"));
+        let compact = activity_lines(&state, false, Some(Duration::from_secs(1)), 24);
+        assert_eq!(compact.len(), 1);
+        let expanded = activity_lines(&state, true, Some(Duration::from_secs(1)), 24).join("\n");
+        for text in ["Read src/main.rs", "1: actual line", "Accepted"] {
+            assert!(expanded.contains(text));
+        }
     }
 
     #[test]
@@ -3382,13 +3413,27 @@ mod editor_tests {
             thinking: "actual server reasoning delta".into(),
             ..Default::default()
         };
-        let visible = activity_lines_scrolled(&state, false, None, 24, 80, 0, &[], true).join("\n");
-        let hidden = activity_lines_scrolled(&state, false, None, 24, 80, 0, &[], false).join("\n");
-        assert!(visible.contains("Thinking  actual server reasoning delta"));
-        assert!(visible.contains("Ctrl+T hide thinking"));
-        assert!(!hidden.contains("actual server reasoning delta"));
-        assert!(hidden.contains("Ctrl+T show thinking"));
-        assert!(!visible.contains("final answer"));
+        let paint = |expanded, thinking| {
+            let mut output = Vec::new();
+            Surface::new(80, 24, false)
+                .paint_with_commands(
+                    &mut output,
+                    &state,
+                    expanded,
+                    None,
+                    None,
+                    None,
+                    &[],
+                    0,
+                    None,
+                    thinking,
+                )
+                .unwrap();
+            String::from_utf8(output).unwrap()
+        };
+        assert!(paint(true, true).contains("actual server reasoning delta"));
+        assert!(!paint(true, false).contains("actual server reasoning delta"));
+        assert!(!paint(false, true).contains("actual server reasoning delta"));
 
         let mut output = Vec::new();
         render_activity_line(
@@ -3420,14 +3465,14 @@ mod editor_tests {
             operations: vec![entry],
             ..Default::default()
         };
-        let older_page =
-            activity_lines_scrolled(&state, true, None, 12, 36, 1, &[], true).join("\n");
-        assert!(older_page.contains("• Read src/main.rs"));
-        assert!(older_page.contains("└ 8 lines"));
-        assert!(older_page.contains("Output lines"));
-        assert!(older_page.contains("PageUp"));
-        assert!(older_page.contains("PageDown"));
-        assert!(!older_page.contains("8: line 8"));
+        let mut work = WorkLog::default();
+        work.snapshot(&state);
+        let newest = work.page(0, 3, 36, false).join("\n");
+        assert!(newest.contains("8: line 8"));
+        let oldest = work.page(99, 3, 36, false).join("\n");
+        assert!(oldest.contains("Read src/main.rs"));
+        assert!(oldest.contains("└ 8 lines"));
+        assert!(!oldest.contains("8: line 8"));
     }
 
     #[test]
@@ -3454,24 +3499,25 @@ mod editor_tests {
         };
         let current = activity_lines(&state, true, Some(Duration::from_secs(1)), 24).join("\n");
         assert!(current.contains("Reading attached file"));
-        assert!(!current.contains("3/10"));
+        assert!(current.contains("3/10"));
         state.task = Some("Generating response");
         let history = activity_lines(&state, true, Some(Duration::from_secs(2)), 24).join("\n");
         assert!(history.contains("Attachment example.txt · pages 3/10"));
     }
 
     #[test]
-    fn native_notice_is_default_but_raw_backend_activity_is_details_only() {
+    fn notices_and_backend_activity_are_in_work_history() {
         let state = ChatState {
             notices: vec!["1201 · Context was shortened".into()],
             activity: vec!["answer (provider.reasoning) thinking hard".into()],
             ..Default::default()
         };
         let collapsed = activity_lines(&state, false, None, 24).join("\n");
-        assert!(collapsed.contains("Notice 1201 · Context was shortened"));
+        assert!(!collapsed.contains("Notice 1201 · Context was shortened"));
         assert!(!collapsed.contains("provider.reasoning"));
         let expanded = activity_lines(&state, true, None, 24).join("\n");
         assert!(expanded.contains("provider.reasoning"));
+        assert!(expanded.contains("Notice 1201 · Context was shortened"));
     }
 
     #[test]
