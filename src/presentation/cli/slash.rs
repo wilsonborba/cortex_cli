@@ -19,7 +19,10 @@ pub enum SlashCommand {
     Models,
     SelectModel(String),
     WebStatus,
-    SetWeb { enabled: bool, mode: Option<String> },
+    SetWeb {
+        enabled: bool,
+        mode: Option<String>,
+    },
     MemoryStatus,
     SetMemory(bool),
     SetMemoryScope(String),
@@ -31,6 +34,9 @@ pub enum SlashCommand {
     AutoUpdateStatus,
     SetAutoUpdate(bool),
     Settings,
+    /// Changes one account default for new chats: `(field, value)`, where
+    /// field is effort, memory, web or thinking.
+    SetDefault(&'static str, String),
     RemoteOn,
     RemoteStatus,
     ThinkingStatus,
@@ -58,7 +64,7 @@ pub const COMMANDS: &[CommandSuggestion] = &[
     },
     CommandSuggestion {
         command: "/status",
-        description: "show this CLI session status",
+        description: "show the settings that the next prompt in this chat uses",
         remote_safe: true,
     },
     CommandSuggestion {
@@ -78,7 +84,7 @@ pub const COMMANDS: &[CommandSuggestion] = &[
     },
     CommandSuggestion {
         command: "/settings",
-        description: "show account defaults and current prompt options",
+        description: "account defaults for new chats; change one: /settings effort|memory|web|thinking <value>",
         remote_safe: true,
     },
     CommandSuggestion {
@@ -279,6 +285,28 @@ pub fn parse(input: &str) -> Result<Option<SlashCommand>, ParseError> {
         "/effort medium" => SlashCommand::SetEffort("medium".into()),
         "/effort high" => SlashCommand::SetEffort("high".into()),
         "/settings" => SlashCommand::Settings,
+        _ if input.starts_with("/settings ") => {
+            let mut words = input[10..].split_whitespace();
+            let (field, value) = (words.next(), words.next());
+            if words.next().is_some() {
+                return Err(ParseError);
+            }
+            match (field, value) {
+                (Some("effort"), Some(v @ ("low" | "medium" | "high"))) => {
+                    SlashCommand::SetDefault("effort", v.to_owned())
+                }
+                (Some("memory"), Some(v @ ("off" | "local" | "global"))) => {
+                    SlashCommand::SetDefault("memory", v.to_owned())
+                }
+                (Some("web"), Some(v @ ("off" | "fast" | "medium" | "deep"))) => {
+                    SlashCommand::SetDefault("web", v.to_owned())
+                }
+                (Some("thinking"), Some(v @ ("on" | "off"))) => {
+                    SlashCommand::SetDefault("thinking", v.to_owned())
+                }
+                _ => return Err(ParseError),
+            }
+        }
         "/update" => SlashCommand::Update,
         "/auto-update" | "/auto-update status" => SlashCommand::AutoUpdateStatus,
         "/auto-update on" => SlashCommand::SetAutoUpdate(true),
@@ -386,7 +414,9 @@ pub fn complete(suggestion: &CommandSuggestion) -> String {
 
 pub fn remote_safe(input: &str) -> bool {
     let input = input.trim();
-    if input.starts_with("/model ") || input.starts_with("/topic ") || input.starts_with("/stats ")
+    if ["/model ", "/topic ", "/stats ", "/settings "]
+        .iter()
+        .any(|prefix| input.starts_with(prefix))
     {
         return parse(input).is_ok_and(|command| command.is_some());
     }
@@ -412,18 +442,29 @@ pub fn remote_catalog() -> serde_json::Value {
         "/topic",
         "/thinking",
         "/rc",
+        "/resume",
     ];
+    // The phone resumes a chat that it picks in its own list, by ID. The
+    // arrow-key picker of a bare /resume needs a terminal and stays local, so
+    // the phone hides /resume from its command picker.
+    let entry_for_phone = |entry: &CommandSuggestion| match entry.command {
+        "/resume" => ("resume a saved chat by ID", true),
+        _ => (entry.description, entry.remote_safe),
+    };
     serde_json::json!({
         "version": 1,
         "commands": COMMANDS
             .iter()
-            .filter(|entry| entry.remote_safe && CATALOG_COMMANDS.contains(&entry.command))
+            .filter(|entry| entry_for_phone(entry).1 && CATALOG_COMMANDS.contains(&entry.command))
             .take(16)
-            .map(|entry| serde_json::json!({
-                "name": entry.command,
-                "description": entry.description,
-                "remote_safe": entry.remote_safe,
-            }))
+            .map(|entry| {
+                let (description, remote_safe) = entry_for_phone(entry);
+                serde_json::json!({
+                    "name": entry.command,
+                    "description": description,
+                    "remote_safe": remote_safe,
+                })
+            })
             .collect::<Vec<_>>(),
     })
 }
@@ -549,9 +590,17 @@ mod tests {
         assert_eq!(valid_token("/help extra"), Some("/help"));
         assert_eq!(valid_token("/helpful"), None);
         assert_eq!(valid_token("/resume 2"), Some("/resume"));
-        assert!(remote_safe("/resume"));
+        // The arrow-key picker (bare /resume) stays local; the phone resumes
+        // a chat by ID (cortex#93).
+        assert!(!remote_safe("/resume"));
         assert!(remote_safe("/resume 10000000-0000-4000-8000-000000000001"));
-        assert!(remote_safe("/resume 2"));
+        assert!(remote_safe("/settings effort high"));
+        assert_eq!(
+            parse("/settings web deep").unwrap(),
+            Some(SlashCommand::SetDefault("web", "deep".into()))
+        );
+        assert!(parse("/settings web always").is_err());
+        assert!(parse("/settings effort high now").is_err());
     }
 
     #[test]
@@ -581,10 +630,11 @@ mod tests {
             [
                 "/help",
                 "/status",
-                "/settings",
                 "/stats",
-                "/model",
+                "/resume",
+                "/settings",
                 "/effort",
+                "/model",
                 "/web",
                 "/memory",
                 "/topic",
@@ -602,9 +652,15 @@ mod tests {
             assert!(name.len() <= 32);
             assert!(description.len() <= 120);
             assert!(names.insert(name));
-            assert!(COMMANDS.iter().any(|entry| {
-                entry.remote_safe && name == entry.command && description == entry.description
-            }));
+            // /resume is the one phone-only entry: resume by ID.
+            assert!(
+                name == "/resume"
+                    || COMMANDS.iter().any(|entry| {
+                        entry.remote_safe
+                            && name == entry.command
+                            && description == entry.description
+                    })
+            );
         }
         assert!(commands.iter().all(|entry| entry["name"] != "/quit"));
         assert!(commands.iter().all(|entry| entry["name"] != "/rc on"));
