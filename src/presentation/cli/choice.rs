@@ -56,6 +56,21 @@ impl ChoicePrompt {
         prompt
     }
 
+    /// The decision list (Cortex 1.8): the recommended option first, then
+    /// the alternative, then a typed instruction. Digits, arrows and Enter
+    /// choose; there are no letter shortcuts, because the options are text
+    /// from the model.
+    pub fn decision(recommended: &str, alternative: &str) -> Self {
+        Self::new(
+            vec![
+                format!("{recommended} (Recommended)"),
+                alternative.to_owned(),
+                "Give a different instruction".into(),
+            ],
+            Some(2),
+        )
+    }
+
     pub fn selected(&self) -> usize {
         self.selected
     }
@@ -185,6 +200,15 @@ impl ChoicePrompt {
                 clip(&format!("    {marker} {}. {option}", index + 1), width)
             })
             .collect::<Vec<_>>();
+        if columns < 24 || height < 8 {
+            // Too small for the list and no letter keys: show the selected
+            // option only. Arrows, digits and Enter still work.
+            return self
+                .options
+                .get(self.selected)
+                .map(|option| vec![clip(&format!("❯ {}. {option}", self.selected + 1), width)])
+                .unwrap_or_default();
+        }
         if height >= 12 {
             let mut hint = String::from("    ↑↓ move · Enter choose");
             for (key, index) in &self.shortcuts {
@@ -289,6 +313,44 @@ mod tests {
             press(&mut prompt, KeyCode::Char('y')),
             Some(ChoiceOutcome::Chosen(0))
         );
+    }
+
+    #[test]
+    fn the_decision_list_recommends_option_one_and_takes_an_instruction() {
+        let mut prompt = ChoicePrompt::decision("Keep SQLite", "Move to Postgres");
+        let lines = prompt.lines(80, 24);
+        assert_eq!(lines[0], "    ❯ 1. Keep SQLite (Recommended)");
+        assert_eq!(lines[1], "      2. Move to Postgres");
+        assert_eq!(lines[2], "      3. Give a different instruction");
+        assert_eq!(lines[3], "    ↑↓ move · Enter choose");
+        assert_eq!(
+            press(&mut prompt, KeyCode::Enter),
+            Some(ChoiceOutcome::Chosen(0))
+        );
+        let mut prompt = ChoicePrompt::decision("Keep SQLite", "Move to Postgres");
+        assert_eq!(
+            press(&mut prompt, KeyCode::Char('2')),
+            Some(ChoiceOutcome::Chosen(1))
+        );
+        // Letters are not shortcuts here: Y and N do nothing.
+        let mut prompt = ChoicePrompt::decision("Keep SQLite", "Move to Postgres");
+        assert_eq!(press(&mut prompt, KeyCode::Char('y')), None);
+        assert_eq!(press(&mut prompt, KeyCode::Char('n')), None);
+        press(&mut prompt, KeyCode::Up);
+        assert_eq!(press(&mut prompt, KeyCode::Enter), None);
+        assert!(prompt.is_typing());
+        for character in "use DuckDB".chars() {
+            press(&mut prompt, KeyCode::Char(character));
+        }
+        assert_eq!(
+            press(&mut prompt, KeyCode::Enter),
+            Some(ChoiceOutcome::Typed("use DuckDB".into()))
+        );
+        // A small terminal shows the selected option only.
+        let mut prompt = ChoicePrompt::decision("Keep SQLite", "Move to Postgres");
+        press(&mut prompt, KeyCode::Down);
+        assert_eq!(prompt.lines(80, 5), vec!["❯ 2. Move to Postgres"]);
+        assert_eq!(prompt.lines(20, 24), vec!["❯ 2. Move to Postg…"]);
     }
 
     #[test]

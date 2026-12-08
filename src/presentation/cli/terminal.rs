@@ -823,6 +823,10 @@ fn action_task_description(
             "Delegate".into(),
             visible_literal(request.arguments["role"].as_str().unwrap_or("task")),
         ),
+        ToolName::RequestDecision => (
+            "Decision".into(),
+            visible_literal(request.arguments["question"].as_str().unwrap_or("")),
+        ),
     }
 }
 
@@ -844,7 +848,9 @@ fn active_status(state: &ChatState, elapsed: Option<Duration>, expanded: bool) -
     } else if state.complete {
         Vec::new()
     } else if let Some(time) = elapsed {
-        let task = if state.execution_waiting {
+        let task = if state.pending_decision.is_some() {
+            "Waiting for your decision"
+        } else if state.execution_waiting {
             "Waiting for previous operation"
         } else if state.child_id.is_some() {
             "Waiting for child task"
@@ -1451,6 +1457,8 @@ pub struct Surface {
     link: Option<bool>,
     awaiting_approval: bool,
     approval_choice: super::choice::ChoicePrompt,
+    /// The tool call of the decision the choice list shows (Cortex 1.8).
+    decision_call: Option<String>,
     response: Markdown,
     child_response: Markdown,
 }
@@ -1481,6 +1489,7 @@ impl Surface {
             link: None,
             awaiting_approval: false,
             approval_choice: super::choice::ChoicePrompt::approval(),
+            decision_call: None,
             response: Markdown::default(),
             child_response: Markdown::default(),
         }
@@ -1492,6 +1501,7 @@ impl Surface {
         self.detail_offset = 0;
         self.awaiting_approval = false;
         self.approval_choice = super::choice::ChoicePrompt::approval();
+        self.decision_call = None;
         self.response = Markdown::default();
         self.child_response = Markdown::default();
         self.work = WorkLog::default();
@@ -2020,16 +2030,103 @@ impl Surface {
         self.text(out, "\n")?;
         self.awaiting_approval = true;
         self.approval_choice = super::choice::ChoicePrompt::approval();
+        self.decision_call = None;
         self.has_transcript_block = true;
         out.flush()
     }
 
+    /// Shows a decision the model asks the user to make (Cortex 1.8). All
+    /// text is model text, so it is shown as visible literals.
+    pub fn decision(
+        &mut self,
+        out: &mut impl Write,
+        pending: &crate::domain::services::chat::PendingDecision,
+    ) -> io::Result<()> {
+        if self.message_band {
+            queue!(out, ResetColor)?;
+            self.message_band = false;
+        }
+        self.message_indent.clear();
+        self.text(
+            out,
+            if self.has_transcript_block {
+                "\n\n  ? "
+            } else {
+                "\n  ? "
+            },
+        )?;
+        if self.colour {
+            queue!(out, SetAttribute(Attribute::Bold))?;
+            queue!(
+                out,
+                SetForegroundColor(terminal_theme().map_or(Color::Yellow, |theme| theme.pending))
+            )?;
+        }
+        self.text(out, "Cortex needs your decision")?;
+        if self.colour {
+            queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
+        }
+        let decision = &pending.decision;
+        for line in decision.question.trim().split('\n') {
+            self.approval_line(out, 4, &visible_literal(line))?;
+        }
+        self.approval_line(
+            out,
+            4,
+            &format!(
+                "Recommended: {}",
+                visible_literal(decision.recommended.trim())
+            ),
+        )?;
+        self.approval_line(
+            out,
+            6,
+            &format!(
+                "Why: {}",
+                visible_literal(decision.recommended_reason.trim())
+            ),
+        )?;
+        self.approval_line(
+            out,
+            4,
+            &format!(
+                "Alternative: {}",
+                visible_literal(decision.alternative.trim())
+            ),
+        )?;
+        self.text(out, "\n")?;
+        self.show_decision_choice(pending);
+        self.has_transcript_block = true;
+        out.flush()
+    }
+
+    fn show_decision_choice(&mut self, pending: &crate::domain::services::chat::PendingDecision) {
+        let one_line = |text: &str| visible_literal(text.trim());
+        self.approval_choice = super::choice::ChoicePrompt::decision(
+            &one_line(&pending.decision.recommended),
+            &one_line(&pending.decision.alternative),
+        );
+        self.decision_call = Some(pending.request.call_id.clone());
+        self.awaiting_approval = true;
+    }
+
     /// A view hint only. The controller still owns the actual decision.
     pub fn set_awaiting_approval(&mut self, pending: bool) {
-        if pending && !self.awaiting_approval {
+        if pending && (!self.awaiting_approval || self.decision_call.is_some()) {
             self.approval_choice = super::choice::ChoicePrompt::approval();
         }
+        self.decision_call = None;
         self.awaiting_approval = pending;
+    }
+
+    /// A view hint only, like `set_awaiting_approval`, for a decision.
+    pub fn set_awaiting_decision(
+        &mut self,
+        pending: &crate::domain::services::chat::PendingDecision,
+    ) {
+        if self.decision_call.as_deref() != Some(pending.request.call_id.as_str()) {
+            self.show_decision_choice(pending);
+        }
     }
 
     /// Gives one key to the approval choice list (Cortex 1.7).
@@ -3266,6 +3363,59 @@ mod editor_tests {
         assert!(work.contains(target));
         assert_eq!(work.matches("└ 2 lines").count(), 1);
         assert!(surface.line.is_empty());
+    }
+
+    #[test]
+    fn decision_card_shows_the_question_and_both_options_as_literals() {
+        let request = crate::domain::models::tools::ToolRequest::from_event(&serde_json::json!({
+            "call_id":"30000000-0000-4000-8000-000000000003",
+            "name":"request_decision",
+            "arguments":{
+                "question":"Which database?\nThe app has one user.",
+                "recommended":"Keep SQLite",
+                "recommended_reason":"One user needs no server.",
+                "alternative":"Move to Postgres"
+            }
+        }))
+        .unwrap();
+        let pending = crate::domain::services::chat::PendingDecision {
+            decision: crate::domain::models::tools::DecisionRequest::from_arguments(
+                &request.arguments,
+            )
+            .unwrap(),
+            request,
+        };
+        let mut surface = Surface::new(80, 24, false);
+        let mut out = Vec::new();
+        surface.decision(&mut out, &pending).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        for expected in [
+            "? Cortex needs your decision",
+            "    Which database?",
+            "    The app has one user.",
+            "    Recommended: Keep SQLite",
+            "      Why: One user needs no server.",
+            "    Alternative: Move to Postgres",
+        ] {
+            assert!(text.contains(expected), "{expected:?} in {text:?}");
+        }
+        assert_eq!(
+            surface.approval_choice.lines(80, 24)[0],
+            "    ❯ 1. Keep SQLite (Recommended)"
+        );
+        // The paint loop keeps the decision list while the decision waits,
+        // and an approval after it gets the approval list back.
+        surface.approval_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Down,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        surface.set_awaiting_decision(&pending);
+        assert_eq!(surface.approval_choice.selected(), 1);
+        surface.set_awaiting_approval(true);
+        assert_eq!(
+            surface.approval_choice.lines(80, 24)[0],
+            "    ❯ 1. Yes, allow once"
+        );
     }
 
     #[test]
