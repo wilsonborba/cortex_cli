@@ -369,7 +369,8 @@ impl CortexClient {
             .authenticated(
                 self.client
                     .post(format!("{}/files", self.base))
-                    .timeout(Duration::from_secs(20))
+                    // Extraction and transcription of a long file can take minutes.
+                    .timeout(Duration::from_secs(600))
                     .multipart(form),
                 true,
             )

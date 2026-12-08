@@ -73,9 +73,7 @@ impl ExecutionNotice {
             Self::DelegatedWork => {
                 "This starts a child agent; its local operations retain this session's permission policy."
             }
-            Self::SensitivePath => {
-                "This operation targets a sensitive credential or system path."
-            }
+            Self::SensitivePath => "This operation targets a sensitive credential or system path.",
             Self::PackageOrNetworkCommand => {
                 "This command installs packages or accesses the network."
             }

@@ -14,8 +14,11 @@ use crate::{
     dal::{
         local::{session::OsSessionStore, telemetry_consent::OsTelemetryConsentStore},
         remote::{
-            annotations::AnnotationsClient, chat::CortexClient, gateway::GatewayClient,
-            login_context, sse::{SseDecoder, SseFrameDecoder},
+            annotations::AnnotationsClient,
+            chat::CortexClient,
+            gateway::GatewayClient,
+            login_context,
+            sse::{SseDecoder, SseFrameDecoder},
         },
     },
     domain::{
@@ -3426,20 +3429,19 @@ fn defer_for_new_target_instructions(
     for source in &state.workspace_instructions.sources {
         targets.push(root.join(source));
     }
-    let add_target =
-        |raw: &str, targets: &mut Vec<std::path::PathBuf>| {
-            let path = crate::domain::services::tools::expand_home(raw);
-            let path = if path.is_absolute() {
-                path
-            } else {
-                execution_root.join(path)
-            };
-            if let Ok(path) = path.canonicalize()
-                && path.starts_with(root)
-            {
-                targets.push(path);
-            }
+    let add_target = |raw: &str, targets: &mut Vec<std::path::PathBuf>| {
+        let path = crate::domain::services::tools::expand_home(raw);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            execution_root.join(path)
         };
+        if let Ok(path) = path.canonicalize()
+            && path.starts_with(root)
+        {
+            targets.push(path);
+        }
+    };
     match request.name {
         ToolName::ViewFile | ToolName::ReplaceFileContent => {
             let raw = request.arguments["path"]
@@ -4933,7 +4935,10 @@ fn interactive<G: ChatApi + 'static>(
     }
     loop {
         while let Ok(deleted_id) = user_events_rx.try_recv() {
-            if chat.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&deleted_id)) {
+            if chat
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case(&deleted_id))
+            {
                 reset_active_conversation(
                     &mut chat,
                     &mut state,
@@ -5589,10 +5594,8 @@ fn interactive<G: ChatApi + 'static>(
                             state = ChatState::default();
                             surface.reset_conversation_state();
                             local_attachments.clear();
-                            surface.text(
-                                out,
-                                "\nConversation was deleted. Started a new prompt.\n",
-                            )?;
+                            surface
+                                .text(out, "\nConversation was deleted. Started a new prompt.\n")?;
                             finished = true;
                             break;
                         }
@@ -6168,7 +6171,9 @@ fn interactive<G: ChatApi + 'static>(
                                         out,
                                         "\nUse /attach <file path>, then send your prompt.\n",
                                     )?;
-                                } else if local_attachments.len() >= super::attachments::MAX_ATTACHMENTS {
+                                } else if local_attachments.len()
+                                    >= super::attachments::MAX_ATTACHMENTS
+                                {
                                     surface.error(
                                         out,
                                         &format!(

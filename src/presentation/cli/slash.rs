@@ -48,7 +48,7 @@ pub struct CommandSuggestion {
 pub const COMMANDS: &[CommandSuggestion] = &[
     CommandSuggestion {
         command: "/attach",
-        description: "attach a local image or document by path to the next prompt",
+        description: "attach a local image, document, audio or video file by path to the next prompt",
         remote_safe: false,
     },
     CommandSuggestion {
@@ -629,7 +629,10 @@ mod tests {
         assert!(!remote_safe("/update"));
         assert!(!remote_safe("/auto-update on"));
         assert_eq!(parse("/update"), Ok(Some(SlashCommand::Update)));
-        assert_eq!(parse("/auto-update on"), Ok(Some(SlashCommand::SetAutoUpdate(true))));
+        assert_eq!(
+            parse("/auto-update on"),
+            Ok(Some(SlashCommand::SetAutoUpdate(true)))
+        );
         assert_eq!(valid_token("/update"), Some("/update"));
         assert_eq!(valid_token("/auto-update off"), Some("/auto-update"));
     }

@@ -37,6 +37,44 @@ const TEXT_EXTENSIONS: &[(&str, &str)] = &[
     (".log", "text/plain"),
 ];
 
+/// Audio and video: Cortex transcribes the spoken content (10 minutes at most).
+const MEDIA_EXTENSIONS: &[(&str, &str)] = &[
+    (".mp4", "video/mp4"),
+    (".m4v", "video/x-m4v"),
+    (".mov", "video/quicktime"),
+    (".webm", "video/webm"),
+    (".mkv", "video/x-matroska"),
+    (".avi", "video/x-msvideo"),
+    (".3gp", "video/3gpp"),
+    (".mp3", "audio/mpeg"),
+    (".wav", "audio/wav"),
+    (".m4a", "audio/mp4"),
+    (".ogg", "audio/ogg"),
+    (".oga", "audio/ogg"),
+    (".opus", "audio/opus"),
+    (".flac", "audio/flac"),
+];
+
+/// Text for the file errors of the Cortex upload route.
+fn upload_error(error: &crate::domain::models::chat::ChatFailure) -> String {
+    use crate::domain::models::chat::ChatFailure;
+    let text = match error {
+        ChatFailure::Rejected(Some(1030)) => {
+            "The file type is not supported. Use PDF, DOC, DOCX, TXT, MD, CSV, an image, audio or video."
+        }
+        ChatFailure::Rejected(Some(1031)) => "The file is over the size limit.",
+        ChatFailure::Rejected(Some(1032)) => "The file text could not be read.",
+        ChatFailure::Rejected(Some(1033)) => "The file is over the OCR page limit.",
+        ChatFailure::Rejected(Some(1034)) => "The file image text could not be read.",
+        ChatFailure::Rejected(Some(1040)) => "The file was not saved. Retry later.",
+        ChatFailure::Rejected(Some(1048)) => "The audio is over the 10 minute limit.",
+        ChatFailure::Rejected(Some(1049)) => "The audio could not be transcribed.",
+        ChatFailure::Rejected(Some(1063)) => "No speech could be detected in the audio.",
+        other => return other.to_string(),
+    };
+    text.to_owned()
+}
+
 pub fn selected_path(input: &str) -> PathBuf {
     let input = input.trim();
     let unquoted = ['"', '\'']
@@ -60,7 +98,7 @@ pub fn upload(
     let (name, mime, bytes) = read(path)?;
     let id = api
         .upload_attachment(&name, mime, bytes)
-        .map_err(|error| format!("Attachment upload failed: {error}"))?;
+        .map_err(|error| format!("Attachment upload failed: {}", upload_error(&error)))?;
     Ok((name, id))
 }
 
@@ -101,15 +139,22 @@ fn read(path: &Path) -> Result<(String, &'static str, Vec<u8>), String> {
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
     } else if lower.ends_with(".doc") && bytes.starts_with(b"\xD0\xCF\x11\xE0") {
         "application/msword"
-    } else if let Some((_, text_mime)) = TEXT_EXTENSIONS.iter().find(|(ext, _)| lower.ends_with(ext))
+    } else if let Some((_, text_mime)) =
+        TEXT_EXTENSIONS.iter().find(|(ext, _)| lower.ends_with(ext))
         && !bytes.is_empty()
         && !bytes.contains(&0)
         && std::str::from_utf8(&bytes).is_ok()
     {
         *text_mime
+    } else if let Some((_, media_mime)) = MEDIA_EXTENSIONS
+        .iter()
+        .find(|(ext, _)| lower.ends_with(ext))
+        && !bytes.is_empty()
+    {
+        *media_mime
     } else {
         return Err(
-            "Choose a PNG, JPEG, GIF, WebP, PDF, Word document, CSV, JSON, Markdown, or text file."
+            "Choose a PNG, JPEG, GIF, WebP, PDF, Word document, CSV, JSON, Markdown, text, audio, or video file."
                 .into(),
         );
     };
@@ -142,5 +187,30 @@ mod tests {
         assert!(super::super::slash::remote_safe("/effort high"));
         assert!(super::super::slash::remote_safe("/memory local"));
         assert_eq!(MAX_ATTACHMENTS, 10);
+    }
+
+    #[test]
+    fn media_files_attach_and_upload_errors_are_explicit() {
+        use crate::domain::models::chat::ChatFailure;
+        let dir = std::env::temp_dir().join(format!("cortex-media-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, expected) in [("talk.MP4", "video/mp4"), ("note.opus", "audio/opus")] {
+            let path = dir.join(name);
+            std::fs::write(&path, b"\x00\x00\x00\x18ftypmp42").unwrap();
+            assert_eq!(read(&path).unwrap().1, expected, "{name}");
+        }
+        let empty = dir.join("empty.mp4");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(read(&empty).is_err());
+        let binary = dir.join("tool.exe");
+        std::fs::write(&binary, b"MZ\x90\x00").unwrap();
+        assert!(read(&binary).unwrap_err().contains("audio, or video"));
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(upload_error(&ChatFailure::Rejected(Some(1030))).contains("not supported"));
+        assert!(upload_error(&ChatFailure::Rejected(Some(1063))).contains("No speech"));
+        assert_eq!(
+            upload_error(&ChatFailure::Connection),
+            ChatFailure::Connection.to_string()
+        );
     }
 }
