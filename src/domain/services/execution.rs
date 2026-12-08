@@ -69,6 +69,13 @@ pub fn facts_for_request(request: &ToolRequest, root: &Path) -> std::io::Result<
         // platform adapter enforces a boundary, every command is unconfined.
         ToolName::RunCommand => (Operation::Command, command_cwd()?, false),
         ToolName::InvokeSubagent => (Operation::Delegate, true, false),
+        // A decision runs nothing, so it is never an execution.
+        ToolName::RequestDecision => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "A decision request is not an action",
+            ));
+        }
     };
     Ok(ExecutionFacts {
         operation,
@@ -178,7 +185,7 @@ pub fn decide_guarded(
             .flatten()
             .filter_map(|v| v.as_str())
             .any(|arg| is_sensitive_path(arg, root)),
-        ToolName::InvokeSubagent => false,
+        ToolName::InvokeSubagent | ToolName::RequestDecision => false,
     };
     if sensitive {
         return match mode {

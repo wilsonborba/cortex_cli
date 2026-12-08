@@ -239,6 +239,14 @@ removes these repeated approval prompts for the local session. The selected mode
 is visible and operation notices remain visible; commands use your existing OS
 account permissions. Child operations retain the same local policy.
 
+When a choice changes the result, Cortex can stop and ask you to decide. The
+card shows the question, the recommended option with its reason, and one
+alternative. Choose option 1 or 2 with the arrow keys and Enter or with `1` and
+`2`, or choose option 3 and type a different instruction. Nothing runs for a
+decision; Cortex receives your answer and continues. Typed prompts can ask for a
+decision in every mode except `--dangerously-skip-permissions`. Phone prompts
+do not ask for one. Ctrl+C still stops the turn.
+
 Local execution does not require `--remote-control`. Its action binding remains
 separate from phone discovery and control. These agent features require a Cortex
 backend that explicitly supports the current agent protocol. Print mode and
