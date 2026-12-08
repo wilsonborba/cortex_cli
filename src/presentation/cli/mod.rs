@@ -5,6 +5,7 @@ mod attachments;
 pub mod auth;
 pub mod brand;
 pub mod chat;
+pub mod choice;
 pub mod commands;
 pub mod formatters;
 pub mod handlers;
