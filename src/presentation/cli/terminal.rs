@@ -1220,26 +1220,21 @@ fn render_activity_line(
         }
         return Ok(());
     }
-    if let Some(label) = line
-        .strip_prefix("    [Y] ")
-        .or_else(|| line.strip_prefix("    [N] "))
-    {
-        let key = &line[4..7];
-        write!(out, "    ")?;
+    // The selected row of a choice list (Cortex 1.7).
+    if line.starts_with("    ❯ ") {
         if colour {
             queue!(out, SetAttribute(Attribute::Bold))?;
-            if let Some(theme) = theme {
-                queue!(out, SetBackgroundColor(theme.composer))?;
-            }
         }
-        write!(out, "{key}")?;
+        if let Some(color) = fg(|theme| theme.pending, Color::Yellow) {
+            queue!(out, SetForegroundColor(color))?;
+        }
+        write!(out, "{line}")?;
         if colour {
             queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
         }
-        write!(out, " {label}")?;
         return Ok(());
     }
-    if line.trim_start() == "Your choice (Y or N)" {
+    if line.starts_with("    ↑↓ ") {
         if let Some(color) = fg(|theme| theme.chrome, Color::Reset) {
             queue!(out, SetForegroundColor(color))?;
         }
@@ -1455,6 +1450,7 @@ pub struct Surface {
     directory: String,
     link: Option<bool>,
     awaiting_approval: bool,
+    approval_choice: super::choice::ChoicePrompt,
     response: Markdown,
     child_response: Markdown,
 }
@@ -1484,6 +1480,7 @@ impl Surface {
                 .unwrap_or_default(),
             link: None,
             awaiting_approval: false,
+            approval_choice: super::choice::ChoicePrompt::approval(),
             response: Markdown::default(),
             child_response: Markdown::default(),
         }
@@ -1494,6 +1491,7 @@ impl Surface {
     pub fn reset_conversation_state(&mut self) {
         self.detail_offset = 0;
         self.awaiting_approval = false;
+        self.approval_choice = super::choice::ChoicePrompt::approval();
         self.response = Markdown::default();
         self.child_response = Markdown::default();
         self.work = WorkLog::default();
@@ -1993,15 +1991,53 @@ impl Surface {
             }
             _ => self.text(out, "\n    Unsupported action details")?,
         }
+        // Why and how risky (Cortex 1.7). The reason is model text, so it is
+        // shown as a visible literal like the command.
+        let reason = action
+            .reason()
+            .map(visible_literal)
+            .unwrap_or_else(|| "Cortex gave no reason.".to_owned());
+        self.approval_line(out, 4, &format!("Reason: {reason}"))?;
+        let (level, explanation) = action.decision.risk();
+        if self.colour {
+            let color = match level {
+                crate::domain::models::execution::RiskLevel::High => {
+                    terminal_theme().map_or(Color::Red, |theme| theme.failure)
+                }
+                crate::domain::models::execution::RiskLevel::Medium => {
+                    terminal_theme().map_or(Color::Yellow, |theme| theme.pending)
+                }
+                crate::domain::models::execution::RiskLevel::Low => {
+                    terminal_theme().map_or(Color::Green, |theme| theme.success)
+                }
+            };
+            queue!(out, SetForegroundColor(color))?;
+        }
+        self.approval_line(out, 4, &format!("Risk: {} · {explanation}", level.label()))?;
+        if self.colour {
+            queue!(out, ResetColor)?;
+        }
         self.text(out, "\n")?;
         self.awaiting_approval = true;
+        self.approval_choice = super::choice::ChoicePrompt::approval();
         self.has_transcript_block = true;
         out.flush()
     }
 
-    /// A view hint only. The controller still owns the actual Y/N decision.
+    /// A view hint only. The controller still owns the actual decision.
     pub fn set_awaiting_approval(&mut self, pending: bool) {
+        if pending && !self.awaiting_approval {
+            self.approval_choice = super::choice::ChoicePrompt::approval();
+        }
         self.awaiting_approval = pending;
+    }
+
+    /// Gives one key to the approval choice list (Cortex 1.7).
+    pub fn approval_key(
+        &mut self,
+        key: crossterm::event::KeyEvent,
+    ) -> Option<super::choice::ChoiceOutcome> {
+        self.approval_choice.key(key)
     }
 
     fn approval_line(&mut self, out: &mut impl Write, indent: usize, text: &str) -> io::Result<()> {
@@ -2279,17 +2315,7 @@ impl Surface {
             if self.height >= 8 {
                 lines.push(String::new());
             }
-            if self.columns < 24 {
-                lines.push("Y yes".into());
-                lines.push("N no".into());
-            } else if self.height < 12 {
-                lines.push("    [Y] Allow once".into());
-                lines.push("    [N] Reject".into());
-            } else {
-                lines.push("    Your choice (Y or N)".into());
-                lines.push("    [Y] Yes, allow once".into());
-                lines.push("    [N] No, reject".into());
-            }
+            lines.extend(self.approval_choice.lines(self.columns, self.height));
             lines.push(String::new());
         }
         let mut cursor: Option<(u16, u16)> = None;
@@ -3000,8 +3026,11 @@ mod editor_tests {
                 .unwrap();
             assert!(surface.panel_rows < height, "{width}x{height}");
             let rendered = String::from_utf8(out).unwrap();
-            assert!(rendered.contains("[Y]") || rendered.contains("Y yes"));
-            assert!(rendered.contains("[N]") || rendered.contains("N no"));
+            assert!(
+                (rendered.contains("1. Yes, allow once") && rendered.contains("2. No"))
+                    || (rendered.contains("Y yes") && rendered.contains("N no")),
+                "{width}x{height}"
+            );
             let mut out = Vec::new();
             surface.set_awaiting_approval(false);
             let editor = Editor {
@@ -3240,6 +3269,51 @@ mod editor_tests {
     }
 
     #[test]
+    fn approval_card_shows_the_model_reason_and_the_policy_risk() {
+        let request = crate::domain::models::tools::ToolRequest {
+            call_id: "10000000-0000-4000-8000-000000000001".into(),
+            name: crate::domain::models::tools::ToolName::RunCommand,
+            arguments: serde_json::json!({"cwd": "/tmp", "argv": ["find", "/tmp", "-size", "+100M"]}),
+        };
+        let receipt = crate::domain::models::tools::OutputActionReceipt {
+            action_id: "20000000-0000-4000-8000-000000000002".into(),
+            call_id: request.call_id.clone(),
+            name: request.name.as_str().into(),
+            action_kind: "command".into(),
+            action_digest: request.action_digest(),
+            display:
+                "cwd: \"/tmp\"\ncommand: [\"find\"]\nreason: Find big files\u{001b}[31m in /tmp."
+                    .into(),
+            expires_at: "2030-01-01T00:00:00Z".into(),
+            status: "pending".into(),
+        };
+        let action = crate::domain::services::chat::PendingOutputAction {
+            request,
+            receipt,
+            preimage: crate::domain::services::tools::ActionPreimage::Command {
+                cwd: std::path::PathBuf::from("/tmp"),
+            },
+            completed_result: None,
+            decision: crate::domain::models::execution::ExecutionDecision::Ask {
+                notice: Some(crate::domain::models::execution::ExecutionNotice::OutsideProject),
+            },
+        };
+        assert_eq!(action.reason(), Some("Find big files\u{001b}[31m in /tmp."));
+        let mut surface = Surface::new(100, 24, false);
+        let mut output = Vec::new();
+        surface.approval(&mut output, &action, false).unwrap();
+        let card = String::from_utf8(output).unwrap();
+        assert!(card.contains("Run this command?"));
+        assert!(card.contains("$ find /tmp -size +100M"), "{card}");
+        assert!(
+            card.contains("Reason: Find big files\\u{1b}[31m in /tmp."),
+            "model text must not reach the terminal as control codes: {card}"
+        );
+        assert!(!card.contains('\u{1b}'));
+        assert!(card.contains("Risk: Medium · This operation targets a path outside the project."));
+    }
+
+    #[test]
     fn typed_approval_shows_exact_path_newlines_and_safe_controls() {
         let request = crate::domain::models::tools::ToolRequest {
             call_id: "10000000-0000-4000-8000-000000000001".into(),
@@ -3268,6 +3342,7 @@ mod editor_tests {
                 digest: "digest".into(),
             },
             completed_result: None,
+            decision: crate::domain::models::execution::ExecutionDecision::Ask { notice: None },
         };
         let mut surface = Surface::new(80, 24, false);
         let mut output = Vec::new();
@@ -3287,9 +3362,16 @@ mod editor_tests {
         assert!(output.contains("\\n"));
         assert!(output.contains("+ new"));
         assert!(output.contains("\\u{202e}"));
-        assert!(output.contains("Your choice (Y or N)"));
-        assert!(output.contains("[Y] Yes, allow once"));
-        assert!(output.contains("[N] No, reject"));
+        // Cortex 1.7: reason, risk and an arrow choice list.
+        assert!(output.contains("Reason: Cortex gave no reason."));
+        assert!(
+            output
+                .contains("Risk: Low · It stays inside the project folder and removes no content.")
+        );
+        assert!(output.contains("❯ 1. Yes, allow once"));
+        assert!(output.contains("  2. No"));
+        assert!(output.contains("  3. No, and tell Cortex what to do instead"));
+        assert!(output.contains("↑↓ move · Enter choose · Y Yes · N No"));
         assert!(!output.contains("Enter approve"));
 
         let path = "src/features/conversation/approval_prompt_with_a_long_name.rs";
@@ -3554,6 +3636,7 @@ mod editor_tests {
                 cwd: std::path::PathBuf::from("workspace"),
             },
             completed_result: None,
+            decision: crate::domain::models::execution::ExecutionDecision::Ask { notice: None },
         };
         let state = ChatState {
             pending_action: Some(action),
