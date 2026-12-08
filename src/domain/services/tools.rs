@@ -106,13 +106,7 @@ fn prepare_action_at(request: &ToolRequest, root: &Path) -> Result<ActionPreimag
             if args.argv.is_empty() || args.argv[0].trim().is_empty() {
                 return Err(ToolError::ReadFailed);
             }
-            let cwd = resolve(root, &args.cwd)?;
-            if !fs::metadata(&cwd)
-                .map_err(|_| ToolError::ReadFailed)?
-                .is_dir()
-            {
-                return Err(ToolError::InvalidPath);
-            }
+            let cwd = resolve_command_cwd(root, &args.cwd)?;
             Ok(ActionPreimage::Command { cwd })
         }
         _ => Err(ToolError::ReadFailed),
@@ -223,7 +217,7 @@ fn execute_approved_action_at_deadline(
         (ToolName::RunCommand, ActionPreimage::Command { cwd }) => {
             let args: CommandActionArgs = serde_json::from_value(request.arguments.clone())
                 .map_err(|_| ToolError::ReadFailed)?;
-            let current_cwd = resolve(root, &args.cwd)?;
+            let current_cwd = resolve_command_cwd(root, &args.cwd)?;
             if current_cwd != *cwd || !current_cwd.is_dir() {
                 return Err(ToolError::InvalidPath);
             }
@@ -652,6 +646,40 @@ fn execute_readonly_at(request: &ToolRequest, root: &Path) -> Result<Option<Stri
         return Err(ToolError::ResultTooLarge);
     }
     Ok(Some(result))
+}
+
+pub(crate) fn expand_home(raw: &str) -> PathBuf {
+    if raw == "~"
+        && let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
+    {
+        return PathBuf::from(home);
+    }
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+fn resolve_command_cwd(root: &Path, raw: &str) -> Result<PathBuf, ToolError> {
+    if raw.trim().is_empty() || raw.contains('\0') {
+        return Err(ToolError::InvalidPath);
+    }
+    let expanded = expand_home(raw);
+    let candidate = if expanded.is_absolute() {
+        expanded
+    } else {
+        root.join(expanded)
+    };
+    let canonical = candidate.canonicalize().map_err(|_| ToolError::ReadFailed)?;
+    if !fs::metadata(&canonical)
+        .map_err(|_| ToolError::ReadFailed)?
+        .is_dir()
+    {
+        return Err(ToolError::InvalidPath);
+    }
+    Ok(canonical)
 }
 
 fn resolve(root: &Path, path: &str) -> Result<PathBuf, ToolError> {
@@ -1310,5 +1338,33 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
         fs::remove_file(fifo).unwrap();
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn command_cwd_outside_workspace_can_prepare_and_execute_after_policy_approval() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!("cortex-cli-external-cwd-{nonce}"));
+        let root = temp.join("project");
+        let outside = temp.join("outside_cache");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("big.bin"), "ok").unwrap();
+
+        let request = ToolRequest::from_event(&json!({
+            "call_id": "30000000-0000-4000-8000-000000000003",
+            "name": "run_command",
+            "arguments": {"cwd": outside.to_string_lossy(), "argv": ["ls", "-1"]}
+        }))
+        .unwrap();
+        let preimage = prepare_action_at(&request, &root).unwrap();
+        let output =
+            execute_approved_action_at(&request, &preimage, &AtomicBool::new(false), &root)
+                .unwrap();
+        assert!(output.contains("exit code: 0"));
+        assert!(output.contains("big.bin"));
+        fs::remove_dir_all(temp).unwrap();
     }
 }
