@@ -811,7 +811,7 @@ struct ActionWorker {
 }
 
 fn progress_state_is_live(state: &str) -> bool {
-    matches!(state, "awaiting_approval" | "running")
+    matches!(state, "awaiting_approval" | "awaiting_decision" | "running")
 }
 
 fn tighten_progress_deadline(
@@ -3468,7 +3468,7 @@ fn defer_for_new_target_instructions(
                 .ok_or(ChatFailure::InvalidResponse)?;
             add_target(raw, &mut targets);
         }
-        ToolName::InvokeSubagent => {}
+        ToolName::InvokeSubagent | ToolName::RequestDecision => {}
     }
     let instructions = crate::domain::services::workspace::load_for_targets(root, &targets)
         .map_err(|_| ChatFailure::InvalidInput)?;
@@ -3518,6 +3518,16 @@ fn submit_tool_call(
         (Some(chat), Some(output)) => (chat, output),
         _ => return Err(ChatFailure::InvalidResponse),
     };
+    if request.name == ToolName::RequestDecision {
+        // Nothing runs: the user answers and the answer is the tool result
+        // (Cortex 1.8).
+        let decision =
+            crate::domain::models::tools::DecisionRequest::from_arguments(&request.arguments)
+                .ok_or(ChatFailure::InvalidResponse)?;
+        state.pending_decision =
+            Some(crate::domain::services::chat::PendingDecision { request, decision });
+        return Ok(None);
+    }
     if matches!(
         request.name,
         ToolName::ReplaceFileContent | ToolName::RunCommand | ToolName::InvokeSubagent
@@ -3657,7 +3667,7 @@ fn submit_tool_call(
                     "Not executed: an active owner-bound session is required for approval.".into()
                 }
             }
-            ToolName::ViewFile | ToolName::GrepSearch => {
+            ToolName::ViewFile | ToolName::GrepSearch | ToolName::RequestDecision => {
                 return Err(ChatFailure::InvalidResponse);
             }
         },
@@ -3686,6 +3696,42 @@ fn submit_tool_call(
         local_failure.then_some("Failed"),
     );
     Ok(Some(summary))
+}
+
+/// Sends the user's answer to a decision as its tool result (Cortex 1.8).
+fn answer_decision(
+    api: &dyn ChatApi,
+    state: &mut ChatState,
+    pending: &crate::domain::services::chat::PendingDecision,
+    outcome: &ChoiceOutcome,
+) -> Result<String, ChatFailure> {
+    let (chat, output) = match (state.chat_id.clone(), state.output_id.clone()) {
+        (Some(chat), Some(output)) => (chat, output),
+        _ => return Err(ChatFailure::InvalidResponse),
+    };
+    let (result, status) = match outcome {
+        ChoiceOutcome::Chosen(index) => (
+            pending.decision.answer(Some(*index), None),
+            if *index == 0 { "Option 1" } else { "Option 2" },
+        ),
+        ChoiceOutcome::Typed(text) => (pending.decision.answer(None, Some(text)), "Instruction"),
+    };
+    api.submit_tool_result(
+        &chat,
+        &output,
+        &ToolResult {
+            call_id: pending.request.call_id.clone(),
+            name: pending.request.name,
+            output: result.clone(),
+        },
+    )?;
+    Ok(record_cli_operation_status(
+        state,
+        &pending.request,
+        &result,
+        Duration::ZERO,
+        Some(status),
+    ))
 }
 
 /// Runs a pending action without a question only when the guarded policy
@@ -3748,6 +3794,8 @@ fn show_permission_notice(
                 "Delegate",
                 request.arguments["role"].as_str().unwrap_or("").to_owned(),
             ),
+            // The decision card shows the question.
+            ToolName::RequestDecision => return Ok(()),
         };
         surface.operation_start(out, verb, &target)?;
 
@@ -3829,6 +3877,13 @@ fn record_cli_operation_status(
         ToolName::InvokeSubagent => (
             "Child task",
             request.arguments["role"].as_str().unwrap_or("").to_owned(),
+        ),
+        ToolName::RequestDecision => (
+            "Decision",
+            request.arguments["question"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned(),
         ),
     };
     record_cli_operation_with_target(
@@ -3938,9 +3993,10 @@ fn record_cli_operation_with_target(
                     "Returned".to_owned()
                 }
             }
-            ToolName::ViewFile | ToolName::GrepSearch | ToolName::InvokeSubagent => {
-                "Returned".into()
-            }
+            ToolName::ViewFile
+            | ToolName::GrepSearch
+            | ToolName::InvokeSubagent
+            | ToolName::RequestDecision => "Returned".into(),
         }
     };
     let output = clean(output);
@@ -5016,12 +5072,36 @@ fn interactive<G: ChatApi + 'static>(
             .as_ref()
             .filter(|child| child.pending_action.is_some())
             .unwrap_or(&state);
+        // A waiting decision keeps its turn alive with the same heartbeat as an
+        // approval (Cortex 1.8). The heartbeat stops when the decision ends.
+        let decision_call = state
+            .pending_decision
+            .as_ref()
+            .map(|pending| pending.request.call_id.clone());
         if action_worker.progress_thread.is_some()
             && action_worker.result.is_none()
             && pending_progress.pending_action.is_none()
+            && (decision_call.is_none() || action_worker.owned_call_id != decision_call)
         {
             action_worker.cancel();
             action_worker.join();
+        }
+        if action_worker.progress_thread.is_none()
+            && let Some(pending) = state.pending_decision.as_ref()
+            && let (Some(chat), Some(output), Some(progress_api)) = (
+                state.chat_id.clone(),
+                state.output_id.clone(),
+                api.clone_for_progress(),
+            )
+        {
+            // A decision has no output action; its call id marks ownership.
+            action_worker.start_approval_progress(
+                progress_api,
+                chat,
+                output,
+                pending.request.clone(),
+                pending.request.call_id.clone(),
+            );
         }
         if action_worker.progress_thread.is_none()
             && let Some(action) = pending_progress
@@ -5542,7 +5622,10 @@ fn interactive<G: ChatApi + 'static>(
                                             parent_call.clone(),
                                         ));
                                     }
-                                    if let Some(request) = state.pending_delegation.as_ref() {
+                                    if let Some(pending) = state.pending_decision.as_ref() {
+                                        surface.decision(out, pending)?;
+                                    } else if let Some(request) = state.pending_delegation.as_ref()
+                                    {
                                         surface.text(out, &format!("\n  ? Start child agent?\n    Role: {}\n    Task: {}\n", clean(request.arguments["role"].as_str().unwrap_or("task")), clean(request.arguments["task"].as_str().unwrap_or(""))))?;
                                     } else if let Some(action) = state
                                         .pending_action
@@ -5652,6 +5735,7 @@ fn interactive<G: ChatApi + 'static>(
             {
                 state.tool_request = None;
                 state.pending_delegation = None;
+                state.pending_decision = None;
                 // A finished/failed stream cannot authorize new work. A
                 // previously claimed operation is stopped and drained by its
                 // worker; it must never be recreated by a later Y key.
@@ -5869,9 +5953,13 @@ fn interactive<G: ChatApi + 'static>(
                     action.receipt.status == "pending" && action.receipt.matches(&action.request)
                 }) || state.pending_delegation.is_some()
             };
-            surface.set_awaiting_approval(
-                pending_action(&state) || child_state.as_ref().is_some_and(pending_action),
-            );
+            if let Some(pending) = state.pending_decision.as_ref() {
+                surface.set_awaiting_decision(pending);
+            } else {
+                surface.set_awaiting_approval(
+                    pending_action(&state) || child_state.as_ref().is_some_and(pending_action),
+                );
+            }
             command_selection.update(&editor.text);
             let command_suggestions = slash::suggestions(&editor.text);
             let visible_suggestions =
@@ -6039,8 +6127,10 @@ fn interactive<G: ChatApi + 'static>(
                 }
                 // Approvals use one choice list: arrows and Enter, digits, Y/N,
                 // and a typed instruction for "No, and tell Cortex" (1.7).
-                let approval_answer = if receiver.is_some()
-                    && (state.pending_delegation.is_some()
+                // A decision uses the same list with its own options (1.8).
+                let choice_outcome = if receiver.is_some()
+                    && (state.pending_decision.is_some()
+                        || state.pending_delegation.is_some()
                         || state.pending_action.is_some()
                         || child_state
                             .as_ref()
@@ -6051,12 +6141,26 @@ fn interactive<G: ChatApi + 'static>(
                     }
                     match surface.approval_key(key) {
                         None => continue,
-                        Some(ChoiceOutcome::Chosen(index)) => Some((index == 0, None)),
-                        Some(ChoiceOutcome::Typed(text)) => Some((false, Some(text))),
+                        outcome => outcome,
                     }
                 } else {
                     None
                 };
+                if let Some(outcome) = choice_outcome.as_ref()
+                    && state.pending_decision.is_some()
+                {
+                    let pending = state.pending_decision.take().expect("decision pending");
+                    let summary = answer_decision(api.as_ref(), &mut state, &pending, outcome)
+                        .map_err(failure)?;
+                    surface.set_awaiting_approval(false);
+                    surface.text(out, &format!("\n{summary}\n"))?;
+                    dirty = true;
+                    continue;
+                }
+                let approval_answer = choice_outcome.map(|outcome| match outcome {
+                    ChoiceOutcome::Chosen(index) => (index == 0, None),
+                    ChoiceOutcome::Typed(text) => (false, Some(text)),
+                });
                 if let Some((approved, note)) = approval_answer.as_ref()
                     && state.pending_delegation.is_some()
                 {
@@ -6411,7 +6515,13 @@ fn interactive<G: ChatApi + 'static>(
                             api.clone(),
                             chat.clone(),
                             AgentInput {
-                                options: agent_options.clone(),
+                                // Typed prompts can ask for decisions unless
+                                // permissions are skipped (Cortex 1.8). Phone
+                                // prompts cannot answer one, so they never do.
+                                options: AgentOptions {
+                                    decisions: mode != ExecutionMode::Full,
+                                    ..agent_options.clone()
+                                },
                                 text,
                                 file_ids,
                                 workspace_context_file_id: prepared_context.file_id,
@@ -7660,6 +7770,101 @@ mod tests {
         assert!(state.pending_action.is_some());
         assert!(worker.result.is_none());
         assert!(api.results.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_decision_waits_for_the_user_and_returns_the_choice_as_the_result() {
+        let arguments = json!({
+            "question":"Which database should the cache use?",
+            "recommended":"Keep SQLite",
+            "recommended_reason":"One user needs no server.",
+            "alternative":"Move to Postgres"
+        });
+        for (outcome, expected, status) in [
+            (
+                ChoiceOutcome::Chosen(0),
+                "The user chose option 1, the recommended option: Keep SQLite",
+                "Option 1",
+            ),
+            (
+                ChoiceOutcome::Chosen(1),
+                "The user chose option 2, the alternative: Move to Postgres",
+                "Option 2",
+            ),
+            (
+                ChoiceOutcome::Typed("use DuckDB".into()),
+                "The user did not choose an option and gave this instruction: use DuckDB",
+                "Instruction",
+            ),
+        ] {
+            let api = PolicyFixture::default();
+            let mut state = policy_state("request_decision", arguments.clone());
+            // Nothing runs and nothing is sent before the answer, in any mode.
+            assert_eq!(
+                submit_tool_call(&api, &mut state, None, true, ExecutionMode::Full, false).unwrap(),
+                None
+            );
+            assert!(api.results.lock().unwrap().is_empty());
+            assert!(api.request.lock().unwrap().is_none(), "no output action");
+            assert!(state.pending_action.is_none());
+            // A second tool call cannot start while the decision waits.
+            let next = StreamEvent {
+                id: Some(1),
+                name: "tool_call".into(),
+                message: "Tool requested".into(),
+                data: json!({
+                    "call_id":"30000000-0000-4000-8000-000000000009",
+                    "name":"view_file",
+                    "arguments":{"path":"README.md"}
+                }),
+            };
+            assert!(state.apply(&next).is_err());
+            let pending = state.pending_decision.clone().unwrap();
+            assert_eq!(pending.decision.recommended, "Keep SQLite");
+            state.pending_decision = None;
+            answer_decision(&api, &mut state, &pending, &outcome).unwrap();
+            let results = api.results.lock().unwrap();
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].output, expected);
+            assert_eq!(results[0].name, ToolName::RequestDecision);
+            assert_eq!(state.operations.last().unwrap().kind, "Decision");
+            assert_eq!(state.operations.last().unwrap().status, status);
+        }
+        assert!(progress_state_is_live("awaiting_decision"));
+    }
+
+    #[test]
+    fn an_accepted_decision_result_clears_the_waiting_decision() {
+        let api = PolicyFixture::default();
+        let mut state = policy_state(
+            "request_decision",
+            json!({"question":"Q?","recommended":"A","recommended_reason":"R","alternative":"B"}),
+        );
+        state.active_tool = state.tool_request.clone();
+        submit_tool_call(
+            &api,
+            &mut state,
+            None,
+            true,
+            ExecutionMode::Supervised,
+            false,
+        )
+        .unwrap();
+        assert!(state.pending_decision.is_some());
+        let accepted = StreamEvent::from_payload(
+            Some(1),
+            "tool_result_accepted".into(),
+            json!({"message":"fixture","data":{
+                "protocol_version":1,"session_id":"10000000-0000-4000-8000-000000000001",
+                "output_id":"20000000-0000-4000-8000-000000000002",
+                "call_id":"30000000-0000-4000-8000-000000000003","name":"request_decision"
+            }})
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        state.apply(&accepted).unwrap();
+        assert!(state.pending_decision.is_none());
     }
 
     #[test]

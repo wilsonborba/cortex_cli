@@ -399,6 +399,12 @@ impl CortexClient {
         }
         let mut input = json!({"text":text,"stream":true});
         let tools = agent.is_some();
+        // mapped-v3 is mapped-v2 plus the request_decision tool (Cortex 1.8).
+        let protocol = if agent.as_ref().is_some_and(|agent| agent.options.decisions) {
+            "mapped-v3"
+        } else {
+            "mapped-v2"
+        };
         if let Some(agent) = agent.as_ref() {
             input["use_memory"] = json!(agent.options.use_memory);
             input["needs_web"] = json!(agent.options.needs_web);
@@ -453,7 +459,7 @@ impl CortexClient {
             .json(&body)
             .header("Accept", "text/event-stream");
         let request = if tools {
-            request.header("x-cortex-tools", "mapped-v2")
+            request.header("x-cortex-tools", protocol)
         } else {
             request
         };
@@ -467,7 +473,7 @@ impl CortexClient {
                 .headers()
                 .get("x-cortex-tools-accepted")
                 .and_then(|value| value.to_str().ok())
-                != Some("mapped-v2")
+                != Some(protocol)
         {
             return Err(ChatFailure::AgentProtocolUnavailable);
         }
@@ -1223,6 +1229,17 @@ mod tests {
         body: String,
         agent_protocol: bool,
     ) -> (CortexClient, thread::JoinHandle<String>) {
+        server_accepting(status, kind, body, agent_protocol.then_some(""))
+    }
+
+    /// `accepted` is the tool protocol the fixture accepts. An empty value
+    /// echoes the requested protocol, as the API does.
+    fn server_accepting(
+        status: u16,
+        kind: &str,
+        body: String,
+        accepted: Option<&'static str>,
+    ) -> (CortexClient, thread::JoinHandle<String>) {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = listener.local_addr().unwrap();
         let kind = kind.to_owned();
@@ -1250,10 +1267,18 @@ mod tests {
             let mut payload = vec![0; size];
             stream.read_exact(&mut payload).unwrap();
             raw.extend(payload);
-            let negotiated = if agent_protocol {
-                "x-cortex-tools-accepted: mapped-v2\r\n"
-            } else {
-                ""
+            let requested = headers
+                .lines()
+                .find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case("x-cortex-tools")
+                        .then(|| value.trim().to_owned())
+                })
+                .unwrap_or_else(|| "mapped-v2".into());
+            let negotiated = match accepted {
+                Some("") => format!("x-cortex-tools-accepted: {requested}\r\n"),
+                Some(protocol) => format!("x-cortex-tools-accepted: {protocol}\r\n"),
+                None => String::new(),
             };
             write!(stream,"HTTP/1.1 {status} Fixture\r\nContent-Type: {kind}\r\n{negotiated}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
             String::from_utf8(raw).unwrap()
@@ -1374,6 +1399,44 @@ mod tests {
             Err(ChatFailure::InvalidResponse)
         ));
         let _ = worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_decision_turn_asks_for_mapped_v3_and_needs_it_accepted() {
+        let options = AgentOptions {
+            decisions: true,
+            ..AgentOptions::default()
+        };
+        let (client, worker) = server(200, "text/event-stream", String::new());
+        drop(
+            client
+                .send_agent_with_options(None, "inspect", &[], None, &options)
+                .unwrap(),
+        );
+        let request = worker.join().unwrap();
+        let head = request.split_once("\r\n\r\n").unwrap().0.to_lowercase();
+        assert!(head.contains("x-cortex-tools: mapped-v3"), "{head}");
+        assert!(!head.contains("mapped-v2"));
+
+        // An API that does not know the decision tool must not run the turn
+        // as if it did.
+        let (client, worker) =
+            server_accepting(200, "text/event-stream", String::new(), Some("mapped-v2"));
+        assert!(matches!(
+            client.send_agent_with_options(None, "inspect", &[], None, &options),
+            Err(ChatFailure::AgentProtocolUnavailable)
+        ));
+        let _ = worker.join().unwrap();
+
+        // Without decisions the request stays on mapped-v2.
+        let (client, worker) = server(200, "text/event-stream", String::new());
+        drop(
+            client
+                .send_agent_with_options(None, "inspect", &[], None, &AgentOptions::default())
+                .unwrap(),
+        );
+        let head = worker.join().unwrap().to_lowercase();
+        assert!(head.contains("x-cortex-tools: mapped-v2"));
     }
 
     #[test]

@@ -286,6 +286,10 @@ pub struct AgentOptions {
     pub memory_topic: Option<String>,
     pub effort: Option<String>,
     pub thinking: bool,
+    /// Ask the API for tool protocol mapped-v3, which adds the
+    /// request_decision tool (Cortex 1.8). Only typed prompts in a
+    /// supervised mode set it.
+    pub decisions: bool,
 }
 
 impl Default for AgentOptions {
@@ -299,8 +303,17 @@ impl Default for AgentOptions {
             memory_topic: None,
             effort: None,
             thinking: false,
+            decisions: false,
         }
     }
+}
+
+/// A decision the model asked the user to make (Cortex 1.8). Nothing runs:
+/// the answer goes back to the model as the tool result.
+#[derive(Clone, Debug)]
+pub struct PendingDecision {
+    pub request: ToolRequest,
+    pub decision: crate::domain::models::tools::DecisionRequest,
 }
 
 #[derive(Clone, Debug)]
@@ -488,6 +501,7 @@ pub struct ChatState {
     pub replayed_tool_calls: Vec<String>,
     pub execution_waiting: bool,
     pub pending_action: Option<PendingOutputAction>,
+    pub pending_decision: Option<PendingDecision>,
     pub child_id: Option<String>,
     pub child_call_id: Option<String>,
     pub workspace_root: Option<std::path::PathBuf>,
@@ -568,6 +582,7 @@ impl ChatState {
                     if self.active_tool.is_some()
                         || self.tool_request.is_some()
                         || self.pending_action.is_some()
+                        || self.pending_decision.is_some()
                         || self.seen_tool_calls.len() >= 1024
                     {
                         return Err(ChatFailure::InvalidResponse);
@@ -621,6 +636,7 @@ impl ChatState {
                     self.execution_waiting = false;
                     self.tool_request = None;
                     self.pending_action = None;
+                    self.pending_decision = None;
                     self.pending_delegation = None;
                     self.child_id = None;
                     self.child_call_id = None;
