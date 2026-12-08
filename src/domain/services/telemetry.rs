@@ -119,6 +119,10 @@ impl Telemetry {
                     "agent_protocol_unavailable",
                     "Backend agent protocol is unavailable.",
                 ),
+                crate::domain::models::chat::ChatFailure::ChatDeleted => (
+                    "chat_deleted",
+                    "Conversation was deleted.",
+                ),
             };
             self.api.post_error(
                 &self.session,

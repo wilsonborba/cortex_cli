@@ -108,6 +108,8 @@ pub trait ChatApi: Send + Sync {
             || options.memory_topic.is_some()
             || !options.use_memory
             || options.web_mode != "fast"
+            || options.effort.is_some()
+            || options.memory_scope.is_some()
         {
             return Err(ChatFailure::AgentProtocolUnavailable);
         }
@@ -245,6 +247,18 @@ pub trait ChatApi: Send + Sync {
     fn telemetry_data(&self, _route: &str) -> Result<Value, ChatFailure> {
         Err(ChatFailure::SourceUnavailable)
     }
+    fn account_settings(&self) -> Result<Value, ChatFailure> {
+        Err(ChatFailure::SourceUnavailable)
+    }
+    fn update_account_settings(&self, _patch: &Value) -> Result<Value, ChatFailure> {
+        Err(ChatFailure::SourceUnavailable)
+    }
+    fn update_chat_settings(&self, _chat_id: &str, _patch: &Value) -> Result<Value, ChatFailure> {
+        Err(ChatFailure::SourceUnavailable)
+    }
+    fn open_user_events(&self) -> Result<Box<dyn Read + Send>, ChatFailure> {
+        Err(ChatFailure::SourceUnavailable)
+    }
     fn reconnect(
         &self,
         chat: &str,
@@ -268,7 +282,9 @@ pub struct AgentOptions {
     pub needs_web: bool,
     pub web_mode: String,
     pub use_memory: bool,
+    pub memory_scope: Option<String>,
     pub memory_topic: Option<String>,
+    pub effort: Option<String>,
     pub thinking: bool,
 }
 
@@ -279,7 +295,9 @@ impl Default for AgentOptions {
             needs_web: false,
             web_mode: "fast".into(),
             use_memory: true,
+            memory_scope: None,
             memory_topic: None,
+            effort: None,
             thinking: false,
         }
     }
@@ -462,6 +480,7 @@ pub struct ChatState {
     pub workspace_context_required: bool,
     pub workspace_context_known: bool,
     pub accepted_context_calls: Vec<(String, ToolName, String, String)>,
+    pub session_tainted: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -15,7 +15,7 @@ use crate::{
         local::{session::OsSessionStore, telemetry_consent::OsTelemetryConsentStore},
         remote::{
             annotations::AnnotationsClient, chat::CortexClient, gateway::GatewayClient,
-            login_context, sse::SseFrameDecoder,
+            login_context, sse::{SseDecoder, SseFrameDecoder},
         },
     },
     domain::{
@@ -1393,11 +1393,46 @@ fn command_result_payload(prompt: &QueuedRemotePrompt, status: &str, message: &s
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn reset_active_conversation(
+    chat: &mut Option<String>,
+    state: &mut ChatState,
+    receiver: &mut Option<mpsc::Receiver<Result<StreamEvent, ChatFailure>>>,
+    child_tracker: &mut Option<BoundChildTracker>,
+    child_state: &mut Option<ChatState>,
+    watched_child: &mut Option<String>,
+    parent_done_pending: &mut bool,
+    finish_pending: &mut bool,
+    controls: &mut TurnControl,
+    active_remote_turn: &mut Option<RemoteTurnContext>,
+    started: &mut Option<Instant>,
+    local_attachments: &mut Vec<String>,
+    surface: &mut Surface,
+    out: &mut impl Write,
+    notice: &str,
+) -> io::Result<()> {
+    *chat = None;
+    *state = ChatState::default();
+    *receiver = None;
+    *child_tracker = None;
+    *child_state = None;
+    *watched_child = None;
+    *parent_done_pending = false;
+    *finish_pending = false;
+    *controls = TurnControl::default();
+    *active_remote_turn = None;
+    *started = None;
+    local_attachments.clear();
+    surface.reset_conversation_state();
+    surface.text(out, notice)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum SlashAction {
     ShowLogs,
     Continue,
     Quit,
+    NewChat,
     Resume(String),
 }
 
@@ -1503,6 +1538,122 @@ fn resume_menu(chats: &[crate::domain::models::chat::ChatSummary]) -> String {
     lines.join("\n")
 }
 
+fn draw_resume_menu(
+    out: &mut impl Write,
+    list: &[&crate::domain::models::chat::ChatSummary],
+    selected: usize,
+    drawn_lines: &mut usize,
+) -> io::Result<()> {
+    if *drawn_lines > 0 {
+        crossterm::queue!(
+            out,
+            crossterm::cursor::MoveUp(*drawn_lines as u16),
+            crossterm::cursor::MoveToColumn(0),
+            crossterm::terminal::Clear(crossterm::terminal::ClearType::FromCursorDown)
+        )?;
+    }
+    let mut count = 0usize;
+    write!(
+        out,
+        "\rSaved conversations ({} shown) - Up/Down, Enter select, Esc cancel:\r\n",
+        list.len()
+    )?;
+    count += 1;
+    let mark0 = if selected == 0 { ">" } else { " " };
+    write!(out, "\r  {mark0} [0] New conversation (start fresh)\r\n")?;
+    count += 1;
+    for (idx, chat) in list.iter().enumerate() {
+        let row = idx + 1;
+        let mark = if selected == row { ">" } else { " " };
+        let title = clean(&chat.title)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let title = if title.is_empty() { "Untitled" } else { &title };
+        let date = clean(&chat.updated_at).replace('T', " ");
+        write!(
+            out,
+            "\r  {mark} [{row}] {title}  ({})\r\n",
+            date.trim_end_matches('Z')
+        )?;
+        count += 1;
+    }
+    out.flush()?;
+    *drawn_lines = count;
+    Ok(())
+}
+
+fn pick_resume_interactive(
+    chats: &[crate::domain::models::chat::ChatSummary],
+    out: &mut impl Write,
+) -> io::Result<Option<Option<String>>> {
+    let list: Vec<_> = chats.iter().take(12).collect();
+    if list.is_empty() {
+        return Ok(None);
+    }
+    if !io::stdin().is_terminal() {
+        writeln!(out, "{}", resume_menu(chats))?;
+        write!(out, "\n0 = new chat, number/ID/title, Enter cancels: ")?;
+        out.flush()?;
+        let mut selection = String::new();
+        io::stdin().read_line(&mut selection)?;
+        let selection = selection.trim();
+        if selection.is_empty() {
+            return Ok(None);
+        }
+        if selection == "0" || selection.eq_ignore_ascii_case("new") {
+            return Ok(Some(None));
+        }
+        return resume_target(selection, chats)
+            .map(|id| Some(Some(id)))
+            .map_err(io::Error::other);
+    }
+
+    let mut selected = 0usize;
+    let total = list.len() + 1;
+    let mut drawn = 0usize;
+    writeln!(out)?;
+    draw_resume_menu(out, &list, selected, &mut drawn)?;
+    loop {
+        let Event::Key(key) = crossterm::event::read()? else {
+            continue;
+        };
+        if key.kind == KeyEventKind::Release {
+            continue;
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                selected = selected.checked_sub(1).unwrap_or(total - 1);
+                draw_resume_menu(out, &list, selected, &mut drawn)?;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                selected = (selected + 1) % total;
+                draw_resume_menu(out, &list, selected, &mut drawn)?;
+            }
+            KeyCode::Enter => {
+                writeln!(out)?;
+                return if selected == 0 {
+                    Ok(Some(None))
+                } else {
+                    Ok(Some(Some(list[selected - 1].session_id.clone())))
+                };
+            }
+            KeyCode::Esc | KeyCode::Char('q') => {
+                writeln!(out, "\r\nResume canceled.\r")?;
+                return Ok(None);
+            }
+            KeyCode::Char(c) if c.is_ascii_digit() => {
+                let n = c.to_digit(10).unwrap_or(0) as usize;
+                if n < total {
+                    selected = n;
+                    draw_resume_menu(out, &list, selected, &mut drawn)?;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn show_resume_choices(
     api: Option<&dyn ChatApi>,
     choices: &mut Vec<crate::domain::models::chat::ChatSummary>,
@@ -1523,9 +1674,19 @@ fn show_resume_choices(
             Ok(SlashAction::Continue)
         }
         Ok(chats) => {
-            *choices = chats;
-            surface.resume_list(out, &resume_menu(choices))?;
-            Ok(SlashAction::Continue)
+            *choices = chats.clone();
+            surface.flush_for_menu(out)?;
+            match pick_resume_interactive(&chats, out)? {
+                Some(Some(id)) => {
+                    choices.clear();
+                    Ok(SlashAction::Resume(id))
+                }
+                Some(None) => {
+                    choices.clear();
+                    Ok(SlashAction::NewChat)
+                }
+                None => Ok(SlashAction::Continue),
+            }
         }
         Err(_) => {
             choices.clear();
@@ -1600,7 +1761,7 @@ fn switch_to_conversation<G: ChatApi + 'static>(
         agent_options.model_id = Some(model_id.clone());
     }
 
-    surface.text(out, &format!("\n── Resuming: {title} ──\n"))?;
+    surface.text(out, &format!("\n-- Resuming: {title} --\n"))?;
     surface.reset_conversation_state();
     render_history(&page, surface, out)?;
 
@@ -2118,24 +2279,61 @@ fn execute_slash(
         match command {
             SlashCommand::Logs => return Ok(SlashAction::ShowLogs),
             SlashCommand::Help if remote_request => (
-                "Commands: /help, /status, /stats, /resume <UUID>, /model, /web on|off|fast|medium|deep, /memory on|off, /topic, /thinking on|off, /rc on".to_owned(),
+                "Commands: /help, /status, /settings, /stats, /model, /effort low|medium|high, /web on|off|fast|medium|deep, /memory on|off|local|global, /topic, /thinking on|off, /rc on".to_owned(),
                 "completed",
             ),
             SlashCommand::Help => (
-                "Commands: /help, /logs, /status, /stats, /resume, /resume <number|ID|title>, /model [id], /web on|off|fast|medium|deep, /memory on|off, /topic [text|clear], /thinking on|off, /rc on, /attach <file path>, /quit".to_owned(),
+                "Commands: /help, /logs, /status, /settings, /stats, /resume [number|ID|title], /model [id], /effort [low|medium|high], /web on|off|fast|medium|deep, /memory on|off|local|global, /topic [text|clear], /thinking on|off, /auto-update [on|off], /rc on, /attach <file path>, /quit".to_owned(),
                 "completed",
             ),
             SlashCommand::Attach(_) => ("Use /attach <file path> in the local terminal.".to_owned(), "unsupported"),
             SlashCommand::Status => (
-                format!("Next prompt settings: model {}; web {}; memory {}; topic {}; thinking {}. Phone control {}.",
+                format!("Next prompt settings: model {}; effort {}; web {}; memory {} ({}); topic {}; thinking {}; auto-update {}. Phone control {}.",
                     agent_options.model_id.as_deref().unwrap_or("server default"),
+                    agent_options.effort.as_deref().unwrap_or("account default"),
                     if agent_options.needs_web { format!("on ({})", agent_options.web_mode) } else { "off".into() },
                     if agent_options.use_memory { "on" } else { "off" },
+                    agent_options.memory_scope.as_deref().unwrap_or(if agent_options.use_memory { "local" } else { "off" }),
                     if agent_options.use_memory { agent_options.memory_topic.as_deref().filter(|s| !s.is_empty()).unwrap_or("default") } else { "unused" },
                     if agent_options.thinking { "on" } else { "off" },
+                    if super::update::auto_update_enabled() { "on" } else { "off" },
                     if remote.is_some() { "enabled" } else { "disabled" }),
                 "completed",
             ),
+            SlashCommand::Settings => {
+                if let Some(api) = command_api {
+                    match api.account_settings() {
+                        Ok(value) => {
+                            let d = &value["data"];
+                            let effort = d["effort"].as_str().unwrap_or("low");
+                            let scope = d["memory_scope"].as_str().unwrap_or("local");
+                            let web = d["needs_web"].as_bool().unwrap_or(false);
+                            let web_mode = d["web_mode"].as_str().unwrap_or("fast");
+                            let thinking = d["thinking"].as_bool().unwrap_or(false);
+                            let auto = d["cli_auto_update"].as_bool().unwrap_or(false);
+                            let os = crate::domain::services::execution::os_grounding_summary();
+                            (format!("Account defaults: effort {effort}, memory_scope {scope}, thinking {thinking}, needs_web {web} ({web_mode}), cli_auto_update {auto}.\nActive session overrides: effort {}, memory_scope {}. {os}",
+                                agent_options.effort.as_deref().unwrap_or("default"),
+                                agent_options.memory_scope.as_deref().unwrap_or("default"),
+                            ), "completed")
+                        }
+                        Err(e) => (format!("Could not fetch account settings: {e}"), "failed"),
+                    }
+                } else {
+                    ("Account settings require an authenticated Cortex session.".to_owned(), "failed")
+                }
+            }
+            SlashCommand::EffortStatus => (
+                format!("Next prompt effort level is {}.", agent_options.effort.as_deref().unwrap_or("account default")),
+                "completed",
+            ),
+            SlashCommand::SetEffort(level) => {
+                agent_options.effort = Some(level.clone());
+                if let (Some(api), Some(chat_id)) = (command_api, chat_id) {
+                    let _ = api.update_chat_settings(chat_id, &json!({ "effort": level }));
+                }
+                (format!("Effort for the next prompt set to {level}."), "completed")
+            }
             SlashCommand::Stats(_) => unreachable!("handled above"),
             SlashCommand::Models => (model_summary(command_api, agent_options.model_id.as_deref()), "completed"),
             SlashCommand::SelectModel(id) => match select_model(command_api, &id) {
@@ -2155,12 +2353,40 @@ fn execute_slash(
                 (format!("Web search for the next prompt is {}.", if enabled { format!("on ({})", agent_options.web_mode) } else { "off".into() }), "completed")
             }
             SlashCommand::MemoryStatus => (
-                format!("Memory for the next prompt is {}.", if agent_options.use_memory { "on" } else { "off" }),
+                format!("Memory for the next prompt is {} (scope: {}).",
+                    if agent_options.use_memory { "on" } else { "off" },
+                    agent_options.memory_scope.as_deref().unwrap_or(if agent_options.use_memory { "local" } else { "off" })),
                 "completed",
             ),
             SlashCommand::SetMemory(on) => {
                 agent_options.use_memory = on;
-                (format!("Memory for the next prompt is {}.", if on { "on" } else { "off" }), "completed")
+                agent_options.memory_scope = Some(if on { "local" } else { "off" }.to_owned());
+                if let (Some(api), Some(chat_id)) = (command_api, chat_id) {
+                    let _ = api.update_chat_settings(chat_id, &json!({ "memory_scope": if on { "local" } else { "off" } }));
+                }
+                (format!("Memory for the next prompt is {} ({}).", if on { "on" } else { "off" }, if on { "local" } else { "off" }), "completed")
+            }
+            SlashCommand::SetMemoryScope(scope) => {
+                agent_options.use_memory = scope != "off";
+                agent_options.memory_scope = Some(scope.clone());
+                if let (Some(api), Some(chat_id)) = (command_api, chat_id) {
+                    let _ = api.update_chat_settings(chat_id, &json!({ "memory_scope": scope }));
+                }
+                (format!("Memory scope for the next prompt set to {scope}."), "completed")
+            }
+            SlashCommand::AutoUpdateStatus => (
+                format!("CLI auto-update is {}.", if super::update::auto_update_enabled() { "on" } else { "off" }),
+                "completed",
+            ),
+            SlashCommand::SetAutoUpdate(on) => {
+                let local_res = super::update::set_auto_update_enabled(on);
+                if let Some(api) = command_api {
+                    let _ = api.update_account_settings(&json!({ "cli_auto_update": on }));
+                }
+                match local_res {
+                    Ok(()) => (format!("CLI auto-update is now {}.", if on { "on" } else { "off" }), "completed"),
+                    Err(e) => (format!("Could not save CLI auto-update setting locally: {e}"), "failed"),
+                }
             }
             SlashCommand::SetTopic(topic) => {
                 if let Some(topic) = topic {
@@ -3256,12 +3482,20 @@ fn submit_tool_call(
     }
     let execution_root = std::env::current_dir().map_err(|_| ChatFailure::InvalidInput)?;
     let decision = crate::domain::services::execution::facts_for_request(&request, &execution_root)
-        .map(|facts| crate::domain::services::execution::decide(mode, facts));
+        .map(|facts| {
+            crate::domain::services::execution::decide_guarded(
+                mode,
+                facts,
+                &request,
+                &execution_root,
+                state.session_tainted,
+            )
+        });
     if decision.as_ref().is_err() || matches!(decision, Ok(ExecutionDecision::Deny)) {
         let observation = if decision.is_err() {
             "Not executed: the requested project path could not be verified."
         } else {
-            "Not executed: this session's read-only permission mode denies the operation."
+            "Not executed: this session's permission or security guardrail denies the operation."
         };
         api.submit_tool_result(
             &chat,
@@ -4279,19 +4513,26 @@ pub fn execute(mut options: ChatOptions, out: &mut impl Write) -> io::Result<()>
             writeln!(out, "No saved CLI conversations were found.")?;
             return Ok(());
         }
-        writeln!(out, "{}", resume_menu(&chats))?;
-        write!(out, "\nNumber, ID, or title (Enter cancels): ")?;
-        out.flush()?;
-        let mut selection = String::new();
-        io::stdin().read_line(&mut selection)?;
-        let selection = selection.trim();
-        if selection.is_empty() {
-            writeln!(out, "Resume canceled.")?;
-            return Ok(());
+        let chosen = if io::stdin().is_terminal() && io::stderr().is_terminal() {
+            let _raw = RawTerminal::enter(out)?;
+            pick_resume_interactive(&chats, out)?
+        } else {
+            pick_resume_interactive(&chats, out)?
+        };
+        match chosen {
+            None => {
+                writeln!(out, "Resume canceled.")?;
+                return Ok(());
+            }
+            Some(None) => {
+                options.resume_selector = false;
+                options.conversation = None;
+            }
+            Some(Some(target)) => {
+                options.resume_selector = false;
+                options.conversation = Some(target);
+            }
         }
-        let target = resume_target(selection, &chats).map_err(failure)?;
-        options.resume_selector = false;
-        options.conversation = Some(target);
     }
     let chat = if options.continue_latest {
         latest_chat(api.as_ref()).map_err(failure)?
@@ -4307,6 +4548,12 @@ pub fn execute(mut options: ChatOptions, out: &mut impl Write) -> io::Result<()>
         return Err(failure("No Cortex conversation is available to continue."));
     }
     let mut attachment_ids = Vec::new();
+    if options.attachment_paths.len() > super::attachments::MAX_ATTACHMENTS {
+        return Err(failure(format!(
+            "At most {} attachments can be included per prompt.",
+            super::attachments::MAX_ATTACHMENTS
+        )));
+    }
     for path in options.attachment_paths {
         let (name, id) = super::attachments::upload(api.as_ref(), std::path::Path::new(&path))
             .map_err(failure)?;
@@ -4452,6 +4699,30 @@ fn interactive<G: ChatApi + 'static>(
         needs_web: runtime.web,
         ..AgentOptions::default()
     };
+    if let Ok(settings) = api.account_settings() {
+        let d = &settings["data"];
+        if let Some(effort) = d["effort"].as_str() {
+            agent_options.effort = Some(effort.to_owned());
+        }
+        if let Some(scope) = d["memory_scope"].as_str() {
+            agent_options.memory_scope = Some(scope.to_owned());
+            agent_options.use_memory = scope != "off";
+        }
+        if !runtime.web
+            && let Some(needs_web) = d["needs_web"].as_bool()
+        {
+            agent_options.needs_web = needs_web;
+        }
+        if let Some(web_mode) = d["web_mode"].as_str() {
+            agent_options.web_mode = web_mode.to_owned();
+        }
+        if let Some(thinking) = d["thinking"].as_bool() {
+            agent_options.thinking = thinking;
+        }
+        if let Some(auto) = d["cli_auto_update"].as_bool() {
+            let _ = super::update::set_auto_update_enabled(auto);
+        }
+    }
     if let Some(model_id) = history
         .as_ref()
         .and_then(|page| page.chat.model_id.as_ref())
@@ -4552,6 +4823,42 @@ fn interactive<G: ChatApi + 'static>(
     let mut voice_job: Option<VoiceJob> = None;
     let mut voice_status: Option<String> = None;
     let mut exit_after_voice = false;
+    let user_events_rx: mpsc::Receiver<String> = {
+        let (tx, rx) = mpsc::channel();
+        let events_api = api.clone();
+        thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match events_api.open_user_events() {
+                    Ok(mut stream) => {
+                        let mut decoder = SseDecoder::default();
+                        loop {
+                            match stream.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    let Ok(events) = decoder.feed(&buf[..n]) else {
+                                        break;
+                                    };
+                                    for event in events {
+                                        if event.name == "chat_deleted"
+                                            && let Some(sid) = event.data["session_id"].as_str()
+                                            && tx.send(sid.to_owned()).is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(ChatFailure::SourceUnavailable | ChatFailure::Unauthorized) => return,
+                    Err(_) => {}
+                }
+                thread::sleep(Duration::from_secs(5));
+            }
+        });
+        rx
+    };
     if let (Some(chat_id), Some(output_id)) = (chat.clone(), running) {
         let (tx, rx) = mpsc::channel();
         receiver = Some(rx);
@@ -4568,6 +4875,28 @@ fn interactive<G: ChatApi + 'static>(
         );
     }
     loop {
+        while let Ok(deleted_id) = user_events_rx.try_recv() {
+            if chat.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&deleted_id)) {
+                reset_active_conversation(
+                    &mut chat,
+                    &mut state,
+                    &mut receiver,
+                    &mut child_tracker,
+                    &mut child_state,
+                    &mut watched_child,
+                    &mut parent_done_pending,
+                    &mut finish_pending,
+                    &mut controls,
+                    &mut active_remote_turn,
+                    &mut started,
+                    &mut local_attachments,
+                    &mut surface,
+                    out,
+                    "\nConversation deleted from another device. Started a new prompt.\n",
+                )?;
+                dirty = true;
+            }
+        }
         if let Err(error) = local_actions.heartbeat() {
             surface.error(
                 out,
@@ -5198,6 +5527,18 @@ fn interactive<G: ChatApi + 'static>(
                         }
                     }
                     Err(error) => {
+                        if error == ChatFailure::ChatDeleted {
+                            chat = None;
+                            state = ChatState::default();
+                            surface.reset_conversation_state();
+                            local_attachments.clear();
+                            surface.text(
+                                out,
+                                "\nConversation was deleted. Started a new prompt.\n",
+                            )?;
+                            finished = true;
+                            break;
+                        }
                         surface.error(out, &error.to_string())?;
                         let child_live = child_tracker
                             .as_ref()
@@ -5311,6 +5652,25 @@ fn interactive<G: ChatApi + 'static>(
                             SlashAction::Quit => {
                                 surface.clear(out)?;
                                 return surface.text(out, "\n");
+                            }
+                            SlashAction::NewChat => {
+                                reset_active_conversation(
+                                    &mut chat,
+                                    &mut state,
+                                    &mut receiver,
+                                    &mut child_tracker,
+                                    &mut child_state,
+                                    &mut watched_child,
+                                    &mut parent_done_pending,
+                                    &mut finish_pending,
+                                    &mut controls,
+                                    &mut active_remote_turn,
+                                    &mut started,
+                                    &mut local_attachments,
+                                    &mut surface,
+                                    out,
+                                    "\nStarted a new conversation.\n",
+                                )?;
                             }
                             SlashAction::Resume(target) => {
                                 let switched = switch_to_conversation(
@@ -5750,6 +6110,14 @@ fn interactive<G: ChatApi + 'static>(
                                         out,
                                         "\nUse /attach <file path>, then send your prompt.\n",
                                     )?;
+                                } else if local_attachments.len() >= super::attachments::MAX_ATTACHMENTS {
+                                    surface.error(
+                                        out,
+                                        &format!(
+                                            "At most {} attachments can be queued per prompt.",
+                                            super::attachments::MAX_ATTACHMENTS
+                                        ),
+                                    )?;
                                 } else {
                                     let path = super::attachments::selected_path(&path);
                                     match super::attachments::upload(api.as_ref(), &path) {
@@ -5798,7 +6166,6 @@ fn interactive<G: ChatApi + 'static>(
                                     )?;
                                     continue;
                                 }
-                                let picking = matches!(command, SlashCommand::Resume(None));
                                 let action = execute_slash(
                                     command,
                                     &text,
@@ -5815,13 +6182,29 @@ fn interactive<G: ChatApi + 'static>(
                                     &mut surface,
                                     out,
                                 )?;
-                                if picking && !resume_choices.is_empty() {
-                                    editor.insert("/resume ");
-                                }
                                 match action {
                                     SlashAction::Quit => {
                                         surface.clear(out)?;
                                         return surface.text(out, "\n");
+                                    }
+                                    SlashAction::NewChat => {
+                                        reset_active_conversation(
+                                            &mut chat,
+                                            &mut state,
+                                            &mut receiver,
+                                            &mut child_tracker,
+                                            &mut child_state,
+                                            &mut watched_child,
+                                            &mut parent_done_pending,
+                                            &mut finish_pending,
+                                            &mut controls,
+                                            &mut active_remote_turn,
+                                            &mut started,
+                                            &mut local_attachments,
+                                            &mut surface,
+                                            out,
+                                            "\nStarted a new conversation.\n",
+                                        )?;
                                     }
                                     SlashAction::Resume(target) => {
                                         resume_choices.clear();

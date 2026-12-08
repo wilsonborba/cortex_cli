@@ -6,6 +6,36 @@ use std::{
 };
 
 const MAX_BYTES: usize = 25 * 1024 * 1024;
+pub const MAX_ATTACHMENTS: usize = 10;
+
+const TEXT_EXTENSIONS: &[(&str, &str)] = &[
+    (".txt", "text/plain"),
+    (".md", "text/markdown"),
+    (".csv", "text/csv"),
+    (".tsv", "text/tab-separated-values"),
+    (".json", "application/json"),
+    (".jsonl", "application/json"),
+    (".yaml", "application/yaml"),
+    (".yml", "application/yaml"),
+    (".toml", "application/toml"),
+    (".xml", "application/xml"),
+    (".html", "text/html"),
+    (".htm", "text/html"),
+    (".css", "text/css"),
+    (".js", "text/javascript"),
+    (".ts", "text/typescript"),
+    (".py", "text/x-python"),
+    (".rs", "text/x-rust"),
+    (".dart", "text/x-dart"),
+    (".go", "text/x-go"),
+    (".java", "text/x-java"),
+    (".c", "text/x-c"),
+    (".cpp", "text/x-c++"),
+    (".h", "text/x-c"),
+    (".sh", "text/x-shellscript"),
+    (".sql", "application/sql"),
+    (".log", "text/plain"),
+];
 
 pub fn selected_path(input: &str) -> PathBuf {
     let input = input.trim();
@@ -56,6 +86,7 @@ fn read(path: &Path) -> Result<(String, &'static str, Vec<u8>), String> {
     if bytes.len() > MAX_BYTES {
         return Err("Attachments must be 25 MiB or smaller.".into());
     }
+    let lower = name.to_ascii_lowercase();
     let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         "image/png"
     } else if bytes.starts_with(&[255, 216, 255]) {
@@ -66,15 +97,21 @@ fn read(path: &Path) -> Result<(String, &'static str, Vec<u8>), String> {
         "image/webp"
     } else if bytes.starts_with(b"%PDF-") {
         "application/pdf"
-    } else if (name.to_ascii_lowercase().ends_with(".txt")
-        || name.to_ascii_lowercase().ends_with(".md"))
+    } else if lower.ends_with(".docx") && bytes.starts_with(b"PK\x03\x04") {
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    } else if lower.ends_with(".doc") && bytes.starts_with(b"\xD0\xCF\x11\xE0") {
+        "application/msword"
+    } else if let Some((_, text_mime)) = TEXT_EXTENSIONS.iter().find(|(ext, _)| lower.ends_with(ext))
         && !bytes.is_empty()
         && !bytes.contains(&0)
         && std::str::from_utf8(&bytes).is_ok()
     {
-        "text/plain"
+        *text_mime
     } else {
-        return Err("Choose a PNG, JPEG, GIF, WebP, PDF, Markdown, or text file.".into());
+        return Err(
+            "Choose a PNG, JPEG, GIF, WebP, PDF, Word document, CSV, JSON, Markdown, or text file."
+                .into(),
+        );
     };
     Ok((name.to_owned(), mime, bytes))
 }
@@ -101,5 +138,9 @@ mod tests {
         assert!(read(&path).is_err());
         std::fs::remove_file(path).unwrap();
         assert!(!super::super::slash::remote_safe("/attach /tmp/local.png"));
+        assert!(!super::super::slash::remote_safe("/resume"));
+        assert!(super::super::slash::remote_safe("/effort high"));
+        assert!(super::super::slash::remote_safe("/memory local"));
+        assert_eq!(MAX_ATTACHMENTS, 10);
     }
 }
