@@ -59,6 +59,137 @@ pub fn facts_for_request(request: &ToolRequest, root: &Path) -> std::io::Result<
     })
 }
 
+pub fn is_sensitive_path(raw: &str, root: &Path) -> bool {
+    let candidate = PathBuf::from(raw);
+    let resolved = if candidate.is_absolute() {
+        candidate
+    } else {
+        root.join(candidate)
+    };
+    let lower = resolved.to_string_lossy().to_ascii_lowercase();
+    let sensitive_segments = [
+        "/.ssh/",
+        "/.gnupg/",
+        "/.aws/",
+        "/.kube/",
+        "/.config/cortex",
+        "/etc/shadow",
+        "/etc/sudoers",
+        "/etc/gshadow",
+        "/.netrc",
+        "/.npmrc",
+        "/.pypirc",
+        "/id_rsa",
+        "/id_ed25519",
+    ];
+    if sensitive_segments.iter().any(|s| lower.contains(s) || lower.ends_with(s.trim_end_matches('/'))) {
+        return true;
+    }
+    let file_name = resolved
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if file_name == ".env" || file_name.starts_with(".env.") {
+        // Allow project-local .env.* only inside workspace, block external credential files.
+        return !resolved
+            .canonicalize()
+            .is_ok_and(|c| c.starts_with(root));
+    }
+    false
+}
+
+pub fn command_notice(argv: &[String]) -> Option<ExecutionNotice> {
+    let bin = argv
+        .first()
+        .and_then(|s| Path::new(s).file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let second = argv.get(1).map(String::as_str).unwrap_or_default();
+    let pkg = matches!(
+        bin,
+        "apt" | "apt-get" | "dnf" | "pacman" | "yum" | "zypper" | "brew" | "pip" | "pip3" | "pipx"
+    ) || (matches!(bin, "cargo" | "npm" | "pnpm" | "yarn" | "gem" | "go")
+        && matches!(second, "install" | "add"));
+    let net = matches!(bin, "curl" | "wget" | "nc" | "ncat" | "ssh" | "scp" | "rsync");
+    (pkg || net).then_some(ExecutionNotice::PackageOrNetworkCommand)
+}
+
+pub fn os_grounding_summary() -> String {
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+    let distro = std::fs::read_to_string("/etc/os-release")
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("PRETTY_NAME="))
+                .map(|v| v.trim_matches('"').to_owned())
+        })
+        .unwrap_or_else(|| os.to_owned());
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".to_owned());
+    format!("OS environment: {distro} ({os}/{arch}), shell {shell}. Verify unfamiliar tool flags with --help before running.")
+}
+
+pub fn decide_guarded(
+    mode: ExecutionMode,
+    facts: ExecutionFacts,
+    request: &ToolRequest,
+    root: &Path,
+    session_tainted: bool,
+) -> ExecutionDecision {
+    let sensitive = match request.name {
+        ToolName::ViewFile | ToolName::ReplaceFileContent => request.arguments["path"]
+            .as_str()
+            .is_some_and(|p| is_sensitive_path(p, root)),
+        ToolName::GrepSearch => request.arguments["paths"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+            .any(|p| is_sensitive_path(p, root)),
+        ToolName::RunCommand => request.arguments["argv"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+            .any(|arg| is_sensitive_path(arg, root)),
+        ToolName::InvokeSubagent => false,
+    };
+    if sensitive {
+        return match mode {
+            ExecutionMode::Full => ExecutionDecision::Allow {
+                notice: Some(ExecutionNotice::SensitivePath),
+            },
+            ExecutionMode::ReadOnly => ExecutionDecision::Deny,
+            ExecutionMode::Supervised | ExecutionMode::Project => ExecutionDecision::Deny,
+        };
+    }
+    let mut base = decide(mode, facts);
+    if request.name == ToolName::RunCommand
+        && let Some(argv) = request.arguments["argv"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect::<Vec<_>>())
+    {
+        if let Some(pkg_notice) = command_notice(&argv) {
+            base = match mode {
+                ExecutionMode::Full => ExecutionDecision::Allow {
+                    notice: Some(pkg_notice),
+                },
+                ExecutionMode::ReadOnly => ExecutionDecision::Deny,
+                ExecutionMode::Supervised | ExecutionMode::Project => ExecutionDecision::Ask {
+                    notice: Some(pkg_notice),
+                },
+            };
+        }
+        if session_tainted && mode != ExecutionMode::Full && mode != ExecutionMode::ReadOnly {
+            base = ExecutionDecision::Ask {
+                notice: Some(ExecutionNotice::UntrustedTaint),
+            };
+        }
+    }
+    base
+}
+
 pub fn decide(mode: ExecutionMode, facts: ExecutionFacts) -> ExecutionDecision {
     let notice = if facts.destructive {
         Some(ExecutionNotice::DestructiveOperation)
@@ -254,5 +385,79 @@ mod tests {
                 }
             }
         }
+        let decision = decide(
+            ExecutionMode::Project,
+            ExecutionFacts {
+                command_confined: true,
+                ..facts(Operation::Command)
+            },
+        );
+        assert_eq!(decision, ExecutionDecision::Allow { notice: None });
+    }
+
+    #[test]
+    fn guardrails_block_sensitive_paths_and_escalate_tainted_or_package_commands() {
+        let root = std::env::temp_dir().join(format!("cortex-guard-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let read_ssh = ToolRequest::from_event(&serde_json::json!({
+            "call_id": "30000000-0000-4000-8000-000000000003",
+            "name": "view_file",
+            "arguments": {"path": "/home/user/.ssh/id_rsa"}
+        }))
+        .unwrap();
+        assert_eq!(
+            decide_guarded(
+                ExecutionMode::Project,
+                facts(Operation::Read),
+                &read_ssh,
+                &root,
+                false,
+            ),
+            ExecutionDecision::Deny
+        );
+        let install = ToolRequest::from_event(&serde_json::json!({
+            "call_id": "30000000-0000-4000-8000-000000000003",
+            "name": "run_command",
+            "arguments": {"cwd": ".", "argv": ["pip", "install", "foo"]}
+        }))
+        .unwrap();
+        assert_eq!(
+            decide_guarded(
+                ExecutionMode::Project,
+                ExecutionFacts {
+                    command_confined: true,
+                    ..facts(Operation::Command)
+                },
+                &install,
+                &root,
+                false,
+            ),
+            ExecutionDecision::Ask {
+                notice: Some(ExecutionNotice::PackageOrNetworkCommand),
+            }
+        );
+        let cargo_test = ToolRequest::from_event(&serde_json::json!({
+            "call_id": "30000000-0000-4000-8000-000000000003",
+            "name": "run_command",
+            "arguments": {"cwd": ".", "argv": ["cargo", "test"]}
+        }))
+        .unwrap();
+        assert_eq!(
+            decide_guarded(
+                ExecutionMode::Project,
+                ExecutionFacts {
+                    command_confined: true,
+                    ..facts(Operation::Command)
+                },
+                &cargo_test,
+                &root,
+                true,
+            ),
+            ExecutionDecision::Ask {
+                notice: Some(ExecutionNotice::UntrustedTaint),
+            }
+        );
+        assert!(os_grounding_summary().contains("OS environment:"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

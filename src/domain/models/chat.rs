@@ -18,6 +18,7 @@ pub enum ChatFailure {
     RunningOutput,
     AgentProtocolUnavailable,
     ExecutionOutcomeUncertain,
+    ChatDeleted,
 }
 
 impl fmt::Display for ChatFailure {
@@ -50,6 +51,7 @@ impl fmt::Display for ChatFailure {
             Self::RunningOutput => f.write_str(
                 "This conversation has a running output. Resume without a new prompt, or wait for it to finish.",
             ),
+            Self::ChatDeleted => f.write_str("This conversation was deleted."),
         }
     }
 }

@@ -78,7 +78,8 @@ impl CortexClient {
         if response.status().is_success() {
             return Ok(response);
         }
-        if matches!(response.status().as_u16(), 401 | 403) {
+        let status = response.status().as_u16();
+        if matches!(status, 401 | 403) {
             return Err(ChatFailure::Unauthorized);
         }
         let value = Self::json(response).ok();
@@ -86,6 +87,9 @@ impl CortexClient {
             .as_ref()
             .and_then(|v| v["data"]["error_number"].as_u64())
             .and_then(|v| u16::try_from(v).ok());
+        if status == 404 && number.is_none() {
+            return Err(ChatFailure::ChatDeleted);
+        }
         Err(ChatFailure::Rejected(number))
     }
 
@@ -212,14 +216,23 @@ impl CortexClient {
         &self,
         phone_control: bool,
     ) -> Result<RemoteSession, ChatFailure> {
+        let workspace_path = std::env::current_dir()
+            .ok()
+            .map(|p| p.display().to_string())
+            .map(|s| s.chars().take(512).collect::<String>())
+            .filter(|s| !s.is_empty());
+        let mut body = json!({
+            "device_name": "Cortex CLI",
+            "platform": std::env::consts::OS,
+            "phone_control": phone_control
+        });
+        if let Some(workspace_path) = workspace_path {
+            body["workspace_path"] = json!(workspace_path);
+        }
         let request = self
             .client
             .post(format!("{}/remote/sessions", self.base))
-            .json(&json!({
-                "device_name": "Cortex CLI",
-                "platform": std::env::consts::OS,
-                "phone_control": phone_control
-            }));
+            .json(&body);
         let response = self
             .authenticated(request, true)
             .send()
@@ -347,10 +360,10 @@ impl CortexClient {
 }
 
 impl CortexClient {
-    fn upload_part(&self, part: multipart::Part) -> Result<String, ChatFailure> {
+    fn upload_part(&self, part: multipart::Part, temporary: bool) -> Result<String, ChatFailure> {
         let form = multipart::Form::new()
             .text("app_id", "cortex")
-            .text("temporary", "true")
+            .text("temporary", if temporary { "true" } else { "false" })
             .part("file", part);
         let response = self
             .authenticated(
@@ -396,6 +409,12 @@ impl CortexClient {
             }
             if let Some(model_id) = agent.options.model_id.as_deref() {
                 input["model_id"] = json!(model_id);
+            }
+            if let Some(effort) = agent.options.effort.as_deref() {
+                input["effort"] = json!(effort);
+            }
+            if let Some(memory_scope) = agent.options.memory_scope.as_deref() {
+                input["memory_scope"] = json!(memory_scope);
             }
             if agent.options.use_memory
                 && let Some(topic) = agent.options.memory_topic.as_deref()
@@ -504,7 +523,7 @@ impl ChatApi for CortexClient {
             .file_name(name.to_owned())
             .mime_str("text/plain; charset=utf-8")
             .map_err(|_| ChatFailure::InvalidInput)?;
-        self.upload_part(part)
+        self.upload_part(part, true)
     }
 
     fn upload_attachment(
@@ -517,7 +536,7 @@ impl ChatApi for CortexClient {
             .file_name(name.to_owned())
             .mime_str(mime)
             .map_err(|_| ChatFailure::InvalidInput)?;
-        self.upload_part(part)
+        self.upload_part(part, false)
     }
     fn send(&self, chat: Option<&str>, text: &str) -> Result<Box<dyn Read + Send>, ChatFailure> {
         self.send_with_files(chat, text, &[])
@@ -1014,6 +1033,65 @@ impl ChatApi for CortexClient {
         CortexClient::telemetry_data(self, route)
     }
 
+    fn account_settings(&self) -> Result<Value, ChatFailure> {
+        self.get("/me/settings")
+    }
+
+    fn update_account_settings(&self, patch: &Value) -> Result<Value, ChatFailure> {
+        let response = self
+            .authenticated(
+                self.client
+                    .patch(format!("{}/me/settings", self.base))
+                    .timeout(Duration::from_secs(20))
+                    .json(patch),
+                true,
+            )
+            .send()
+            .map_err(|_| ChatFailure::Connection)?;
+        Self::json(Self::checked(response)?)
+    }
+
+    fn update_chat_settings(&self, chat_id: &str, patch: &Value) -> Result<Value, ChatFailure> {
+        if !valid_id(chat_id) {
+            return Err(ChatFailure::InvalidInput);
+        }
+        let response = self
+            .authenticated(
+                self.client
+                    .patch(format!("{}/chats/{chat_id}/settings", self.base))
+                    .timeout(Duration::from_secs(20))
+                    .json(patch),
+                true,
+            )
+            .send()
+            .map_err(|_| ChatFailure::Connection)?;
+        Self::json(Self::checked(response)?)
+    }
+
+    fn open_user_events(&self) -> Result<Box<dyn Read + Send>, ChatFailure> {
+        let response = self
+            .authenticated(
+                self.client
+                    .get(format!("{}/me/events", self.base))
+                    .header("Accept", "text/event-stream"),
+                false,
+            )
+            .send()
+            .map_err(|_| ChatFailure::Connection)?;
+        let response = Self::checked(response)?;
+        let kind = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .unwrap_or("")
+            .trim();
+        if kind != "text/event-stream" {
+            return Err(ChatFailure::InvalidResponse);
+        }
+        Ok(Box::new(response))
+    }
+
     fn reconnect(
         &self,
         chat: &str,
@@ -1297,6 +1375,7 @@ mod tests {
             use_memory: true,
             memory_topic: Some("release notes".into()),
             thinking: true,
+            ..AgentOptions::default()
         };
         drop(
             client
@@ -1316,6 +1395,29 @@ mod tests {
         assert_eq!(body["text"], "inspect");
         assert_eq!(body["stream"], true);
         assert!(body.get("persona_id").is_none());
+    }
+
+    #[test]
+    fn attachments_upload_permanently_and_404_reports_chat_deleted() {
+        let (client, worker) = server(
+            201,
+            "application/json",
+            json!({"data":{"file_id":"019d68b7-1111-7222-8333-444455556666"}}).to_string(),
+        );
+        let id = client
+            .upload_attachment("notes.txt", "text/plain", b"hello".to_vec())
+            .unwrap();
+        assert_eq!(id, "019d68b7-1111-7222-8333-444455556666");
+        let req = worker.join().unwrap();
+        assert!(req.contains("name=\"temporary\"\r\n\r\nfalse"));
+
+        let (client, worker) = server(404, "application/json", "{}".into());
+        let err = client
+            .send_with_files(Some("019d68b7-1111-7222-8333-444455556666"), "hi", &[])
+            .err()
+            .unwrap();
+        assert_eq!(err, ChatFailure::ChatDeleted);
+        let _ = worker.join().unwrap();
     }
 
     #[test]
