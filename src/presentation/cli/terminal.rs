@@ -1617,6 +1617,11 @@ impl Surface {
         self.response_chunks(out, chunks)
     }
 
+    pub fn flush_for_menu(&mut self, out: &mut impl Write) -> io::Result<()> {
+        self.flush_responses(out)?;
+        self.clear(out)
+    }
+
     fn flush_responses(&mut self, out: &mut impl Write) -> io::Result<()> {
         let chunks = self.response.flush();
         self.response_chunks(out, chunks)?;
@@ -1798,10 +1803,14 @@ impl Surface {
 
     fn footer(&self) -> (String, String, String) {
         let width = self.columns.saturating_sub(1);
-        let status = match self.link {
-            Some(true) => "● Remote connected",
-            Some(false) => "● Remote disconnected",
-            None => "○ Remote off",
+        let compact = width < 38;
+        let status = match (self.link, compact) {
+            (Some(true), true) => "● Remote",
+            (Some(false), true) => "● Offline",
+            (None, true) => "○ Local",
+            (Some(true), false) => "● Remote connected",
+            (Some(false), false) => "● Remote disconnected",
+            (None, false) => "○ Remote off",
         };
         let status = clipped(status, width);
         let left_width = width.saturating_sub(status.width() + 1);

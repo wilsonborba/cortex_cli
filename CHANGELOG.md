@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.0
+
+### Features
+- Add `/effort low|medium|high`, `/memory off|local|global`, `/settings`, and `/auto-update on|off` commands synchronized with account defaults and per-chat overrides.
+- Support up to 10 permanent file attachments (`MAX_ATTACHMENTS = 10`, `temporary = false`) across PDF, images, `.docx`, `.doc`, CSV, JSON, and code files.
+- Replace text-only `/resume` and startup `cortex resume` menus with an interactive Up/Down arrow picker (plus start-new-chat option) and hide `/resume` from Android remote suggestions.
+- Subscribe to `/me/events` SSE and handle `404` deleted conversations cleanly by resetting to a fresh prompt.
+- Persist CLI auto-update preference locally and sync with `/me/settings`, plus send `workspace_path` when registering CLI remote sessions.
+- Enforce sensitive-path protection, package/network command confirmation, untrusted-source taint tracking, and OS/tool-flag grounding.
+
 ## 0.3.4
 
 - Flush streamed Remote AnswerPart chunks promptly without waiting for 1 KiB buffers so CLI and Remote clients receive responses closer together.
