@@ -656,7 +656,10 @@ fn execute_readonly_at(request: &ToolRequest, root: &Path) -> Result<Option<Stri
                 .map_err(|_| ToolError::ReadFailed)?;
             grep(root, &args)?
         }
-        ToolName::InvokeSubagent | ToolName::ReplaceFileContent | ToolName::RunCommand => {
+        ToolName::InvokeSubagent
+        | ToolName::ReplaceFileContent
+        | ToolName::RunCommand
+        | ToolName::RequestDecision => {
             return Ok(None);
         }
     };
