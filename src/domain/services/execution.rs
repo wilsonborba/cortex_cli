@@ -21,11 +21,27 @@ pub fn facts_for_request(request: &ToolRequest, root: &Path) -> std::io::Result<
         .canonicalize()?;
         Ok(resolved.starts_with(&root))
     };
+    let in_project_command = |raw: &str| -> std::io::Result<bool> {
+        let path = crate::domain::services::tools::expand_home(raw);
+        let resolved = if path.is_absolute() {
+            path
+        } else {
+            root.join(path)
+        }
+        .canonicalize()?;
+        Ok(resolved.starts_with(&root))
+    };
     let path = |field: &str| -> std::io::Result<bool> {
         let raw = request.arguments[field].as_str().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid tool path")
         })?;
         in_project(raw)
+    };
+    let command_cwd = || -> std::io::Result<bool> {
+        let raw = request.arguments["cwd"].as_str().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid command directory")
+        })?;
+        in_project_command(raw)
     };
     let (operation, within_project, destructive) = match request.name {
         ToolName::ViewFile => (Operation::Read, path("path")?, false),
@@ -48,7 +64,7 @@ pub fn facts_for_request(request: &ToolRequest, root: &Path) -> std::io::Result<
         ),
         // Arbitrary programs can touch resources outside cwd. Until the
         // platform adapter enforces a boundary, every command is unconfined.
-        ToolName::RunCommand => (Operation::Command, path("cwd")?, false),
+        ToolName::RunCommand => (Operation::Command, command_cwd()?, false),
         ToolName::InvokeSubagent => (Operation::Delegate, true, false),
     };
     Ok(ExecutionFacts {
@@ -60,7 +76,7 @@ pub fn facts_for_request(request: &ToolRequest, root: &Path) -> std::io::Result<
 }
 
 pub fn is_sensitive_path(raw: &str, root: &Path) -> bool {
-    let candidate = PathBuf::from(raw);
+    let candidate = crate::domain::services::tools::expand_home(raw);
     let resolved = if candidate.is_absolute() {
         candidate
     } else {
@@ -458,6 +474,45 @@ mod tests {
             }
         );
         assert!(os_grounding_summary().contains("OS environment:"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn supervised_external_command_prompts_with_outside_project_and_blocks_tilde_ssh() {
+        use crate::domain::models::tools::ToolRequest;
+        use serde_json::json;
+        let root = std::env::temp_dir().join(format!("cortex-policy-ext-{}", std::process::id()));
+        let proj = root.join("project");
+        let outside = root.join("outside_tmp");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let ext_cmd = ToolRequest::from_event(&json!({
+            "call_id": "30000000-0000-4000-8000-000000000003",
+            "name": "run_command",
+            "arguments": {"cwd": outside.to_string_lossy(), "argv": ["find", ".", "-size", "+100M"]}
+        }))
+        .unwrap();
+        let facts = facts_for_request(&ext_cmd, &proj).unwrap();
+        assert!(!facts.within_project);
+        assert_eq!(
+            decide_guarded(ExecutionMode::Supervised, facts, &ext_cmd, &proj, false),
+            ExecutionDecision::Ask {
+                notice: Some(ExecutionNotice::OutsideProject)
+            }
+        );
+
+        let ssh_cmd = ToolRequest::from_event(&json!({
+            "call_id": "30000000-0000-4000-8000-000000000004",
+            "name": "run_command",
+            "arguments": {"cwd": ".", "argv": ["cat", "~/.ssh/id_rsa"]}
+        }))
+        .unwrap();
+        let ssh_facts = facts_for_request(&ssh_cmd, &proj).unwrap();
+        assert_eq!(
+            decide_guarded(ExecutionMode::Supervised, ssh_facts, &ssh_cmd, &proj, false),
+            ExecutionDecision::Deny
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 }
