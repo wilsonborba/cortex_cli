@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.0
+
+- `/settings` shows the account chat defaults and `/settings <effort|memory|web|thinking> <value>` changes them. `/status` shows the current chat. `/resume` is listed in the CLI catalog and stays hidden on the phone.
+- Sign macOS release binaries with one stable identity, so the Keychain keeps "Always Allow" across updates.
+- Tool results now say if a command ran or not: file not found, permission denied, read only mode, protected path, working directory not available, program not started, or ran with no output. `~` in command arguments expands to the home directory.
+- Send the client OS, working directory and home directory with each tool turn, so the model does not guess another path. Needs Cortex API 2.8.4 or later.
+- `/attach` accepts audio and video files, waits up to 10 minutes for an upload and shows the exact upload error.
+
 ## 0.4.2
 
 - Do not fail active tool turns with `InvalidInput` when a model passes an external or non-existent directory during target instruction loading (`AGENTS.md`).
