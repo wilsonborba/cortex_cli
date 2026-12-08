@@ -1889,10 +1889,12 @@ mod tests {
         assert!(lower.contains("cookie: sid=fixture-session; csrf=fixture-csrf"));
         assert!(lower.contains("x-csrf-token: fixture-csrf"));
         let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
-        assert_eq!(
-            body,
-            json!({"device_name":"Cortex CLI","platform":std::env::consts::OS,"phone_control":true})
-        );
+        let mut expected = json!({"device_name":"Cortex CLI","platform":std::env::consts::OS,"phone_control":true});
+        // The alignment sends the live workspace path with the registration.
+        if let Ok(cwd) = std::env::current_dir() {
+            expected["workspace_path"] = json!(cwd.to_string_lossy());
+        }
+        assert_eq!(body, expected);
 
         let (client, worker) = server(
             200,
