@@ -189,7 +189,7 @@ shows next-prompt settings, and `/stats` opens a short overview with bordered ta
 `/resume <number|ID|title>` selects one without starting a model turn. `/model`
 lists the current Cortex model catalog and `/model <id>` selects an available
 profile for the next prompt. `/web on|off|fast|medium|deep`, `/memory on|off`,
-and `/thinking on|off` set canonical next-input options; `/topic <text>` sets
+and `/thinking on|off` set canonical next-input options; `/effort low|medium|high` sets reasoning effort, `/memory local|global|off` controls recall scope, `/settings` displays account defaults, `/update` installs the latest CLI release immediately, `/auto-update on|off` toggles automatic updates on startup, and `/topic <text>` sets
 the memory topic and `/topic clear` clears it. Bare `/web`, `/memory`, and
 `/thinking` show their settings. `/rc on` enables phone control for the current
 signed-in session, and `/quit` ends the CLI. Ctrl+T only shows or hides thinking

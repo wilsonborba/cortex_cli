@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.1
+
+- Register `/update` as an interactive slash command and include it in `/help` and autocomplete suggestions.
+- Fix `/effort`, `/memory on|off`, and `/memory local|global` per-chat override persistence to use `effort_override` and `memory_scope_override` in `PATCH /chats/{id}/settings`.
+- Sync `cli_auto_update` from `/me/settings` and run auto-update cleanly on interactive launch when enabled remotely, while surfacing account-sync errors on `/auto-update`.
+- Update `slash::tests::remote_catalog_is_bounded_and_derived_from_remote_safe_registry_entries` and configure CI tag pushes (`v*`) to publish GitHub Releases automatically.
+
 ## 0.4.0
 
 ### Features
