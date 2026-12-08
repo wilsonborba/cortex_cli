@@ -120,6 +120,40 @@ pub fn manual(out: &mut impl Write) -> io::Result<()> {
         return writeln!(out, "Cortex CLI {CURRENT} is up to date.");
     }
     install(&release)?;
+    writeln!(out, "Updated Cortex CLI {CURRENT} -> {release}.")
+}
+
+pub fn check_newer_release() -> io::Result<Option<String>> {
+    let release = latest(Duration::from_secs(8))?;
+    Ok((version(&release) > version(CURRENT)).then_some(release))
+}
+
+pub fn install_and_relaunch(release: &str, out: &mut impl Write) -> io::Result<()> {
+    writeln!(out, "Updating Cortex CLI {CURRENT} -> {release}...")?;
+    let exe = install(release)?;
+    out.flush()?;
+    Err(Command::new(exe).args(env::args_os().skip(1)).exec())
+}
+
+pub fn startup_if_auto_enabled(out: &mut impl Write) -> io::Result<()> {
+    if !auto_update_enabled() {
+        return Ok(());
+    }
+    let Ok(release) = latest(Duration::from_millis(2400)) else {
+        return Ok(());
+    };
+    if version(&release) > version(CURRENT) {
+        writeln!(out, "Updating Cortex CLI {CURRENT} -> {release}...")?;
+        match install(&release) {
+            Ok(exe) => {
+                out.flush()?;
+                return Err(Command::new(exe).args(env::args_os().skip(1)).exec());
+            }
+            Err(error) => {
+                writeln!(out, "{error} Continuing with Cortex CLI {CURRENT}.")?;
+            }
+        }
+    }
     Ok(())
 }
 

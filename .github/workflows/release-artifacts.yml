@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   resolve-version:
@@ -209,3 +209,28 @@ jobs:
           path: ${{ runner.temp }}/cortex-release/*
           if-no-files-found: error
           retention-days: 14
+
+  publish-release:
+    needs: [resolve-version, assemble-release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download assembled release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: cortex-release-v${{ needs.resolve-version.outputs.version }}
+          path: ${{ runner.temp }}/cortex-release
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          cd "${{ runner.temp }}/cortex-release"
+          sha256sum --check SHA256SUMS
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" --clobber *
+          else
+            gh release create "$TAG" --title "Cortex CLI $VERSION" --notes "Cortex CLI $VERSION" *
+          fi

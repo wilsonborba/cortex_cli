@@ -1434,6 +1434,7 @@ enum SlashAction {
     Quit,
     NewChat,
     Resume(String),
+    Update(String),
 }
 
 fn sorted_cli_chats(
@@ -2283,7 +2284,7 @@ fn execute_slash(
                 "completed",
             ),
             SlashCommand::Help => (
-                "Commands: /help, /logs, /status, /settings, /stats, /resume [number|ID|title], /model [id], /effort [low|medium|high], /web on|off|fast|medium|deep, /memory on|off|local|global, /topic [text|clear], /thinking on|off, /auto-update [on|off], /rc on, /attach <file path>, /quit".to_owned(),
+                "Commands: /help, /logs, /status, /settings, /stats, /resume [number|ID|title], /model [id], /effort [low|medium|high], /web on|off|fast|medium|deep, /memory on|off|local|global, /topic [text|clear], /thinking on|off, /update, /auto-update [on|off], /rc on, /attach <file path>, /quit".to_owned(),
                 "completed",
             ),
             SlashCommand::Attach(_) => ("Use /attach <file path> in the local terminal.".to_owned(), "unsupported"),
@@ -2329,8 +2330,19 @@ fn execute_slash(
             ),
             SlashCommand::SetEffort(level) => {
                 agent_options.effort = Some(level.clone());
-                if let (Some(api), Some(chat_id)) = (command_api, chat_id) {
-                    let _ = api.update_chat_settings(chat_id, &json!({ "effort": level }));
+                if let (Some(api), Some(chat_id)) = (command_api, chat_id)
+                    && let Err(err) = api.update_chat_settings(
+                        chat_id,
+                        &json!({ "effort_override": level }),
+                    )
+                {
+                    surface.error(
+                        out,
+                        &format!(
+                            "Effort set for next prompt, but failed to persist chat override: {err}"
+                        ),
+                    )?;
+                    return Ok(SlashAction::Continue);
                 }
                 (format!("Effort for the next prompt set to {level}."), "completed")
             }
@@ -2360,32 +2372,70 @@ fn execute_slash(
             ),
             SlashCommand::SetMemory(on) => {
                 agent_options.use_memory = on;
-                agent_options.memory_scope = Some(if on { "local" } else { "off" }.to_owned());
-                if let (Some(api), Some(chat_id)) = (command_api, chat_id) {
-                    let _ = api.update_chat_settings(chat_id, &json!({ "memory_scope": if on { "local" } else { "off" } }));
+                let scope = if on { "local" } else { "off" };
+                agent_options.memory_scope = Some(scope.to_owned());
+                if let (Some(api), Some(chat_id)) = (command_api, chat_id)
+                    && let Err(err) = api.update_chat_settings(
+                        chat_id,
+                        &json!({ "memory_scope_override": scope }),
+                    )
+                {
+                    surface.error(
+                        out,
+                        &format!(
+                            "Memory updated for next prompt, but failed to persist chat override: {err}"
+                        ),
+                    )?;
+                    return Ok(SlashAction::Continue);
                 }
-                (format!("Memory for the next prompt is {} ({}).", if on { "on" } else { "off" }, if on { "local" } else { "off" }), "completed")
+                (format!("Memory for the next prompt is {} ({}).", if on { "on" } else { "off" }, scope), "completed")
             }
             SlashCommand::SetMemoryScope(scope) => {
                 agent_options.use_memory = scope != "off";
                 agent_options.memory_scope = Some(scope.clone());
-                if let (Some(api), Some(chat_id)) = (command_api, chat_id) {
-                    let _ = api.update_chat_settings(chat_id, &json!({ "memory_scope": scope }));
+                if let (Some(api), Some(chat_id)) = (command_api, chat_id)
+                    && let Err(err) = api.update_chat_settings(
+                        chat_id,
+                        &json!({ "memory_scope_override": scope }),
+                    )
+                {
+                    surface.error(
+                        out,
+                        &format!(
+                            "Memory scope set for next prompt, but failed to persist chat override: {err}"
+                        ),
+                    )?;
+                    return Ok(SlashAction::Continue);
                 }
                 (format!("Memory scope for the next prompt set to {scope}."), "completed")
             }
+            SlashCommand::Update => match super::update::check_newer_release() {
+                Ok(Some(release)) => {
+                    surface.text(out, &format!("\nUpdating Cortex CLI to {release}...\n"))?;
+                    return Ok(SlashAction::Update(release));
+                }
+                Ok(None) => (
+                    format!("Cortex CLI {} is up to date.", env!("CARGO_PKG_VERSION")),
+                    "completed",
+                ),
+                Err(e) => (format!("Could not check for Cortex CLI updates: {e}"), "failed"),
+            },
             SlashCommand::AutoUpdateStatus => (
                 format!("CLI auto-update is {}.", if super::update::auto_update_enabled() { "on" } else { "off" }),
                 "completed",
             ),
             SlashCommand::SetAutoUpdate(on) => {
                 let local_res = super::update::set_auto_update_enabled(on);
-                if let Some(api) = command_api {
-                    let _ = api.update_account_settings(&json!({ "cli_auto_update": on }));
-                }
-                match local_res {
-                    Ok(()) => (format!("CLI auto-update is now {}.", if on { "on" } else { "off" }), "completed"),
-                    Err(e) => (format!("Could not save CLI auto-update setting locally: {e}"), "failed"),
+                let remote_err = command_api.and_then(|api| {
+                    api.update_account_settings(&json!({ "cli_auto_update": on })).err()
+                });
+                match (local_res, remote_err) {
+                    (Ok(()), None) => (format!("CLI auto-update is now {}.", if on { "on" } else { "off" }), "completed"),
+                    (Ok(()), Some(err)) => (
+                        format!("CLI auto-update saved locally as {}, but account sync failed: {err}", if on { "on" } else { "off" }),
+                        "failed",
+                    ),
+                    (Err(e), _) => (format!("Could not save CLI auto-update setting locally: {e}"), "failed"),
                 }
             }
             SlashCommand::SetTopic(topic) => {
@@ -4721,6 +4771,9 @@ fn interactive<G: ChatApi + 'static>(
         }
         if let Some(auto) = d["cli_auto_update"].as_bool() {
             let _ = super::update::set_auto_update_enabled(auto);
+            if auto {
+                super::update::startup_if_auto_enabled(out)?;
+            }
         }
     }
     if let Some(model_id) = history
@@ -5722,6 +5775,7 @@ fn interactive<G: ChatApi + 'static>(
                                 expanded = true;
                                 surface.latest_work(true);
                             }
+                            SlashAction::Update(_) => unreachable!("remote /update is blocked"),
                             SlashAction::Continue => {}
                         }
                     }
@@ -6239,6 +6293,12 @@ fn interactive<G: ChatApi + 'static>(
                                     SlashAction::ShowLogs => {
                                         expanded = true;
                                         surface.latest_work(true);
+                                    }
+                                    SlashAction::Update(release) => {
+                                        surface.clear(out)?;
+                                        drop(_raw);
+                                        drop(remote);
+                                        return super::update::install_and_relaunch(&release, out);
                                     }
                                     SlashAction::Continue => {}
                                 }
