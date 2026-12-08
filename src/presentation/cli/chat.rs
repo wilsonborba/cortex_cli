@@ -2,6 +2,7 @@
 
 use super::{
     auth::finish_from_input,
+    choice::ChoiceOutcome,
     commands::ChatOptions,
     slash::{self, SlashCommand, StatsGroup},
     terminal::{self, Editor, RawTerminal, StatsBarColor, StatsDisplayLine, Surface, clipped},
@@ -3549,6 +3550,10 @@ fn submit_tool_call(
         Ok(ExecutionDecision::Deny(reason)) => Some(reason.message().to_owned()),
         Ok(_) => None,
     };
+    let decided = match &decision {
+        Ok(decided) => *decided,
+        Err(_) => ExecutionDecision::Ask { notice: None },
+    };
     if let Some(observation) = refused {
         let observation = observation.as_str();
         api.submit_tool_result(
@@ -3645,6 +3650,7 @@ fn submit_tool_call(
                             receipt,
                             preimage,
                             completed_result: None,
+                            decision: decided,
                         });
                     return Ok(None);
                 } else {
@@ -3682,28 +3688,24 @@ fn submit_tool_call(
     Ok(Some(summary))
 }
 
+/// Runs a pending action without a question only when the guarded policy
+/// decision allowed it. The same decision gave the card its risk (Cortex 1.7).
 fn auto_run_pending_action(
     api: &dyn ChatApi,
     state: &mut ChatState,
     session: Option<&str>,
-    mode: ExecutionMode,
     worker: &mut ActionWorker,
 ) -> Result<(), ChatFailure> {
     let Some(pending) = state.pending_action.as_ref() else {
         return Ok(());
     };
-    let root = std::env::current_dir().map_err(|_| ChatFailure::InvalidInput)?;
-    let facts = crate::domain::services::execution::facts_for_request(&pending.request, &root)
-        .map_err(|_| ChatFailure::InvalidInput)?;
-    if matches!(
-        crate::domain::services::execution::decide(mode, facts),
-        ExecutionDecision::Allow { .. }
-    ) {
+    if matches!(pending.decision, ExecutionDecision::Allow { .. }) {
         answer_pending_action(
             api,
             state,
             session.ok_or(ChatFailure::InvalidInput)?,
             true,
+            None,
             worker,
         )?;
     }
@@ -3915,7 +3917,7 @@ fn record_cli_operation_with_target(
                     "Stopped at time limit".to_owned()
                 } else if output.starts_with("The approved action may have a partial effect.") {
                     "Outcome unknown".to_owned()
-                } else if output == "Not executed: approval was denied." {
+                } else if output.starts_with(REJECTED_PREFIX) {
                     "Denied".to_owned()
                 } else if output.starts_with("Not executed:") {
                     "Not executed".to_owned()
@@ -3926,7 +3928,7 @@ fn record_cli_operation_with_target(
             ToolName::ReplaceFileContent => {
                 if output == "File change applied." {
                     "Applied".to_owned()
-                } else if output == "Not executed: approval was denied." {
+                } else if output.starts_with(REJECTED_PREFIX) {
                     "Denied".to_owned()
                 } else if output.starts_with("The approved action may have a partial effect.") {
                     "Outcome unknown".to_owned()
@@ -4024,11 +4026,30 @@ fn approval_card(
     format!("\n{}\n", lines.join("\n"))
 }
 
+/// Start of every rejection result, so the history can label it.
+const REJECTED_PREFIX: &str = "Not executed: the user rejected this action.";
+
+/// What the model reads when the user says no (Cortex 1.7). It says that
+/// nothing ran and gives the user's instruction when there is one.
+fn rejection_result(note: Option<&str>) -> String {
+    let mut result = format!(
+        "{REJECTED_PREFIX} Nothing ran, so this result gives no information about the files."
+    );
+    if let Some(note) = note.map(str::trim).filter(|note| !note.is_empty()) {
+        result.push_str(" The user said what to do instead: ");
+        result.push_str(note);
+    } else {
+        result.push_str(" Do not try the same action again without asking.");
+    }
+    result
+}
+
 fn answer_pending_action(
     api: &dyn ChatApi,
     state: &mut ChatState,
     remote_session: &str,
     approved: bool,
+    note: Option<&str>,
     worker: &mut ActionWorker,
 ) -> Result<(), ChatFailure> {
     let pending = state
@@ -4187,7 +4208,7 @@ fn answer_pending_action(
         );
         return Ok(());
     } else {
-        "Not executed: approval was denied.".into()
+        rejection_result(note)
     };
     let action = state
         .pending_action
@@ -4444,6 +4465,7 @@ impl RemoteCommandQueue {
                                     target,
                                     &remote.session_id,
                                     approved,
+                                    None,
                                     worker,
                                 ) {
                                     Ok(()) => "approval_received",
@@ -5180,7 +5202,6 @@ fn interactive<G: ChatApi + 'static>(
                                 api.as_ref(),
                                 child_state,
                                 session,
-                                mode,
                                 &mut action_worker,
                             )
                             .map_err(failure)?;
@@ -5494,7 +5515,6 @@ fn interactive<G: ChatApi + 'static>(
                                         api.as_ref(),
                                         &mut state,
                                         action_session.as_deref(),
-                                        mode,
                                         &mut action_worker,
                                     )
                                     .map_err(failure)?;
@@ -6017,14 +6037,31 @@ fn interactive<G: ChatApi + 'static>(
                 if controls.stop_requested && receiver.is_some() {
                     continue;
                 }
-                if receiver.is_some()
+                // Approvals use one choice list: arrows and Enter, digits, Y/N,
+                // and a typed instruction for "No, and tell Cortex" (1.7).
+                let approval_answer = if receiver.is_some()
+                    && (state.pending_delegation.is_some()
+                        || state.pending_action.is_some()
+                        || child_state
+                            .as_ref()
+                            .is_some_and(|child| child.pending_action.is_some()))
+                {
+                    if control || key.modifiers.contains(KeyModifiers::ALT) {
+                        continue;
+                    }
+                    match surface.approval_key(key) {
+                        None => continue,
+                        Some(ChoiceOutcome::Chosen(index)) => Some((index == 0, None)),
+                        Some(ChoiceOutcome::Typed(text)) => Some((false, Some(text))),
+                    }
+                } else {
+                    None
+                };
+                if let Some((approved, note)) = approval_answer.as_ref()
                     && state.pending_delegation.is_some()
-                    && !control
-                    && !key.modifiers.contains(KeyModifiers::ALT)
-                    && matches!(key.code, KeyCode::Char('y' | 'Y' | 'n' | 'N'))
                 {
                     let request = state.pending_delegation.take().expect("delegation pending");
-                    if matches!(key.code, KeyCode::Char('y' | 'Y')) {
+                    if *approved {
                         state.tool_request = Some(request);
                         let session = action_session_for(
                             remote.as_ref(),
@@ -6044,7 +6081,16 @@ fn interactive<G: ChatApi + 'static>(
                         .map_err(failure)?;
                         surface.text(out, "\nChild task approved and registered.\n")?;
                     } else {
-                        let result = "Not executed: child delegation was denied.";
+                        let typed;
+                        let result = match note {
+                            Some(note) => {
+                                typed = format!(
+                                    "Not executed: child delegation was denied. The user said what to do instead: {note}"
+                                );
+                                typed.as_str()
+                            }
+                            None => "Not executed: child delegation was denied.",
+                        };
                         api.submit_tool_result(
                             state
                                 .chat_id
@@ -6067,16 +6113,7 @@ fn interactive<G: ChatApi + 'static>(
                     }
                     continue;
                 }
-                if receiver.is_some()
-                    && (state.pending_action.is_some()
-                        || child_state
-                            .as_ref()
-                            .is_some_and(|child| child.pending_action.is_some()))
-                    && !control
-                    && !key.modifiers.contains(KeyModifiers::ALT)
-                    && matches!(key.code, KeyCode::Char('y' | 'Y' | 'n' | 'N'))
-                {
-                    let approved = matches!(key.code, KeyCode::Char('y' | 'Y'));
+                if let Some((approved, note)) = approval_answer {
                     let session = remote
                         .as_ref()
                         .map(|remote| remote.session_id.as_str())
@@ -6102,12 +6139,15 @@ fn interactive<G: ChatApi + 'static>(
                         target,
                         session,
                         approved,
+                        note.as_deref(),
                         &mut action_worker,
                     ) {
                         Ok(()) => surface.text(
                             out,
                             if approved {
                                 "\nApproval accepted; action is running.\n"
+                            } else if note.is_some() {
+                                "\nAction rejected; your instruction goes to Cortex.\n"
                             } else {
                                 "\nAction denied; returning its result to Cortex.\n"
                             },
@@ -7568,7 +7608,7 @@ mod tests {
             );
             let mut worker = ActionWorker::default();
             submit_tool_call(&api, &mut state, Some(SESSION), true, mode, false).unwrap();
-            auto_run_pending_action(&api, &mut state, Some(SESSION), mode, &mut worker).unwrap();
+            auto_run_pending_action(&api, &mut state, Some(SESSION), &mut worker).unwrap();
             if mode == ExecutionMode::Full {
                 let deadline = Instant::now() + Duration::from_secs(3);
                 while state.pending_action.is_some() && Instant::now() < deadline {
@@ -7585,6 +7625,77 @@ mod tests {
                 assert!(worker.result.is_none());
                 assert!(api.results.lock().unwrap().is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn auto_run_follows_the_stored_guarded_decision() {
+        const SESSION: &str = "40000000-0000-4000-8000-000000000004";
+        let api = PolicyFixture::default();
+        let mut state = policy_state(
+            "run_command",
+            json!({"cwd":".","argv":["printf","harness-policy-fixture"]}),
+        );
+        let mut worker = ActionWorker::default();
+        submit_tool_call(
+            &api,
+            &mut state,
+            Some(SESSION),
+            true,
+            ExecutionMode::Full,
+            false,
+        )
+        .unwrap();
+        assert!(matches!(
+            state.pending_action.as_ref().unwrap().decision,
+            ExecutionDecision::Allow { .. }
+        ));
+        // A guarded decision that asks must stop auto run, even in full access.
+        state.pending_action.as_mut().unwrap().decision = ExecutionDecision::Ask {
+            notice: Some(
+                crate::domain::models::execution::ExecutionNotice::PackageOrNetworkCommand,
+            ),
+        };
+        auto_run_pending_action(&api, &mut state, Some(SESSION), &mut worker).unwrap();
+        assert!(state.pending_action.is_some());
+        assert!(worker.result.is_none());
+        assert!(api.results.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_rejection_says_nothing_ran_and_carries_the_users_instruction() {
+        const SESSION: &str = "40000000-0000-4000-8000-000000000004";
+        for note in [None, Some("  use rg in src instead  ")] {
+            let api = PolicyFixture::default();
+            let mut state = policy_state(
+                "run_command",
+                json!({"cwd":".","argv":["printf","harness-policy-fixture"]}),
+            );
+            let mut worker = ActionWorker::default();
+            submit_tool_call(
+                &api,
+                &mut state,
+                Some(SESSION),
+                true,
+                ExecutionMode::Supervised,
+                false,
+            )
+            .unwrap();
+            answer_pending_action(&api, &mut state, SESSION, false, note, &mut worker).unwrap();
+            assert!(state.pending_action.is_none());
+            let results = api.results.lock().unwrap();
+            assert_eq!(results.len(), 1);
+            let output = &results[0].output;
+            assert!(output.starts_with(REJECTED_PREFIX), "{output}");
+            assert!(output.contains("Nothing ran"), "{output}");
+            match note {
+                Some(_) => assert!(
+                    output.ends_with("The user said what to do instead: use rg in src instead"),
+                    "{output}"
+                ),
+                None => assert!(output.contains("without asking"), "{output}"),
+            }
+            assert_eq!(state.operations.last().unwrap().status, "Denied");
         }
     }
 
@@ -7652,6 +7763,7 @@ mod tests {
                 cwd: std::path::PathBuf::from("."),
             },
             completed_result: Some("exit code: 0\nstdout:\nB".into()),
+            decision: crate::domain::models::execution::ExecutionDecision::Ask { notice: None },
         });
         let accepted = |id, call| {
             StreamEvent::from_payload(
@@ -9710,6 +9822,7 @@ mod tests {
                 receipt: api.receipt("pending"),
                 preimage,
                 completed_result: None,
+                decision: crate::domain::models::execution::ExecutionDecision::Ask { notice: None },
             }),
             ..Default::default()
         };
@@ -9720,6 +9833,7 @@ mod tests {
             &mut state,
             "40000000-0000-4000-8000-000000000004",
             true,
+            None,
             &mut worker,
         )
         .unwrap();
@@ -9769,6 +9883,7 @@ mod tests {
                 receipt: replay_api.receipt("pending"),
                 preimage: crate::domain::services::tools::prepare_action(&replay_request).unwrap(),
                 completed_result: None,
+                decision: crate::domain::models::execution::ExecutionDecision::Ask { notice: None },
             }),
             ..Default::default()
         };
@@ -9945,6 +10060,7 @@ mod tests {
                 receipt: ambiguous_api.receipt("pending"),
                 preimage: ambiguous_preimage,
                 completed_result: None,
+                decision: crate::domain::models::execution::ExecutionDecision::Ask { notice: None },
             }),
             ..Default::default()
         };
@@ -9955,6 +10071,7 @@ mod tests {
                 &mut ambiguous_state,
                 "40000000-0000-4000-8000-000000000004",
                 true,
+                None,
                 &mut ambiguous_worker
             )
             .is_err()
@@ -9969,6 +10086,7 @@ mod tests {
                 &mut ambiguous_state,
                 "40000000-0000-4000-8000-000000000004",
                 true,
+                None,
                 &mut ambiguous_worker
             )
             .is_err()
@@ -10592,6 +10710,7 @@ mod tests {
                 digest: String::new(),
             },
             completed_result: None,
+            decision: crate::domain::models::execution::ExecutionDecision::Ask { notice: None },
         };
         let card = approval_card(&action, false);
         assert!(card.contains("Approve file change?"));
@@ -10640,6 +10759,7 @@ mod tests {
                 }
             },
             completed_result: None,
+            decision: crate::domain::models::execution::ExecutionDecision::Ask { notice: None },
         };
         let mut output = io::stdout().lock();
         crossterm::terminal::enable_raw_mode().unwrap();

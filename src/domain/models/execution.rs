@@ -104,3 +104,88 @@ impl ExecutionNotice {
         }
     }
 }
+
+/// How much an action can harm the computer or the data, as the approval card
+/// shows it (Cortex 1.7). The level comes from the same policy notice that
+/// made the action ask for approval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RiskLevel {
+    Low,
+    Medium,
+    High,
+}
+
+impl RiskLevel {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+        }
+    }
+}
+
+impl ExecutionNotice {
+    pub fn risk(self) -> RiskLevel {
+        match self {
+            Self::DestructiveOperation
+            | Self::SensitivePath
+            | Self::PackageOrNetworkCommand
+            | Self::UntrustedTaint => RiskLevel::High,
+            Self::OutsideProject
+            | Self::UnconfinedCommand
+            | Self::DelegatedWork
+            | Self::FullAccessOperation => RiskLevel::Medium,
+        }
+    }
+}
+
+impl ExecutionDecision {
+    /// The risk level and its short explanation for the approval card.
+    pub fn risk(self) -> (RiskLevel, &'static str) {
+        let notice = match self {
+            Self::Allow { notice } | Self::Ask { notice } => notice,
+            Self::Deny(_) => None,
+        };
+        match notice {
+            Some(notice) => (notice.risk(), notice.message()),
+            None => (
+                RiskLevel::Low,
+                "It stays inside the project folder and removes no content.",
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approval_risk_follows_the_policy_notice() {
+        use ExecutionNotice::*;
+        for (notice, level) in [
+            (DestructiveOperation, RiskLevel::High),
+            (SensitivePath, RiskLevel::High),
+            (PackageOrNetworkCommand, RiskLevel::High),
+            (UntrustedTaint, RiskLevel::High),
+            (OutsideProject, RiskLevel::Medium),
+            (UnconfinedCommand, RiskLevel::Medium),
+            (DelegatedWork, RiskLevel::Medium),
+            (FullAccessOperation, RiskLevel::Medium),
+        ] {
+            let decision = ExecutionDecision::Ask {
+                notice: Some(notice),
+            };
+            assert_eq!(decision.risk(), (level, notice.message()), "{notice:?}");
+        }
+        assert_eq!(
+            ExecutionDecision::Ask { notice: None }.risk(),
+            (
+                RiskLevel::Low,
+                "It stays inside the project folder and removes no content."
+            )
+        );
+        assert_eq!(RiskLevel::High.label(), "High");
+    }
+}
