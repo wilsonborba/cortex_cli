@@ -49,7 +49,7 @@ fn latest(timeout: Duration) -> io::Result<String> {
         .ok_or_else(failure)
 }
 
-fn config_dir() -> Option<PathBuf> {
+fn cortex_config_root() -> Option<PathBuf> {
     env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -58,7 +58,33 @@ fn config_dir() -> Option<PathBuf> {
                 .map(|h| PathBuf::from(h).join(".config"))
                 .filter(|p| p.is_absolute())
         })
-        .map(|p| p.join("cortex").join("skipped-updates"))
+        .map(|p| p.join("cortex"))
+}
+
+fn config_dir() -> Option<PathBuf> {
+    cortex_config_root().map(|p| p.join("skipped-updates"))
+}
+
+fn auto_update_marker_in(root: Option<&Path>) -> Option<PathBuf> {
+    root.map(|p| p.join("auto-update"))
+}
+
+pub fn auto_update_enabled() -> bool {
+    let Some(path) = auto_update_marker_in(cortex_config_root().as_deref()) else {
+        return false;
+    };
+    fs::read_to_string(path)
+        .map(|v| matches!(v.trim(), "on" | "true" | "1"))
+        .unwrap_or(false)
+}
+
+pub fn set_auto_update_enabled(enabled: bool) -> io::Result<()> {
+    let Some(root) = cortex_config_root() else {
+        return Err(io::Error::other("Missing configuration directory."));
+    };
+    fs::create_dir_all(&root)?;
+    let path = root.join("auto-update");
+    fs::write(path, if enabled { "on\n" } else { "off\n" })
 }
 
 fn install(release: &str) -> io::Result<PathBuf> {
@@ -150,6 +176,19 @@ pub fn startup(out: &mut impl Write) -> io::Result<()> {
     let Ok(release) = latest(Duration::from_millis(2400)) else {
         return Ok(());
     };
+    if auto_update_enabled() && version(&release) > version(CURRENT) {
+        writeln!(out, "Updating Cortex CLI {CURRENT} -> {release}...")?;
+        match install(&release) {
+            Ok(exe) => {
+                out.flush()?;
+                return Err(Command::new(exe).args(env::args_os().skip(1)).exec());
+            }
+            Err(error) => {
+                writeln!(out, "{error} Continuing with Cortex CLI {CURRENT}.")?;
+                return Ok(());
+            }
+        }
+    }
     if offer(
         &release,
         CURRENT,
