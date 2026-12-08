@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.0
+
+- The approval card shows the command or file change, the reason Cortex gives, the risk level (High, Medium or Low) and a short explanation of the risk.
+- Choose with the arrow keys and Enter, with `1` to `3`, or with `Y` and `N`. Option 3, "No, and tell Cortex what to do instead", takes a typed instruction, and Cortex receives it with the rejection.
+- A rejection tells Cortex that nothing ran. Auto run uses the same guarded policy decision as the approval card.
+- Needs Cortex API 2.8.5 or later to show the reason.
+
 ## 0.5.0
 
 - `/settings` shows the account chat defaults and `/settings <effort|memory|web|thinking> <value>` changes them. `/status` shows the current chat. `/resume` is listed in the CLI catalog and stays hidden on the phone.
