@@ -31,6 +31,11 @@ pub enum ToolError {
     ActionCancelled,
     ActionTimedOut,
     ActionOutcomeUnknown,
+    /// The `cwd` of a command does not exist, cannot be opened or is not a
+    /// folder. The command did not run.
+    WorkingDirectoryUnavailable,
+    /// The program of a command was not found or cannot be run.
+    CommandNotStarted,
 }
 
 impl std::fmt::Display for ToolError {
@@ -44,6 +49,12 @@ impl std::fmt::Display for ToolError {
             Self::ActionTimedOut => "The command was stopped at its time limit.",
             Self::ActionOutcomeUnknown => {
                 "The approved action may have a partial effect; it will not run again automatically."
+            }
+            Self::WorkingDirectoryUnavailable => {
+                "The working directory does not exist, cannot be opened or is not a folder on this computer. The command did not run, so this result gives no information about the paths in its arguments."
+            }
+            Self::CommandNotStarted => {
+                "The program was not found or cannot be run on this computer. The command did not run, so this result gives no information about the paths in its arguments."
             }
         })
     }
@@ -219,7 +230,7 @@ fn execute_approved_action_at_deadline(
                 .map_err(|_| ToolError::ReadFailed)?;
             let current_cwd = resolve_command_cwd(root, &args.cwd)?;
             if current_cwd != *cwd || !current_cwd.is_dir() {
-                return Err(ToolError::InvalidPath);
+                return Err(ToolError::WorkingDirectoryUnavailable);
             }
             if cancelled.load(Ordering::Acquire) {
                 return Err(ToolError::ActionCancelled);
@@ -239,9 +250,11 @@ fn run_command(
     if Instant::now() >= deadline {
         return Err(ToolError::ActionTimedOut);
     }
-    let mut command = Command::new(&args.argv[0]);
+    // The command runs without a shell. Like a shell, the CLI reads a leading
+    // `~` in an argument as the home directory, the same as in `cwd`.
+    let mut command = Command::new(expand_home(&args.argv[0]));
     command
-        .args(&args.argv[1..])
+        .args(args.argv[1..].iter().map(|arg| expand_home(arg)))
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -251,7 +264,7 @@ fn run_command(
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let mut child = command.spawn().map_err(|_| ToolError::ReadFailed)?;
+    let mut child = command.spawn().map_err(|_| ToolError::CommandNotStarted)?;
     let mut stdout = child.stdout.take().ok_or(ToolError::ReadFailed)?;
     let mut stderr = child.stderr.take().ok_or(ToolError::ReadFailed)?;
     #[cfg(unix)]
@@ -556,12 +569,17 @@ fn format_command_result(
     stdout: &CapturedOutput,
     stderr: &CapturedOutput,
 ) -> String {
-    let output = format!(
+    let mut output = format!(
         "{}\nstdout:\n{}\nstderr:\n{}",
         command_exit_description(status),
         stdout.render("stdout", COMMAND_STREAM_RESULT_BYTES),
         stderr.render("stderr", COMMAND_STREAM_RESULT_BYTES),
     );
+    if stdout.total_bytes == 0 && stderr.total_bytes == 0 {
+        // A command that ran and found nothing is a result, unlike one that
+        // did not run (Cortex 1.6).
+        output.push_str("\nThe command ran and printed no output.");
+    }
     // The per-stream render budgets reserve room for all framing and exact
     // omission counts. Keep this guard as a safe failure instead of cutting
     // off the tail of stderr where the actual failure reason often appears.
@@ -664,7 +682,7 @@ pub(crate) fn expand_home(raw: &str) -> PathBuf {
 
 fn resolve_command_cwd(root: &Path, raw: &str) -> Result<PathBuf, ToolError> {
     if raw.trim().is_empty() || raw.contains('\0') {
-        return Err(ToolError::InvalidPath);
+        return Err(ToolError::WorkingDirectoryUnavailable);
     }
     let expanded = expand_home(raw);
     let candidate = if expanded.is_absolute() {
@@ -672,12 +690,14 @@ fn resolve_command_cwd(root: &Path, raw: &str) -> Result<PathBuf, ToolError> {
     } else {
         root.join(expanded)
     };
-    let canonical = candidate.canonicalize().map_err(|_| ToolError::ReadFailed)?;
+    let canonical = candidate
+        .canonicalize()
+        .map_err(|_| ToolError::WorkingDirectoryUnavailable)?;
     if !fs::metadata(&canonical)
-        .map_err(|_| ToolError::ReadFailed)?
+        .map_err(|_| ToolError::WorkingDirectoryUnavailable)?
         .is_dir()
     {
-        return Err(ToolError::InvalidPath);
+        return Err(ToolError::WorkingDirectoryUnavailable);
     }
     Ok(canonical)
 }
@@ -1366,5 +1386,56 @@ mod tests {
         assert!(output.contains("exit code: 0"));
         assert!(output.contains("big.bin"));
         fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn commands_say_whether_they_ran_and_expand_home_in_arguments() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("cortex-cli-command-truth-{nonce}"));
+        fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let request = |arguments: serde_json::Value| {
+            ToolRequest::from_event(&json!({
+                "call_id": "30000000-0000-4000-8000-000000000016",
+                "name": "run_command",
+                "arguments": arguments
+            }))
+            .unwrap()
+        };
+        let run = |request: &ToolRequest| {
+            let preimage = prepare_action_at(request, &root)?;
+            execute_approved_action_at(request, &preimage, &AtomicBool::new(false), &root)
+        };
+        // A guessed working directory that does not exist: nothing runs.
+        let guessed = request(
+            json!({"cwd": root.join("no-such-home").to_string_lossy(), "argv": ["find", "/tmp"]}),
+        );
+        assert_eq!(run(&guessed), Err(ToolError::WorkingDirectoryUnavailable));
+        assert!(
+            ToolError::WorkingDirectoryUnavailable
+                .to_string()
+                .contains("gives no information about the paths in its arguments")
+        );
+        // A program that is not installed does not start.
+        let absent = request(json!({"cwd": ".", "argv": ["cortex-no-such-program-16"]}));
+        assert_eq!(run(&absent), Err(ToolError::CommandNotStarted));
+        // A command that runs and finds nothing says that it ran.
+        let empty = request(json!({"cwd": ".", "argv": ["find", ".", "-name", "no-such-file-16"]}));
+        let output = run(&empty).unwrap();
+        assert!(output.starts_with("exit code: 0"), "{output}");
+        assert!(output.ends_with("The command ran and printed no output."));
+        // `~` in an argument is the home directory, the same as in `cwd`.
+        if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
+            let home = PathBuf::from(home).canonicalize().unwrap();
+            let tilde = request(
+                json!({"cwd": "~", "argv": ["sh", "-c", "cd \"$1\" && pwd -P", "sh", "~"]}),
+            );
+            let output = run(&tilde).unwrap();
+            assert!(output.contains(&*home.to_string_lossy()), "{output}");
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 }

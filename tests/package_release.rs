@@ -199,3 +199,28 @@ fn android_packages_reject_desktop_binaries_before_writing_an_archive() {
         assert!(!output_dir.exists());
     }
 }
+
+#[test]
+fn macos_release_binaries_are_signed_before_packaging() {
+    // An unsigned macOS binary is a new application to Keychain after each
+    // update, so macOS asks for the keychain password again (Cortex 1.5).
+    let workflow = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/release-artifacts.yml"),
+    )
+    .unwrap();
+    let build = &workflow
+        [workflow.find("\n  build:\n").unwrap()..workflow.find("\n  build-android:").unwrap()];
+    let sign = build
+        .find("run: scripts/sign-macos.sh target/release/cortex")
+        .expect("the desktop build signs the macOS binary");
+    let step = &build[build[..sign].rfind("- name:").unwrap()..sign];
+    assert!(step.contains("if: runner.os == 'macOS'"));
+    assert!(step.contains("secrets.MACOS_SIGNING_P12 "));
+    assert!(sign < build.find("Check release binary version").unwrap());
+    assert!(sign < build.find("scripts/package-release.sh").unwrap());
+    let script =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/sign-macos.sh"))
+            .unwrap();
+    assert!(script.contains("--identifier \"$IDENTIFIER\""));
+    assert!(script.contains("*cdhash*"));
+}

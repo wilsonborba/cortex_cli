@@ -369,7 +369,8 @@ impl CortexClient {
             .authenticated(
                 self.client
                     .post(format!("{}/files", self.base))
-                    .timeout(Duration::from_secs(20))
+                    // Extraction and transcription of a long file can take minutes.
+                    .timeout(Duration::from_secs(600))
                     .multipart(form),
                 true,
             )
@@ -433,6 +434,9 @@ impl CortexClient {
         }
         if !file_ids.is_empty() {
             input["file_ids"] = json!(file_ids);
+        }
+        if tools && let Some(runtime) = client_runtime() {
+            input["client_runtime"] = runtime;
         }
         let (path, body) = match chat {
             Some(id) if valid_id(id) => (format!("/chats/{id}/inputs?chat_origin=cli"), input),
@@ -1180,6 +1184,28 @@ fn valid_sha256(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+/// The computer that runs the tools of a turn: OS, working directory and home
+/// directory. The API gives these facts to the model, so the model does not
+/// guess a path such as /home/ubuntu (Cortex 1.6). The API refuses control
+/// characters and paths longer than 512 bytes, so such a value is not sent.
+fn client_runtime() -> Option<Value> {
+    let usable = |path: &str| {
+        !path.trim().is_empty() && path.len() <= 512 && !path.chars().any(char::is_control)
+    };
+    let cwd = std::env::current_dir().ok()?.display().to_string();
+    if !usable(&cwd) {
+        return None;
+    }
+    let mut runtime = json!({"os": std::env::consts::OS, "cwd": cwd});
+    if let Some(home) = std::env::var_os("HOME")
+        .map(|home| home.to_string_lossy().into_owned())
+        .filter(|home| usable(home))
+    {
+        runtime["home"] = json!(home);
+    }
+    Some(runtime)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1358,7 +1384,18 @@ mod tests {
         let (head, body) = request.split_once("\r\n\r\n").unwrap();
         assert!(head.starts_with("POST /apps/cortex/v1/chats HTTP/1.1"));
         assert!(head.to_lowercase().contains("x-cortex-tools: mapped-v2"));
-        let body: Value = serde_json::from_str(body).unwrap();
+        let mut body: Value = serde_json::from_str(body).unwrap();
+        // A tool turn names the computer that runs the tools (Cortex 1.6).
+        let runtime = body["client_runtime"].take();
+        assert_eq!(runtime["os"], std::env::consts::OS);
+        assert_eq!(
+            runtime["cwd"],
+            std::env::current_dir().unwrap().display().to_string()
+        );
+        if let Ok(home) = std::env::var("HOME") {
+            assert_eq!(runtime["home"], home);
+        }
+        body.as_object_mut().unwrap().remove("client_runtime");
         assert_eq!(
             body,
             json!({"app_id":"cortex","chat_origin":"cli","text":"inspect","stream":true,"use_memory":true,"needs_web":false})
@@ -1888,10 +1925,12 @@ mod tests {
         assert!(lower.contains("cookie: sid=fixture-session; csrf=fixture-csrf"));
         assert!(lower.contains("x-csrf-token: fixture-csrf"));
         let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
-        assert_eq!(
-            body,
-            json!({"device_name":"Cortex CLI","platform":std::env::consts::OS,"phone_control":true})
-        );
+        let mut expected = json!({"device_name":"Cortex CLI","platform":std::env::consts::OS,"phone_control":true});
+        // The alignment sends the live workspace path with the registration.
+        if let Ok(cwd) = std::env::current_dir() {
+            expected["workspace_path"] = json!(cwd.to_string_lossy());
+        }
+        assert_eq!(body, expected);
 
         let (client, worker) = server(
             200,
