@@ -3544,16 +3544,13 @@ fn submit_tool_call(
                 state.session_tainted,
             )
         });
-    if decision.as_ref().is_err() || matches!(decision, Ok(ExecutionDecision::Deny)) {
-        let observation = match decision {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                "Not executed: the requested directory or path does not exist on this system."
-            }
-            Err(_) => "Not executed: the requested project path could not be verified.",
-            Ok(_) => {
-                "Not executed: this session's permission or security guardrail denies the operation."
-            }
-        };
+    let refused = match &decision {
+        Err(error) => Some(path_check_observation(&request, &execution_root, error)),
+        Ok(ExecutionDecision::Deny(reason)) => Some(reason.message().to_owned()),
+        Ok(_) => None,
+    };
+    if let Some(observation) = refused {
+        let observation = observation.as_str();
         api.submit_tool_result(
             &chat,
             &output,
@@ -3756,7 +3753,7 @@ fn show_permission_notice(
         if let Ok(facts) = crate::domain::services::execution::facts_for_request(request, &root) {
             let notice = match crate::domain::services::execution::decide(mode, facts) {
                 ExecutionDecision::Allow { notice } | ExecutionDecision::Ask { notice } => notice,
-                ExecutionDecision::Deny => None,
+                ExecutionDecision::Deny(_) => None,
             };
             if let Some(notice) = notice {
                 surface.text(out, &format!("\n{}\n", notice.message()))?;
@@ -6443,6 +6440,52 @@ fn account_default_patch(field: &str, value: &str) -> Value {
     }
 }
 
+/// The tool result for a request whose path check failed before it ran. It
+/// names the path and says that nothing ran, so the model never reads it as a
+/// fact about other files (Cortex 1.6).
+fn path_check_observation(
+    request: &crate::domain::models::tools::ToolRequest,
+    root: &std::path::Path,
+    error: &std::io::Error,
+) -> String {
+    let field = |key: &str| request.arguments[key].as_str().unwrap_or("").to_owned();
+    let (what, path) = match request.name {
+        ToolName::RunCommand => ("working directory", field("cwd")),
+        ToolName::GrepSearch => (
+            "search path list",
+            request.arguments["paths"]
+                .as_array()
+                .map(|paths| {
+                    paths
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default(),
+        ),
+        _ => ("path", field("path")),
+    };
+    let state = match error.kind() {
+        std::io::ErrorKind::NotFound if request.name == ToolName::GrepSearch => {
+            "contains a path that does not exist on this computer"
+        }
+        std::io::ErrorKind::NotFound => "does not exist on this computer",
+        std::io::ErrorKind::PermissionDenied => "cannot be opened: permission denied",
+        std::io::ErrorKind::InvalidInput => "is missing or not valid",
+        _ => "could not be checked",
+    };
+    let consequence = if request.name == ToolName::RunCommand {
+        " The command did not run, so this result gives no information about the paths in its arguments."
+    } else {
+        " Nothing ran."
+    };
+    format!(
+        "Not executed: the {what} \"{path}\" {state}.{consequence} The current working directory is {}.",
+        root.display()
+    )
+}
+
 /// `/settings`: the account defaults that every new chat starts with. The
 /// settings of the current chat are in `/status`.
 fn account_defaults_text(d: &Value) -> String {
@@ -6471,6 +6514,61 @@ fn account_defaults_text(d: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refused_tool_requests_name_the_path_and_say_nothing_ran() {
+        use crate::domain::models::execution::DenyReason;
+        let root = std::path::Path::new("/Users/dev/project");
+        let request = |name: &str, arguments: Value| {
+            crate::domain::models::tools::ToolRequest::from_event(&json!({
+                "call_id": "30000000-0000-4000-8000-000000000017",
+                "name": name,
+                "arguments": arguments
+            }))
+            .unwrap()
+        };
+        let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let text = path_check_observation(
+            &request(
+                "run_command",
+                json!({"cwd": "/home/ubuntu", "argv": ["find", "/tmp"]}),
+            ),
+            root,
+            &missing,
+        );
+        assert_eq!(
+            text,
+            "Not executed: the working directory \"/home/ubuntu\" does not exist on this computer. The command did not run, so this result gives no information about the paths in its arguments. The current working directory is /Users/dev/project."
+        );
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let text = path_check_observation(
+            &request("view_file", json!({"path": "/root/notes.txt"})),
+            root,
+            &denied,
+        );
+        assert!(text.starts_with(
+            "Not executed: the path \"/root/notes.txt\" cannot be opened: permission denied. Nothing ran."
+        ));
+        let text = path_check_observation(
+            &request(
+                "grep_search",
+                json!({"query": "x", "paths": ["src", "gone"]}),
+            ),
+            root,
+            &missing,
+        );
+        assert!(text.contains("\"src, gone\" contains a path that does not exist"));
+        assert!(
+            DenyReason::ReadOnlyMode
+                .message()
+                .contains("read-only permission mode")
+        );
+        assert!(
+            DenyReason::ProtectedPath
+                .message()
+                .contains("security policy")
+        );
+    }
 
     #[test]
     fn settings_defaults_patch_the_account_keys() {
