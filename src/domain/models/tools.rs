@@ -15,6 +15,8 @@ pub enum ToolName {
     GrepSearch,
     ReplaceFileContent,
     RunCommand,
+    /// The model asks the user to decide (Cortex 1.8, tool protocol mapped-v3).
+    RequestDecision,
 }
 
 impl ToolName {
@@ -25,6 +27,7 @@ impl ToolName {
             Self::GrepSearch => "grep_search",
             Self::ReplaceFileContent => "replace_file_content",
             Self::RunCommand => "run_command",
+            Self::RequestDecision => "request_decision",
         }
     }
 }
@@ -103,6 +106,50 @@ struct ReplaceArgs {
     path: String,
     find: String,
     replace: String,
+}
+
+/// The question and the two options the model offers (Cortex 1.8).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionRequest {
+    pub question: String,
+    pub recommended: String,
+    pub recommended_reason: String,
+    pub alternative: String,
+}
+
+impl DecisionRequest {
+    pub fn from_arguments(arguments: &Value) -> Option<Self> {
+        let request: Self = serde_json::from_value(arguments.clone()).ok()?;
+        let short = |text: &str, max: usize| {
+            !text.trim().is_empty()
+                && text.chars().count() <= max
+                && !text.chars().any(|c| c.is_control() && c != '\n')
+        };
+        (short(&request.question, 300)
+            && short(&request.recommended, 200)
+            && short(&request.recommended_reason, 300)
+            && short(&request.alternative, 200))
+        .then_some(request)
+    }
+
+    /// The tool result for the user's answer. `None` means the user typed
+    /// an instruction instead of choosing an option.
+    pub fn answer(&self, choice: Option<usize>, typed: Option<&str>) -> String {
+        match (choice, typed.map(str::trim).filter(|text| !text.is_empty())) {
+            (_, Some(text)) => {
+                format!("The user did not choose an option and gave this instruction: {text}")
+            }
+            (Some(0), None) => format!(
+                "The user chose option 1, the recommended option: {}",
+                self.recommended.trim()
+            ),
+            _ => format!(
+                "The user chose option 2, the alternative: {}",
+                self.alternative.trim()
+            ),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -220,6 +267,10 @@ impl ToolRequest {
                 }
                 ToolName::RunCommand
             }
+            "request_decision" => {
+                DecisionRequest::from_arguments(&arguments).ok_or(ChatFailure::InvalidResponse)?;
+                ToolName::RequestDecision
+            }
             _ => return Err(ChatFailure::InvalidResponse),
         };
         Ok(Self {
@@ -227,5 +278,71 @@ impl ToolRequest {
             name,
             arguments,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn decision_event(arguments: Value) -> Value {
+        json!({
+            "call_id": "0190f3c2-7e0a-7b4e-9a3d-2f1e4c5b6a70",
+            "name": "request_decision",
+            "arguments": arguments,
+        })
+    }
+
+    fn valid() -> Value {
+        json!({
+            "question": "Which database should the cache use?\nThe app has one user.",
+            "recommended": "Keep SQLite",
+            "recommended_reason": "One user needs no server.",
+            "alternative": "Move to Postgres",
+        })
+    }
+
+    #[test]
+    fn a_decision_request_is_parsed_and_bounded() {
+        let request = ToolRequest::from_event(&decision_event(valid())).unwrap();
+        assert_eq!(request.name, ToolName::RequestDecision);
+        assert_eq!(request.name.as_str(), "request_decision");
+        let decision = DecisionRequest::from_arguments(&request.arguments).unwrap();
+        assert_eq!(decision.recommended, "Keep SQLite");
+
+        let mut unknown = valid();
+        unknown["reason"] = json!("extra");
+        let mut missing = valid();
+        missing.as_object_mut().unwrap().remove("alternative");
+        let mut blank = valid();
+        blank["question"] = json!("   ");
+        let mut long = valid();
+        long["recommended"] = json!("x".repeat(201));
+        let mut control = valid();
+        control["alternative"] = json!("Move\u{1b}[2J");
+        for arguments in [unknown, missing, blank, long, control] {
+            assert!(
+                ToolRequest::from_event(&decision_event(arguments.clone())).is_err(),
+                "{arguments}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_answer_names_the_choice_or_carries_the_instruction() {
+        let decision = DecisionRequest::from_arguments(&valid()).unwrap();
+        assert_eq!(
+            decision.answer(Some(0), None),
+            "The user chose option 1, the recommended option: Keep SQLite"
+        );
+        assert_eq!(
+            decision.answer(Some(1), None),
+            "The user chose option 2, the alternative: Move to Postgres"
+        );
+        assert_eq!(
+            decision.answer(None, Some("  use DuckDB ")),
+            "The user did not choose an option and gave this instruction: use DuckDB"
+        );
     }
 }
