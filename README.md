@@ -115,7 +115,13 @@ on Termux. The CLI does not use mock storage or save tokens in plain files.
 Desktop microphone and keyring support remain available as described below.
 
 The OS keyring stores only this device session. Linux needs an unlocked Secret
-Service keyring; macOS uses Keychain. The CLI never saves credentials in a plain
+Service keyring; macOS uses Keychain. An update or a new install keeps the
+saved session. The macOS releases are signed with one stable identity, so the
+"Always Allow" answer to the Keychain prompt stays valid after an update. The
+first signed release asks one more time, because the saved items still trust
+the earlier unsigned binary. On Linux, the system asks for the keyring password
+only when the keyring is locked, for example in a session that did not unlock
+it at login. The CLI never saves credentials in a plain
 file. If secure storage is unavailable, the session stays in process memory and
 the next process must sign in again. `logout` revokes only the current session.
 If the gateway does not confirm logout, credentials remain for an explicit retry.

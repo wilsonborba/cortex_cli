@@ -86,6 +86,16 @@ jobs:
           cargo test --locked --release
           --test install_script --test package_release --test cli
 
+      # Keychain trusts an application by its code signature. One stable
+      # identity keeps "Always Allow" valid after an update, so macOS does
+      # not ask for the login keychain password after each release.
+      - name: Sign macOS binary with the stable Cortex identity
+        if: runner.os == 'macOS'
+        env:
+          MACOS_SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
+          MACOS_SIGNING_P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}
+        run: scripts/sign-macos.sh target/release/cortex
+
       - name: Check release binary version
         env:
           EXPECTED_VERSION: ${{ needs.resolve-version.outputs.version }}
