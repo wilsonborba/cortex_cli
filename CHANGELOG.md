@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.0
+
+- When a choice changes the result, Cortex can stop and ask you to decide. The card shows the question, the recommended option with its reason, and one alternative.
+- Choose option 1 (Recommended) or option 2 with the arrow keys and Enter or with `1` and `2`. Option 3 takes a typed instruction. Nothing runs for a decision; Cortex receives your answer and continues. Ctrl+C still stops the turn.
+- Typed prompts ask for decisions in every mode except `--dangerously-skip-permissions`. Phone prompts do not.
+- Needs Cortex API 2.9.0 or later (tool protocol `mapped-v3`).
+
 ## 0.6.0
 
 - The approval card shows the command or file change, the reason Cortex gives, the risk level (High, Medium or Low) and a short explanation of the risk.
