@@ -309,6 +309,22 @@ pub struct PendingOutputAction {
     pub receipt: OutputActionReceipt,
     pub preimage: crate::domain::services::tools::ActionPreimage,
     pub completed_result: Option<String>,
+    /// The guarded policy decision for this action. Auto run and the risk on
+    /// the approval card both use it, so they cannot disagree (Cortex 1.7).
+    pub decision: crate::domain::models::execution::ExecutionDecision,
+}
+
+impl PendingOutputAction {
+    /// The model's reason for the action, from the `reason:` line that the
+    /// API adds to the approval display.
+    pub fn reason(&self) -> Option<&str> {
+        self.receipt
+            .display
+            .lines()
+            .find_map(|line| line.strip_prefix("reason: "))
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+    }
 }
 
 pub fn latest_chat(api: &impl ChatApi) -> Result<Option<String>, ChatFailure> {
