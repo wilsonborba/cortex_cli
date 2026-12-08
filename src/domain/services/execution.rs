@@ -1,7 +1,7 @@
 //! One policy decision for local tools and bound child operations.
 
 use crate::domain::models::execution::{
-    ExecutionDecision, ExecutionFacts, ExecutionMode, ExecutionNotice, Operation,
+    DenyReason, ExecutionDecision, ExecutionFacts, ExecutionMode, ExecutionNotice, Operation,
 };
 use crate::domain::models::tools::{ToolName, ToolRequest};
 use std::path::{Path, PathBuf};
@@ -185,8 +185,9 @@ pub fn decide_guarded(
             ExecutionMode::Full => ExecutionDecision::Allow {
                 notice: Some(ExecutionNotice::SensitivePath),
             },
-            ExecutionMode::ReadOnly => ExecutionDecision::Deny,
-            ExecutionMode::Supervised | ExecutionMode::Project => ExecutionDecision::Deny,
+            ExecutionMode::ReadOnly | ExecutionMode::Supervised | ExecutionMode::Project => {
+                ExecutionDecision::Deny(DenyReason::ProtectedPath)
+            }
         };
     }
     let mut base = decide(mode, facts);
@@ -202,7 +203,7 @@ pub fn decide_guarded(
                 ExecutionMode::Full => ExecutionDecision::Allow {
                     notice: Some(pkg_notice),
                 },
-                ExecutionMode::ReadOnly => ExecutionDecision::Deny,
+                ExecutionMode::ReadOnly => ExecutionDecision::Deny(DenyReason::ReadOnlyMode),
                 ExecutionMode::Supervised | ExecutionMode::Project => ExecutionDecision::Ask {
                     notice: Some(pkg_notice),
                 },
@@ -237,7 +238,7 @@ pub fn decide(mode: ExecutionMode, facts: ExecutionFacts) -> ExecutionDecision {
             if facts.operation == Operation::Read && facts.within_project && !facts.destructive {
                 ExecutionDecision::Allow { notice: None }
             } else {
-                ExecutionDecision::Deny
+                ExecutionDecision::Deny(DenyReason::ReadOnlyMode)
             }
         }
         ExecutionMode::Supervised => {
@@ -308,7 +309,7 @@ mod tests {
             assert!(!verified.within_project);
             assert_eq!(
                 decide(ExecutionMode::ReadOnly, verified),
-                ExecutionDecision::Deny
+                ExecutionDecision::Deny(DenyReason::ReadOnlyMode)
             );
         }
         std::fs::remove_dir_all(root).unwrap();
@@ -324,7 +325,7 @@ mod tests {
         ] {
             assert_eq!(
                 decide(ExecutionMode::ReadOnly, facts(operation)),
-                ExecutionDecision::Deny
+                ExecutionDecision::Deny(DenyReason::ReadOnlyMode)
             );
             assert!(matches!(
                 decide(ExecutionMode::Supervised, facts(operation)),
@@ -339,7 +340,7 @@ mod tests {
                     ..facts(Operation::Read)
                 }
             ),
-            ExecutionDecision::Deny
+            ExecutionDecision::Deny(DenyReason::ReadOnlyMode)
         );
     }
 
@@ -440,7 +441,7 @@ mod tests {
                 &root,
                 false,
             ),
-            ExecutionDecision::Deny
+            ExecutionDecision::Deny(DenyReason::ProtectedPath)
         );
         let install = ToolRequest::from_event(&serde_json::json!({
             "call_id": "30000000-0000-4000-8000-000000000003",
@@ -522,7 +523,7 @@ mod tests {
         let ssh_facts = facts_for_request(&ssh_cmd, &proj).unwrap();
         assert_eq!(
             decide_guarded(ExecutionMode::Supervised, ssh_facts, &ssh_cmd, &proj, false),
-            ExecutionDecision::Deny
+            ExecutionDecision::Deny(DenyReason::ProtectedPath)
         );
         std::fs::remove_dir_all(root).unwrap();
     }
