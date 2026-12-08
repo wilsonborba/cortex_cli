@@ -2307,24 +2307,25 @@ fn execute_slash(
             SlashCommand::Settings => {
                 if let Some(api) = command_api {
                     match api.account_settings() {
-                        Ok(value) => {
-                            let d = &value["data"];
-                            let effort = d["effort"].as_str().unwrap_or("low");
-                            let scope = d["memory_scope"].as_str().unwrap_or("local");
-                            let web = d["needs_web"].as_bool().unwrap_or(false);
-                            let web_mode = d["web_mode"].as_str().unwrap_or("fast");
-                            let thinking = d["thinking"].as_bool().unwrap_or(false);
-                            let auto = d["cli_auto_update"].as_bool().unwrap_or(false);
-                            let os = crate::domain::services::execution::os_grounding_summary();
-                            (format!("Account defaults: effort {effort}, memory_scope {scope}, thinking {thinking}, needs_web {web} ({web_mode}), cli_auto_update {auto}.\nActive session overrides: effort {}, memory_scope {}. {os}",
-                                agent_options.effort.as_deref().unwrap_or("default"),
-                                agent_options.memory_scope.as_deref().unwrap_or("default"),
-                            ), "completed")
-                        }
-                        Err(e) => (format!("Could not fetch account settings: {e}"), "failed"),
+                        Ok(value) => (account_defaults_text(&value["data"]), "completed"),
+                        Err(e) => (format!("Could not load the account defaults: {e}"), "failed"),
                     }
                 } else {
-                    ("Account settings require an authenticated Cortex session.".to_owned(), "failed")
+                    ("Account defaults require an authenticated Cortex session.".to_owned(), "failed")
+                }
+            }
+            SlashCommand::SetDefault(field, value) => {
+                let patch = account_default_patch(field, &value);
+                match command_api.map(|api| api.update_account_settings(&patch)) {
+                    Some(Ok(value)) => (
+                        format!(
+                            "Saved. {}\nThis chat keeps its own settings; /{field} changes them.",
+                            account_defaults_text(&value["data"])
+                        ),
+                        "completed",
+                    ),
+                    Some(Err(e)) => (format!("The default was not saved: {e}"), "failed"),
+                    None => ("Account defaults require an authenticated Cortex session.".to_owned(), "failed"),
                 }
             }
             SlashCommand::EffortStatus => (
@@ -6430,9 +6431,83 @@ fn interactive<G: ChatApi + 'static>(
     }
 }
 
+/// The `PATCH /me/settings` body for `/settings <field> <value>`. The parser
+/// accepts only valid values, so every field maps to its account default key.
+fn account_default_patch(field: &str, value: &str) -> Value {
+    match (field, value) {
+        ("effort", v) => json!({ "effort": v }),
+        ("memory", v) => json!({ "memory_scope": v }),
+        ("web", "off") => json!({ "needs_web": false }),
+        ("web", v) => json!({ "needs_web": true, "web_mode": v }),
+        (_, v) => json!({ "thinking": v == "on" }),
+    }
+}
+
+/// `/settings`: the account defaults that every new chat starts with. The
+/// settings of the current chat are in `/status`.
+fn account_defaults_text(d: &Value) -> String {
+    let on = |key: &str| {
+        if d[key].as_bool().unwrap_or(false) {
+            "on"
+        } else {
+            "off"
+        }
+    };
+    let web = if d["needs_web"].as_bool().unwrap_or(false) {
+        d["web_mode"].as_str().unwrap_or("fast")
+    } else {
+        "off"
+    };
+    format!(
+        "Defaults for new chats: effort {}; memory {}; web {}; thinking {}; CLI auto-update {}. Change one with /settings effort|memory|web|thinking <value>.",
+        d["effort"].as_str().unwrap_or("low"),
+        d["memory_scope"].as_str().unwrap_or("local"),
+        web,
+        on("thinking"),
+        on("cli_auto_update"),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_defaults_patch_the_account_keys() {
+        assert_eq!(
+            account_default_patch("effort", "high"),
+            json!({"effort": "high"})
+        );
+        assert_eq!(
+            account_default_patch("memory", "global"),
+            json!({"memory_scope": "global"})
+        );
+        assert_eq!(
+            account_default_patch("web", "off"),
+            json!({"needs_web": false})
+        );
+        assert_eq!(
+            account_default_patch("web", "deep"),
+            json!({"needs_web": true, "web_mode": "deep"})
+        );
+        assert_eq!(
+            account_default_patch("thinking", "on"),
+            json!({"thinking": true})
+        );
+        assert_eq!(
+            account_default_patch("thinking", "off"),
+            json!({"thinking": false})
+        );
+        let text = account_defaults_text(&json!({
+            "effort": "medium", "memory_scope": "global", "needs_web": true,
+            "web_mode": "deep", "thinking": true, "cli_auto_update": false
+        }));
+        assert!(
+            text.contains(
+                "effort medium; memory global; web deep; thinking on; CLI auto-update off"
+            )
+        );
+    }
     use crate::domain::models::chat::ChatSummary;
     use serde_json::json;
     use std::{
