@@ -229,8 +229,8 @@ jobs:
         run: |
           cd "${{ runner.temp }}/cortex-release"
           sha256sum --check SHA256SUMS
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" --clobber *
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "${{ github.repository }}" --clobber *
           else
-            gh release create "$TAG" --title "Cortex CLI $VERSION" --notes "Cortex CLI $VERSION" *
+            gh release create "$TAG" --repo "${{ github.repository }}" --latest --title "Cortex CLI $VERSION" --notes "Cortex CLI $VERSION" *
           fi
