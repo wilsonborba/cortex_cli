@@ -672,7 +672,9 @@ fn resolve_command_cwd(root: &Path, raw: &str) -> Result<PathBuf, ToolError> {
     } else {
         root.join(expanded)
     };
-    let canonical = candidate.canonicalize().map_err(|_| ToolError::ReadFailed)?;
+    let canonical = candidate
+        .canonicalize()
+        .map_err(|_| ToolError::ReadFailed)?;
     if !fs::metadata(&canonical)
         .map_err(|_| ToolError::ReadFailed)?
         .is_dir()

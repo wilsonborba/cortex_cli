@@ -39,7 +39,10 @@ pub fn facts_for_request(request: &ToolRequest, root: &Path) -> std::io::Result<
     };
     let command_cwd = || -> std::io::Result<bool> {
         let raw = request.arguments["cwd"].as_str().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid command directory")
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Invalid command directory",
+            )
         })?;
         in_project_command(raw)
     };
@@ -98,7 +101,10 @@ pub fn is_sensitive_path(raw: &str, root: &Path) -> bool {
         "/id_rsa",
         "/id_ed25519",
     ];
-    if sensitive_segments.iter().any(|s| lower.contains(s) || lower.ends_with(s.trim_end_matches('/'))) {
+    if sensitive_segments
+        .iter()
+        .any(|s| lower.contains(s) || lower.ends_with(s.trim_end_matches('/')))
+    {
         return true;
     }
     let file_name = resolved
@@ -108,9 +114,7 @@ pub fn is_sensitive_path(raw: &str, root: &Path) -> bool {
         .unwrap_or_default();
     if file_name == ".env" || file_name.starts_with(".env.") {
         // Allow project-local .env.* only inside workspace, block external credential files.
-        return !resolved
-            .canonicalize()
-            .is_ok_and(|c| c.starts_with(root));
+        return !resolved.canonicalize().is_ok_and(|c| c.starts_with(root));
     }
     false
 }
@@ -127,7 +131,10 @@ pub fn command_notice(argv: &[String]) -> Option<ExecutionNotice> {
         "apt" | "apt-get" | "dnf" | "pacman" | "yum" | "zypper" | "brew" | "pip" | "pip3" | "pipx"
     ) || (matches!(bin, "cargo" | "npm" | "pnpm" | "yarn" | "gem" | "go")
         && matches!(second, "install" | "add"));
-    let net = matches!(bin, "curl" | "wget" | "nc" | "ncat" | "ssh" | "scp" | "rsync");
+    let net = matches!(
+        bin,
+        "curl" | "wget" | "nc" | "ncat" | "ssh" | "scp" | "rsync"
+    );
     (pkg || net).then_some(ExecutionNotice::PackageOrNetworkCommand)
 }
 
@@ -143,7 +150,9 @@ pub fn os_grounding_summary() -> String {
         })
         .unwrap_or_else(|| os.to_owned());
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".to_owned());
-    format!("OS environment: {distro} ({os}/{arch}), shell {shell}. Verify unfamiliar tool flags with --help before running.")
+    format!(
+        "OS environment: {distro} ({os}/{arch}), shell {shell}. Verify unfamiliar tool flags with --help before running."
+    )
 }
 
 pub fn decide_guarded(
@@ -182,9 +191,11 @@ pub fn decide_guarded(
     }
     let mut base = decide(mode, facts);
     if request.name == ToolName::RunCommand
-        && let Some(argv) = request.arguments["argv"]
-            .as_array()
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect::<Vec<_>>())
+        && let Some(argv) = request.arguments["argv"].as_array().map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        })
     {
         if let Some(pkg_notice) = command_notice(&argv) {
             base = match mode {
