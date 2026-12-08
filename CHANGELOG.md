@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.2
+
+- Do not fail active tool turns with `InvalidInput` when a model passes an external or non-existent directory during target instruction loading (`AGENTS.md`).
+- Expand leading `~/` paths safely for `run_command` policy checks and working-directory preimages (while keeping sensitive paths such as `~/.ssh` blocked).
+- Allow `run_command` directories outside the current workspace (such as `/tmp` or `~/.cache`) to proceed to owner approval (`ExecutionNotice::OutsideProject`) instead of rejecting before confirmation.
+
 ## 0.4.1
 
 - Register `/update` as an interactive slash command and include it in `/help` and autocomplete suggestions.

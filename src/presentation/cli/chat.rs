@@ -3427,25 +3427,25 @@ fn defer_for_new_target_instructions(
         targets.push(root.join(source));
     }
     let add_target =
-        |raw: &str, targets: &mut Vec<std::path::PathBuf>| -> Result<(), ChatFailure> {
-            let path = std::path::PathBuf::from(raw);
+        |raw: &str, targets: &mut Vec<std::path::PathBuf>| {
+            let path = crate::domain::services::tools::expand_home(raw);
             let path = if path.is_absolute() {
                 path
             } else {
                 execution_root.join(path)
             };
-            let path = path.canonicalize().map_err(|_| ChatFailure::InvalidInput)?;
-            if path.starts_with(root) {
+            if let Ok(path) = path.canonicalize()
+                && path.starts_with(root)
+            {
                 targets.push(path);
             }
-            Ok(())
         };
     match request.name {
         ToolName::ViewFile | ToolName::ReplaceFileContent => {
             let raw = request.arguments["path"]
                 .as_str()
                 .ok_or(ChatFailure::InvalidResponse)?;
-            add_target(raw, &mut targets)?;
+            add_target(raw, &mut targets);
         }
         ToolName::GrepSearch => {
             let paths = request.arguments["paths"]
@@ -3455,14 +3455,14 @@ fn defer_for_new_target_instructions(
                 add_target(
                     path.as_str().ok_or(ChatFailure::InvalidResponse)?,
                     &mut targets,
-                )?;
+                );
             }
         }
         ToolName::RunCommand => {
             let raw = request.arguments["cwd"]
                 .as_str()
                 .ok_or(ChatFailure::InvalidResponse)?;
-            add_target(raw, &mut targets)?;
+            add_target(raw, &mut targets);
         }
         ToolName::InvokeSubagent => {}
     }
@@ -3542,10 +3542,14 @@ fn submit_tool_call(
             )
         });
     if decision.as_ref().is_err() || matches!(decision, Ok(ExecutionDecision::Deny)) {
-        let observation = if decision.is_err() {
-            "Not executed: the requested project path could not be verified."
-        } else {
-            "Not executed: this session's permission or security guardrail denies the operation."
+        let observation = match decision {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                "Not executed: the requested directory or path does not exist on this system."
+            }
+            Err(_) => "Not executed: the requested project path could not be verified.",
+            Ok(_) => {
+                "Not executed: this session's permission or security guardrail denies the operation."
+            }
         };
         api.submit_tool_result(
             &chat,
@@ -7168,6 +7172,15 @@ mod tests {
         );
         assert!(!defer_for_new_target_instructions(&api, &mut state, &request, &root).unwrap());
         assert_eq!(api.uploaded_contexts.lock().unwrap().len(), 1);
+        let missing_request = crate::domain::models::tools::ToolRequest::from_event(&json!({
+            "call_id":"30000000-0000-4000-8000-000000000030",
+            "name":"run_command",
+            "arguments":{"cwd":"/nonexistent-cortex-path/ubuntu","argv":["ls"]}
+        }))
+        .unwrap();
+        assert!(
+            !defer_for_new_target_instructions(&api, &mut state, &missing_request, &root).unwrap()
+        );
         let sibling_request = crate::domain::models::tools::ToolRequest::from_event(&json!({
             "call_id":"30000000-0000-4000-8000-000000000031",
             "name":"view_file",
