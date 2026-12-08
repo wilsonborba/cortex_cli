@@ -27,6 +27,7 @@ pub enum SlashCommand {
     SetEffort(String),
     SetTopic(Option<String>),
     SetThinking(bool),
+    Update,
     AutoUpdateStatus,
     SetAutoUpdate(bool),
     Settings,
@@ -161,6 +162,11 @@ pub const COMMANDS: &[CommandSuggestion] = &[
         remote_safe: true,
     },
     CommandSuggestion {
+        command: "/update",
+        description: "install the latest stable Cortex CLI release",
+        remote_safe: false,
+    },
+    CommandSuggestion {
         command: "/auto-update",
         description: "show or set automatic CLI updates: on or off",
         remote_safe: false,
@@ -273,6 +279,7 @@ pub fn parse(input: &str) -> Result<Option<SlashCommand>, ParseError> {
         "/effort medium" => SlashCommand::SetEffort("medium".into()),
         "/effort high" => SlashCommand::SetEffort("high".into()),
         "/settings" => SlashCommand::Settings,
+        "/update" => SlashCommand::Update,
         "/auto-update" | "/auto-update status" => SlashCommand::AutoUpdateStatus,
         "/auto-update on" => SlashCommand::SetAutoUpdate(true),
         "/auto-update off" => SlashCommand::SetAutoUpdate(false),
@@ -352,6 +359,7 @@ pub fn valid_token(input: &str) -> Option<&'static str> {
             "/memory" => "/memory",
             "/effort" => "/effort",
             "/settings" => "/settings",
+            "/update" => "/update",
             "/auto-update" => "/auto-update",
             "/topic" => "/topic",
             "/rc" => "/rc",
@@ -573,9 +581,10 @@ mod tests {
             [
                 "/help",
                 "/status",
+                "/settings",
                 "/stats",
-                "/resume",
                 "/model",
+                "/effort",
                 "/web",
                 "/memory",
                 "/topic",
@@ -617,6 +626,12 @@ mod tests {
         assert!(remote_safe("/memory on"));
         assert!(remote_safe("/topic project notes"));
         assert!(remote_safe("/thinking on"));
+        assert!(!remote_safe("/update"));
+        assert!(!remote_safe("/auto-update on"));
+        assert_eq!(parse("/update"), Ok(Some(SlashCommand::Update)));
+        assert_eq!(parse("/auto-update on"), Ok(Some(SlashCommand::SetAutoUpdate(true))));
+        assert_eq!(valid_token("/update"), Some("/update"));
+        assert_eq!(valid_token("/auto-update off"), Some("/auto-update"));
     }
 
     #[test]
