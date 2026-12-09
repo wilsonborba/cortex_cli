@@ -285,18 +285,41 @@ fn failure(error: impl ToString) -> io::Error {
     io::Error::other(error.to_string())
 }
 
+/// Why the CLI asks for a new Asodya sign-in (cortex_cli#21). The OS keyring
+/// and the Asodya account are different mechanisms, so a keyring failure is
+/// named instead of silently starting a new sign-in.
+fn sign_in_reason(restored: &Result<bool, AuthFailure>) -> Option<&'static str> {
+    match restored {
+        Err(AuthFailure::Keyring) => Some(
+            "The OS keyring did not give Cortex its saved Asodya session. On macOS, choose Always Allow when Keychain asks. On Linux, unlock the keyring. Only this sign-in needs your Asodya password.",
+        ),
+        Err(AuthFailure::Invalid) => {
+            Some("The saved Asodya session was not valid and was removed.")
+        }
+        _ => None,
+    }
+}
+
 fn session() -> io::Result<Arc<Session>> {
     let gateway = GatewayClient::new(settings::GATEWAY_URL).map_err(failure)?;
     let mut service = AuthService::new(gateway, OsSessionStore);
-    if !service.restore().unwrap_or(false) {
+    let restored = service.restore();
+    if !restored.as_ref().copied().unwrap_or(false) {
+        let reason = sign_in_reason(&restored);
         if !io::stdin().is_terminal() {
-            return Err(failure(
-                "Sign in first with cortex login in an interactive terminal.",
-            ));
+            return Err(failure(match reason {
+                Some(reason) => {
+                    format!("{reason}\nSign in first with cortex login in an interactive terminal.")
+                }
+                None => "Sign in first with cortex login in an interactive terminal.".into(),
+            }));
         }
         let pending = service.start().map_err(failure)?;
         let link = login_context::browser_url(pending).map_err(failure)?;
         let mut out = io::stderr().lock();
+        if let Some(reason) = reason {
+            writeln!(out, "{reason}")?;
+        }
         writeln!(
             out,
             "Sign in to Cortex. Match code: {}\nContinue only if the browser shows this code.\n{link}",
@@ -6664,6 +6687,18 @@ fn account_defaults_text(d: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// cortex_cli#21: a keyring failure is named before a new sign-in; a
+    /// missing session needs no reason, and a restored one needs no sign-in.
+    #[test]
+    fn a_new_sign_in_names_a_keyring_failure_apart_from_the_account() {
+        let keyring = sign_in_reason(&Err(AuthFailure::Keyring)).unwrap();
+        assert!(keyring.contains("OS keyring"));
+        assert!(keyring.contains("Always Allow"));
+        assert!(sign_in_reason(&Err(AuthFailure::Invalid)).is_some());
+        assert_eq!(sign_in_reason(&Ok(false)), None);
+        assert_eq!(sign_in_reason(&Ok(true)), None);
+    }
 
     #[test]
     fn refused_tool_requests_name_the_path_and_say_nothing_ran() {
