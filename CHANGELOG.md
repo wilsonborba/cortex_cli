@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.1
+
+- When the OS keyring does not give Cortex its saved Asodya session, the CLI now says so before it asks you to sign in. On macOS, choose Always Allow when Keychain asks; on Linux, unlock the keyring. Before, the CLI started a new sign-in without a reason, so a Keychain prompt and the Asodya password looked like one request.
+
 ## 0.8.0
 
 - Each tool turn tells Cortex about your computer: host, operating system, kernel, CPU, threads, memory, GPU, disks, shell, user, temporary directory and the known commands in your PATH. It also lists the first entries of your working directory, your home directory and `/`. The CLI reads this once when it starts and does not run the commands it finds.
