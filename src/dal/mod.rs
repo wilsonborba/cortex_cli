@@ -16,6 +16,8 @@ pub mod local {
     #[path = "session_android.rs"]
     pub mod session;
 
+    pub mod system_profile;
+
     #[cfg(not(target_os = "android"))]
     pub mod telemetry_consent;
     #[cfg(target_os = "android")]

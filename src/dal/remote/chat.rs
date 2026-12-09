@@ -1209,6 +1209,10 @@ fn client_runtime() -> Option<Value> {
     {
         runtime["home"] = json!(home);
     }
+    runtime["system"] = crate::dal::local::system_profile::system_profile(
+        std::path::Path::new(&cwd),
+        runtime["home"].as_str().map(std::path::Path::new),
+    );
     Some(runtime)
 }
 
@@ -1458,6 +1462,18 @@ mod tests {
         if let Ok(home) = std::env::var("HOME") {
             assert_eq!(runtime["home"], home);
         }
+        // It also gives the system, hardware and main directories.
+        let facts = runtime["system"]["facts"].as_array().unwrap();
+        assert!(
+            facts
+                .iter()
+                .any(|fact| fact["name"] == "arch" && fact["value"] == std::env::consts::ARCH)
+        );
+        assert!(facts.iter().any(|fact| fact["name"] == "threads"));
+        // The working directory comes first and `/` comes last.
+        let dirs = runtime["system"]["dirs"].as_array().unwrap();
+        assert_eq!(dirs[0]["path"], runtime["cwd"]);
+        assert_eq!(dirs.last().unwrap()["path"], "/");
         body.as_object_mut().unwrap().remove("client_runtime");
         assert_eq!(
             body,
