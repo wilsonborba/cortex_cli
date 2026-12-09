@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.0
+
+- Each tool turn tells Cortex about your computer: host, operating system, kernel, CPU, threads, memory, GPU, disks, shell, user, temporary directory and the known commands in your PATH. It also lists the first entries of your working directory, your home directory and `/`. The CLI reads this once when it starts and does not run the commands it finds.
+- Small models get the paths and the facts first, so they know the computer before the first tool call.
+- Needs Cortex API 2.10.0 or later.
+
 ## 0.7.0
 
 - When a choice changes the result, Cortex can stop and ask you to decide. The card shows the question, the recommended option with its reason, and one alternative.
