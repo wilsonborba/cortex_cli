@@ -22,7 +22,11 @@ pub fn execute(command: Command, output: &mut impl Write) -> io::Result<()> {
         Command::Version => writeln!(output, "{}", formatters::version()),
         Command::Login | Command::Logout => super::auth::execute(command, output),
         Command::Provider(action) => super::providers::manage(action, output),
-        Command::Chat(options) if options.provider.is_some() => {
+        Command::Chat(options)
+            if options.provider.is_some_and(|provider| {
+                provider != crate::domain::models::provider::Provider::OpenRouter
+            }) =>
+        {
             super::providers::complete(options, output)
         }
         Command::RemoveVoiceModel => crate::dal::local::voice::remove_models(output),

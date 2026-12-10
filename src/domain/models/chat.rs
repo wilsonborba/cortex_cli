@@ -19,11 +19,15 @@ pub enum ChatFailure {
     AgentProtocolUnavailable,
     ExecutionOutcomeUncertain,
     ChatDeleted,
+    ProviderKeyUnavailable,
+    ProviderProtocolUnavailable,
 }
 
 impl fmt::Display for ChatFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ProviderProtocolUnavailable => f.write_str("This Cortex backend does not support the selected OpenRouter workflow. Update the backend before retrying; no local action was dispatched."),
+            Self::ProviderKeyUnavailable => f.write_str("OpenRouter key could not be read. Unlock the OS keyring, or configure a key with cortex provider set openrouter."),
             Self::ExecutionOutcomeUncertain => f.write_str("A previous or unconfirmed executor may own this operation. This CLI will not run it again or report that it did not run. Waiting for its result; Ctrl+C can stop the output."),
             Self::AgentProtocolUnavailable => f.write_str("This Cortex backend does not support the required agent protocol. No local tools will run; update the backend before retrying."),
             Self::Connection => f.write_str("Cannot contact Cortex. Check your connection."),
@@ -34,8 +38,16 @@ impl fmt::Display for ChatFailure {
             Self::IncompleteStream => {
                 f.write_str("The connection ended before the output completed.")
             }
+            Self::Rejected(Some(1070)) => f.write_str("OpenRouter refused provider credentials or model access. Check the selected model and the key configured with cortex provider set openrouter."),
+            Self::Rejected(Some(1071)) => f.write_str("OpenRouter reports insufficient credits for this request. Check the provider account balance or select another available model."),
+            Self::Rejected(Some(1072)) => f.write_str("OpenRouter rate limited this request. Retry later."),
+            Self::Rejected(Some(1073)) => f.write_str("OpenRouter is temporarily unavailable. Retry later."),
+            Self::Rejected(Some(1074)) => f.write_str("OpenRouter returned an incomplete or invalid response. Completed local actions remain in the work history; inspect them before retrying."),
+            Self::Rejected(Some(1076)) => f.write_str("The provider reached its output limit. The partial answer is incomplete, and any tool request in that response was not executed. Completed earlier actions remain in the work history."),
+            Self::Rejected(Some(1201)) => f.write_str("The selected model's context budget cannot fit this request and its required context. Reduce the request or context before retrying."),
+            Self::Rejected(Some(1075)) => f.write_str("The selected OpenRouter model is unavailable or does not support this request. Run /model openrouter to inspect current capabilities."),
             Self::Rejected(Some(1062)) => f.write_str("The active tool stopped reporting progress (error 1062). Its execution outcome is unconfirmed; inspect the work history before retrying."),
-            Self::Rejected(Some(1069)) => f.write_str("The model repeated failed actions without making progress (error 1069). Repeated actions were blocked; inspect the work history before choosing another approach."),
+            Self::Rejected(Some(1069)) => f.write_str("The model repeated actions without new progress (error 1069). Repeated actions were blocked; inspect the work history before choosing another approach."),
             Self::Rejected(Some(1061)) => f.write_str("The tool turn reached its execution deadline (error 1061). Inspect the work history for completed or interrupted actions before retrying."),
             Self::Rejected(Some(number)) => {
                 write!(f, "Cortex could not complete the request (error {number}).")
@@ -89,9 +101,17 @@ pub struct ChatOutput {
 
 #[derive(Clone, Deserialize)]
 pub struct ChatRunMetadata {
+    #[serde(default)]
+    pub provider_cost: Option<ChatProviderCost>,
     pub total_ms: u64,
     #[serde(default)]
     pub tokens: Option<ChatRunTokens>,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct ChatProviderCost {
+    pub usd: Option<String>,
+    pub complete: bool,
 }
 
 #[derive(Clone, Deserialize)]
