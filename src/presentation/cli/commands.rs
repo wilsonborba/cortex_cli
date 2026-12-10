@@ -198,7 +198,9 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, ParseE
         // policy which that path cannot enforce or act upon.
         return Err(ParseError);
     }
-    if options.provider.is_some()
+    if options
+        .provider
+        .is_some_and(|provider| provider != Provider::OpenRouter)
         && (!options.note_ids.is_empty()
             || !options.attachment_paths.is_empty()
             || execution_mode_given
@@ -208,7 +210,9 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, ParseE
     }
     if (options.remote_control && options.prompt.is_some())
         || options.provider.is_some() != options.model.is_some()
-        || options.provider.is_some()
+        || options
+            .provider
+            .is_some_and(|provider| provider != Provider::OpenRouter)
             && (options.prompt.is_none()
                 || options.continue_latest
                 || options.conversation.is_some())
@@ -296,6 +300,20 @@ mod execution_policy_tests {
             panic!("the existing resume option remains supported");
         };
         assert_eq!(options.conversation.as_deref(), Some(id));
+    }
+
+    #[test]
+    fn openrouter_uses_cortex_interactive_options_and_keeps_print_without_tools() {
+        let base = ["--provider", "openrouter", "--model", "org/model"];
+        assert!(parsed(&base).is_ok());
+        let mut supervised = base.to_vec();
+        supervised.extend(["--permissions", "ask", "--web", "--attach", "a.txt"]);
+        assert!(parsed(&supervised).is_ok());
+        let mut print = base.to_vec();
+        print.extend(["-p", "hello"]);
+        assert!(parsed(&print).is_ok());
+        print.extend(["--permissions", "ask"]);
+        assert!(parsed(&print).is_err());
     }
 
     #[test]

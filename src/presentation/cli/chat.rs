@@ -2066,23 +2066,86 @@ fn model_summary(api: Option<&dyn ChatApi>, selected: Option<&str>) -> String {
         lines.push("  No selectable models were reported.".into());
     }
     lines.push(
-        "Use /model <id> to select an available profile; this does not claim a model is loaded."
+        "Use /model <id> to select a profile; /model openrouter to discover external models through Cortex. Selection does not claim a model is loaded."
             .into(),
     );
+    lines.join("\n")
+}
+
+fn openrouter_model_summary(api: Option<&dyn ChatApi>, filter: &str) -> String {
+    let Some(api) = api else {
+        return "OpenRouter model discovery needs an authenticated Cortex session.".into();
+    };
+    let Ok(value) = api.provider_model_catalog() else {
+        return "OpenRouter catalog is unavailable; selection was not changed.".into();
+    };
+    let Some(models) = value["data"]["models"].as_array() else {
+        return "Cortex returned an invalid OpenRouter catalog.".into();
+    };
+    let filter = filter.trim().to_lowercase();
+    let matches = models
+        .iter()
+        .filter(|model| {
+            filter.is_empty()
+                || model["id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_lowercase()
+                    .contains(&filter)
+                || model["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_lowercase()
+                    .contains(&filter)
+        })
+        .collect::<Vec<_>>();
+    let mut lines = vec![format!(
+        "OpenRouter models through Cortex: {} match(es); showing up to 30.",
+        matches.len()
+    )];
+    for model in matches.iter().take(30) {
+        let Some(id) = model["id"].as_str() else {
+            continue;
+        };
+        let context = model["context_tokens"]
+            .as_u64()
+            .map_or("unreported".into(), |n| n.to_string());
+        let upstream = model["provider_context_tokens"]
+            .as_u64()
+            .map_or("unreported".into(), |n| n.to_string());
+        let output = model["max_output_tokens"]
+            .as_u64()
+            .map_or("unreported".into(), |n| n.to_string());
+        let capabilities = model["capabilities"]
+            .as_array()
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        lines.push(format!("  {id}\n    Context {context} usable / {upstream} provider; output {output}; {capabilities}"));
+    }
+    lines.push("Use /model openrouter <filter> to search; /model openrouter:<provider/model> to select. Provider usage is charged to the key saved with cortex provider set openrouter.".into());
     lines.join("\n")
 }
 
 fn select_model(api: Option<&dyn ChatApi>, requested: &str) -> Result<Option<String>, String> {
     let api =
         api.ok_or_else(|| "Model selection needs an authenticated Cortex session.".to_owned())?;
-    let value = api
-        .model_catalog()
-        .map_err(|_| "Model catalog could not be loaded; selection was not changed.".to_owned())?;
+    let value = if requested.starts_with("openrouter:") {
+        api.provider_model_catalog()
+    } else {
+        api.model_catalog()
+    }
+    .map_err(|_| "Model catalog could not be loaded; selection was not changed.".to_owned())?;
     let data = &value["data"];
-    let default = data["default_model_id"]
-        .as_str()
-        .ok_or_else(|| "Cortex returned an invalid model catalog.".to_owned())?;
     if requested == "default" {
+        let default = data["default_model_id"]
+            .as_str()
+            .ok_or_else(|| "Cortex returned an invalid model catalog.".to_owned())?;
         return Ok(Some(default.to_owned()));
     }
     let found = data["models"].as_array().is_some_and(|models| {
@@ -2091,6 +2154,41 @@ fn select_model(api: Option<&dyn ChatApi>, requested: &str) -> Result<Option<Str
             .any(|model| model["id"].as_str() == Some(requested))
     });
     found.then(|| Some(requested.to_owned())).ok_or_else(|| "That model ID is not in the current Cortex catalog. Run /model to see available IDs; selection was not changed.".to_owned())
+}
+
+fn provider_cost_display(costs: &[&crate::domain::models::chat::ChatProviderCost]) -> String {
+    let parse = |value: &str| -> Option<u64> {
+        let (dollars, fraction) = value.split_once('.')?;
+        if dollars.is_empty()
+            || !dollars.bytes().all(|c| c.is_ascii_digit())
+            || fraction.len() != 9
+            || !fraction.bytes().all(|c| c.is_ascii_digit())
+        {
+            return None;
+        }
+        dollars
+            .parse::<u64>()
+            .ok()?
+            .checked_mul(1_000_000_000)?
+            .checked_add(fraction.parse::<u64>().ok()?)
+    };
+    let reported = costs
+        .iter()
+        .filter_map(|cost| cost.usd.as_deref().and_then(parse))
+        .collect::<Vec<_>>();
+    let Some(total) = (!reported.is_empty())
+        .then(|| reported.iter().try_fold(0u64, |sum, n| sum.checked_add(*n)))
+        .flatten()
+    else {
+        return "unreported".into();
+    };
+    let partial = reported.len() != costs.len() || costs.iter().any(|cost| !cost.complete);
+    format!(
+        "${}.{:09}{}",
+        total / 1_000_000_000,
+        total % 1_000_000_000,
+        if partial { " (partial reporting)" } else { "" }
+    )
 }
 
 fn stats_display_lines(
@@ -2149,6 +2247,15 @@ fn stats_display_lines(
                                 ],
                                 vec!["Total time".into(), format!("{total_ms} ms")],
                                 vec![
+                                    "Provider reported cost".into(),
+                                    provider_cost_display(
+                                        &runs
+                                            .iter()
+                                            .filter_map(|run| run.provider_cost.as_ref())
+                                            .collect::<Vec<_>>(),
+                                    ),
+                                ],
+                                vec![
                                     "Input tokens".into(),
                                     if tokens.is_empty() {
                                         "unreported".into()
@@ -2174,6 +2281,11 @@ fn stats_display_lines(
                                 ],
                             ],
                         });
+                        if !runs.iter().any(|run| run.provider_cost.is_some()) {
+                            if let Some(StatsDisplayLine::Table { rows, .. }) = lines.last_mut() {
+                                rows.retain(|row| row[0] != "Provider reported cost");
+                            }
+                        }
                     }
                 }
                 Err(_) => lines.push(StatsDisplayLine::Text(
@@ -2189,7 +2301,12 @@ fn stats_display_lines(
     if group == StatsGroup::Overview {
         for line in &mut lines {
             if let StatsDisplayLine::Table { rows, .. } = line {
-                rows.retain(|row| matches!(row[0].as_str(), "Total tokens" | "Total time"));
+                rows.retain(|row| {
+                    matches!(
+                        row[0].as_str(),
+                        "Total tokens" | "Total time" | "Provider reported cost"
+                    )
+                });
             }
         }
     }
@@ -2554,6 +2671,8 @@ fn execute_slash(
             }
             SlashCommand::Stats(_) => unreachable!("handled above"),
             SlashCommand::Models => (model_summary(command_api, agent_options.model_id.as_deref()), "completed"),
+            SlashCommand::SelectModel(id) if id == "openrouter" || id.starts_with("openrouter ") => (
+                openrouter_model_summary(command_api, id.strip_prefix("openrouter").unwrap_or_default()), "completed"),
             SlashCommand::SelectModel(id) => match select_model(command_api, &id) {
                 Ok(selected) => {
                     agent_options.model_id = selected;
@@ -4840,7 +4959,15 @@ pub fn execute(mut options: ChatOptions, out: &mut impl Write) -> io::Result<()>
         out.flush()?;
     }
     let telemetry = telemetry_for(&signed_in);
-    let api = Arc::new(CortexClient::new(signed_in).map_err(failure)?);
+    let mut client = CortexClient::new(signed_in).map_err(failure)?;
+    if options.provider == Some(crate::domain::models::provider::Provider::OpenRouter) {
+        let model = options
+            .model
+            .as_deref()
+            .ok_or_else(|| failure(ChatFailure::InvalidInput))?;
+        client = client.with_openrouter_model(model).map_err(failure)?;
+    }
+    let mut api = Arc::new(client);
     if options.resume_selector {
         let chats = sorted_cli_chats(api.as_ref()).map_err(failure)?;
         if chats.is_empty() {
@@ -4878,6 +5005,20 @@ pub fn execute(mut options: ChatOptions, out: &mut impl Write) -> io::Result<()>
         .map(|id| owned_history_all(api.as_ref(), id))
         .transpose()
         .map_err(failure)?;
+    if options.provider.is_none() {
+        if let Some(model) = history
+            .as_ref()
+            .and_then(|page| page.chat.model_id.as_deref())
+            .and_then(|id| id.strip_prefix("openrouter:"))
+        {
+            api = Arc::new(
+                api.as_ref()
+                    .clone()
+                    .with_openrouter_model(model)
+                    .map_err(failure)?,
+            );
+        }
+    }
     if options.continue_latest && chat.is_none() {
         return Err(failure("No Cortex conversation is available to continue."));
     }
@@ -5069,6 +5210,9 @@ fn interactive<G: ChatApi + 'static>(
         .and_then(|page| page.chat.model_id.as_ref())
     {
         agent_options.model_id = Some(model_id.clone());
+    }
+    if let Some(selected) = api.preferred_model() {
+        agent_options.model_id = Some(selected);
     }
     let mut local_actions = LocalActionSession::new(runtime.action_api);
     let remote_api = runtime.phone_api.clone();
@@ -10875,6 +11019,7 @@ mod tests {
                     status: "completed".into(),
                     text: "Synthetic historical answer".into(),
                     run: Some(crate::domain::models::chat::ChatRunMetadata {
+                        provider_cost: None,
                         total_ms: 1240,
                         tokens: Some(crate::domain::models::chat::ChatRunTokens {
                             input: 48,
@@ -10915,6 +11060,30 @@ mod tests {
         fn cancel(&self, _: &str, _: &str) -> Result<(), ChatFailure> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn provider_cost_distinguishes_reported_zero_missing_and_partial() {
+        use crate::domain::models::chat::ChatProviderCost;
+        let free = ChatProviderCost {
+            usd: Some("0.000000000".into()),
+            complete: true,
+        };
+        let paid = ChatProviderCost {
+            usd: Some("0.000001234".into()),
+            complete: true,
+        };
+        let missing = ChatProviderCost {
+            usd: None,
+            complete: false,
+        };
+        assert_eq!(provider_cost_display(&[&free]), "$0.000000000");
+        assert_eq!(provider_cost_display(&[&paid, &free]), "$0.000001234");
+        assert_eq!(provider_cost_display(&[&missing]), "unreported");
+        assert_eq!(
+            provider_cost_display(&[&paid, &missing]),
+            "$0.000001234 (partial reporting)"
+        );
     }
 
     #[test]
@@ -11172,7 +11341,13 @@ mod tests {
     fn live_staging_agent_workflow() {
         assert!(io::stdin().is_terminal());
         assert_eq!(std::env::var("CORTEX_STAGING_QA").as_deref(), Ok("true"));
-        let api = Arc::new(CortexClient::local_staging_qa().unwrap());
+        let mut client = CortexClient::local_staging_qa().unwrap();
+        if let Ok(model) = std::env::var("CORTEX_QA_MODEL") {
+            if let Some(model) = model.strip_prefix("openrouter:") {
+                client = client.with_openrouter_model(model).unwrap();
+            }
+        }
+        let api = Arc::new(client);
         interactive(
             api.clone(),
             None,

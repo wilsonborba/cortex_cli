@@ -160,8 +160,18 @@ cortex --print 'Explain this idea' --provider openai --model <model-id>
 The provider name and model ID select a documented API-key request. The CLI
 does not sign in to another provider account, use another product's token, or
 register a provider account. Provider charges follow the user's provider terms.
-External provider mode currently sends one prompt and prints one complete text
-answer. It does not use the Asodya conversation history or tools.
+OpenRouter uses the authenticated Cortex conversation route (API 2.14.0 or later),
+including history, supported image attachments and supervised tools. Select a
+model with `cortex --provider openrouter --model openai/gpt-4.1-mini` or enter
+`/model openrouter` to inspect the current catalog, then
+`/model openrouter:<provider/model>` to select it. The catalog shows usable
+context/output limits and advertised capabilities. `/stats session` reports the
+provider-measured cost for calls in the displayed output records; missing or
+partial cost is explicit. Output-limit errors retain partial answers and measured
+usage, and incomplete tool arguments never execute.
+
+Other direct-provider compatibility modes send one text prompt and print one
+complete answer without Cortex history or tools.
 
 Use these provider API guides to create keys and select model IDs:
 
@@ -260,9 +270,8 @@ do not ask for one. Ctrl+C still stops the turn.
 
 Local execution does not require `--remote-control`. Its action binding remains
 separate from phone discovery and control. These agent features require a Cortex
-backend that explicitly supports the current agent protocol. Print mode and
-external-provider compatibility remain text-only and do not accept local
-execution or web flags.
+backend that explicitly supports the current agent protocol. Print mode does not perform local execution. Direct-provider compatibility
+other than OpenRouter remains text-only and does not accept web flags.
 
 Interactive agent requests reuse caller-scoped Cortex memory retrieval.
 `--web` also enables the existing Cortex web-research flow for the session.
