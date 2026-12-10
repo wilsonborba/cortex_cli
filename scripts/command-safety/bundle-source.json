@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "authoritative_repository": "wilsonborba/cortex_cli",
+  "upstream_worker_commit": "b2687856bdfe72363dfe3ace1499131a47fe8145",
+  "owned_extensions": [
+    "bounded parent/idle worker lifecycle",
+    "compiled worker identity and common Rust supervisor"
+  ],
+  "sha256": {
+    "scripts/command-safety/.gitignore": "32dae3052f331ee34d628ef535709b301259a45df7c7522c4d35dcf49873f00b",
+    "scripts/command-safety/LICENSE-LANCET.md": "ff44055676404a8b5fe6a68442cb15e7b683915ce2eae534d66c320a1ac5a0e6",
+    "scripts/command-safety/NOTICE-LANCET.txt": "a9d372313a0b94108b50efb06367ae5882a0677f0cb6a78a99e1a1de7f0f2624",
+    "scripts/command-safety/README.md": "d82e92b80dc5188571d8e86e87305d73d043b4ee14316dbb6895cd5115e68cb8",
+    "scripts/command-safety/lancet_runtime.py": "3cfa9507a1d42c7ab54394b754b8d2e8f303ae6d7ccf66affa2ffba953311563",
+    "scripts/command-safety/mac_smoke.py": "939647be873f0a64c86aad59f2ba6913e12035df0ad9a3049cfbe41aabc5979b",
+    "scripts/command-safety/manifest.json": "14bb04a937804745689a4715ce9bcf4e1ba4989cd998a021c5db665988fbdf27",
+    "scripts/command-safety/measure.py": "9fc15ded3c4fc3300c5c89688675831a0ca4052bd270d2f0dc498a31170e01c1",
+    "scripts/command-safety/resources.py": "b051b4ef09678986df68c4a06e6ee4bbcbeaa4fba8022c1852535c57f51e0bb7",
+    "scripts/command-safety/setup.py": "cbb6666be834a62b6e3aad16ac06eb4f0423427514e359e58c1ad0523ed40541",
+    "scripts/command-safety/test_resources.py": "88785c737b36c735c4fc0929f6fa569812eefb54a0e10fb562cede62514a327a",
+    "scripts/command-safety/test_worker.py": "644564da5d9a002518e9ed4a6182b987a790da9887afe8c4b912f64b035f0769",
+    "scripts/command-safety/verify_bundle.py": "affdbe7777fadef66d44d94b10076569b2a795f0774408d966ce156828ce89c4",
+    "scripts/command-safety/worker.py": "bc4466d793208b87a68ba165c3f70cbe38db71dbdd32d95947fde6f36901217e",
+    "src/domain/models/command_safety.rs": "58f6e8d918dfed8eae8958450ab492393541d22adcf35f2af22d684ea2871260",
+    "src/dal/local/command_safety.rs": "18fdd7226fb463eefd49e03915b573692ba10605f1777a4ff96ea3b5928befc2"
+  }
+}

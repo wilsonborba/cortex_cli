@@ -2293,6 +2293,13 @@ fn switch_to_conversation<G: ChatApi + 'static>(
 
     *chat = Some(target.clone());
     *state = ChatState {
+        human_messages: page
+            .inputs
+            .iter()
+            .rev()
+            .map(|input| input.text.clone())
+            .collect(),
+        command_assessor: state.command_assessor.clone(),
         chat_id: Some(target.clone()),
         output_id: running.clone(),
         awaiting_replay_boundary: running.is_some(),
@@ -4301,12 +4308,36 @@ fn submit_tool_call(
                             return Ok(Some(summary));
                         }
                     };
+                    let assessment = state
+                        .command_assessor
+                        .as_ref()
+                        .filter(|_| request.name == ToolName::RunCommand)
+                        .map(|assessor| {
+                            crate::domain::services::command_safety::Gate::start(
+                                crate::domain::services::command_safety::request(
+                                    &request,
+                                    &preimage,
+                                    &state.human_messages,
+                                    &state.command_observations,
+                                ),
+                                assessor.clone(),
+                                api.clone_for_progress(),
+                                crate::domain::services::command_safety::Binding {
+                                    remote: remote_session.into(),
+                                    chat: chat.clone(),
+                                    output: output.clone(),
+                                    action: receipt.action_id.clone(),
+                                },
+                                state.command_safety_first_party,
+                            )
+                        });
                     state.pending_action =
                         Some(crate::domain::services::chat::PendingOutputAction {
                             request,
                             receipt,
                             preimage,
                             completed_result: None,
+                            assessment,
                             decision: decided,
                         });
                     return Ok(None);
@@ -4389,9 +4420,18 @@ fn auto_run_pending_action(
     session: Option<&str>,
     worker: &mut ActionWorker,
 ) -> Result<(), ChatFailure> {
-    let Some(pending) = state.pending_action.as_ref() else {
+    let Some(pending) = state.pending_action.as_mut() else {
         return Ok(());
     };
+    if let Some(gate) = pending.assessment.as_ref() {
+        let Some(result) = gate.poll() else {
+            return Ok(());
+        };
+        pending.decision = crate::domain::services::command_safety_policy::tighten(
+            pending.decision,
+            result.assessment.as_ref(),
+        );
+    }
     if matches!(pending.decision, ExecutionDecision::Allow { .. }) {
         answer_pending_action(
             api,
@@ -4403,6 +4443,41 @@ fn auto_run_pending_action(
         )?;
     }
     Ok(())
+}
+
+fn refresh_command_assessment(
+    api: &dyn ChatApi,
+    state: &mut ChatState,
+    session: Option<&str>,
+    worker: &mut ActionWorker,
+    surface: &mut Surface,
+    out: &mut impl Write,
+) -> io::Result<bool> {
+    let Some(result) = state
+        .pending_action
+        .as_ref()
+        .and_then(|action| action.assessment.as_ref())
+        .and_then(|gate| gate.take_notice())
+    else {
+        return Ok(false);
+    };
+    if let Some(action) = state.pending_action.as_mut() {
+        action.decision = crate::domain::services::command_safety_policy::tighten(
+            action.decision,
+            result.assessment.as_ref(),
+        );
+    }
+    surface.text(out, &format!("\n{}\n", result.summary))?;
+    surface.work(&result.summary);
+    auto_run_pending_action(api, state, session, worker).map_err(failure)?;
+    if let Some(action) = state
+        .pending_action
+        .as_ref()
+        .filter(|_| worker.thread.is_none() && worker.result.is_none())
+    {
+        surface.approval(out, action, true)?;
+    }
+    Ok(true)
 }
 
 fn show_permission_notice(
@@ -4476,6 +4551,34 @@ fn record_cli_operation_status(
     elapsed: Duration,
     trusted_status: Option<&str>,
 ) -> String {
+    if request.name == ToolName::RunCommand
+        && (output.starts_with("exit code:") || output.starts_with("terminated by signal:"))
+    {
+        if let (Some(args), Some(cwd)) = (
+            request.arguments["argv"].as_array(),
+            request.arguments["cwd"].as_str(),
+        ) {
+            let mut lines = output.lines().take(6).collect::<Vec<_>>().join("\n");
+            lines = crate::core::terminal_text::tool_display(
+                &lines.chars().take(400).collect::<String>(),
+            );
+            state
+                .command_observations
+                .push(crate::domain::models::command_safety::Observation {
+                    argv: args
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect(),
+                    cwd: cwd.into(),
+                    output: lines,
+                    status: output.lines().next().unwrap_or("observed").into(),
+                });
+            if state.command_observations.len() > 12 {
+                state.command_observations.remove(0);
+            }
+        }
+    }
+
     let (kind, target): (&str, String) = match request.name {
         ToolName::ViewFile => (
             "Read",
@@ -4769,6 +4872,15 @@ fn answer_pending_action(
         .as_ref()
         .cloned()
         .ok_or(ChatFailure::InvalidResponse)?;
+    if approved
+        && pending
+            .assessment
+            .as_ref()
+            .is_some_and(|gate| gate.pending())
+    {
+        return Err(ChatFailure::CommandAssessmentPending);
+    }
+
     let (chat, output) = match (state.chat_id.clone(), state.output_id.clone()) {
         (Some(chat), Some(output)) => (chat, output),
         _ => return Err(ChatFailure::InvalidResponse),
@@ -5612,10 +5724,24 @@ fn interactive<G: ChatApi + 'static>(
         .transpose()
         .map_err(failure)?
         .flatten();
+    let prior_human = history
+        .as_ref()
+        .map(|page| {
+            page.inputs
+                .iter()
+                .rev()
+                .map(|input| input.text.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let command_assessor = Arc::new(crate::dal::local::command_safety::Supervisor::default());
     if let Some(page) = history {
         render_history(&page, &mut surface, out)?;
     }
     let mut state = ChatState {
+        command_assessor: Some(command_assessor.clone()),
+        command_safety_first_party: super::safety::first_party_allowed(),
+        human_messages: prior_human,
         chat_id: chat.clone(),
         output_id: running.clone(),
         awaiting_replay_boundary: running.is_some(),
@@ -5755,7 +5881,37 @@ fn interactive<G: ChatApi + 'static>(
             }
         }
         let _ = local_actions.heartbeat();
+        state.command_assessor = Some(command_assessor.clone());
+        state.command_safety_first_party = super::safety::first_party_allowed();
+        if let Some(child) = child_state.as_mut() {
+            child.command_assessor = Some(command_assessor.clone());
+            child.command_safety_first_party = state.command_safety_first_party;
+            child.human_messages = state.human_messages.clone();
+        }
         dirty |= refresh_local_execution_indicator(&mut local_actions, &mut surface);
+        let assessment_session = remote
+            .as_ref()
+            .map(|r| r.session_id.as_str())
+            .or(local_actions.session_id.as_deref());
+        dirty |= refresh_command_assessment(
+            api.as_ref(),
+            &mut state,
+            assessment_session,
+            &mut action_worker,
+            &mut surface,
+            out,
+        )?;
+        if let Some(child) = child_state.as_mut() {
+            dirty |= refresh_command_assessment(
+                api.as_ref(),
+                child,
+                assessment_session,
+                &mut action_worker,
+                &mut surface,
+                out,
+            )?;
+        }
+
         if let Some(remote) = remote.as_ref() {
             let online = remote.listener_online.load(Ordering::Relaxed);
             if online != remote_online {
@@ -5877,6 +6033,9 @@ fn interactive<G: ChatApi + 'static>(
                 BoundChildMessage::Bound(chat, output) => {
                     child_answer_started = false;
                     child_state = Some(ChatState {
+                        command_assessor: Some(command_assessor.clone()),
+                        command_safety_first_party: super::safety::first_party_allowed(),
+                        human_messages: state.human_messages.clone(),
                         chat_id: Some(chat),
                         output_id: Some(output),
                         awaiting_replay_boundary: true,
@@ -6613,7 +6772,14 @@ fn interactive<G: ChatApi + 'static>(
                 dirty = true;
                 continue;
             }
+            let command_observations = state.command_observations.clone();
+            let mut human_messages = state.human_messages.clone();
+            human_messages.push(prompt.text.clone());
             state = ChatState {
+                human_messages,
+                command_observations,
+                command_assessor: Some(command_assessor.clone()),
+                command_safety_first_party: super::safety::first_party_allowed(),
                 chat_id: chat.clone(),
                 ..Default::default()
             };
@@ -6866,6 +7032,19 @@ fn interactive<G: ChatApi + 'static>(
                             .is_some_and(|child| child.pending_action.is_some()))
                 {
                     if control || key.modifiers.contains(KeyModifiers::ALT) {
+                        continue;
+                    }
+                    if state
+                        .pending_action
+                        .as_ref()
+                        .and_then(|a| a.assessment.as_ref())
+                        .is_some_and(|g| g.pending())
+                        || child_state
+                            .as_ref()
+                            .and_then(|s| s.pending_action.as_ref())
+                            .and_then(|a| a.assessment.as_ref())
+                            .is_some_and(|g| g.pending())
+                    {
                         continue;
                     }
                     match surface.approval_key(key) {
@@ -7264,7 +7443,14 @@ fn interactive<G: ChatApi + 'static>(
                             file_ids.push(file.file_id);
                         }
                         assistant_started = false;
+                        let command_observations = state.command_observations.clone();
+                        let mut human_messages = state.human_messages.clone();
+                        human_messages.push(text.clone());
                         state = ChatState {
+                            human_messages,
+                            command_observations,
+                            command_assessor: Some(command_assessor.clone()),
+                            command_safety_first_party: super::safety::first_party_allowed(),
                             chat_id: chat.clone(),
                             workspace_root: Some(prepared_context.root.clone()),
                             workspace_instructions: prepared_context.instructions.clone(),
@@ -8329,6 +8515,7 @@ mod tests {
                 preimage: crate::domain::services::tools::ActionPreimage::Command {
                     cwd: std::env::current_dir().unwrap(),
                 },
+                assessment: None,
                 completed_result: None,
             }),
             ..Default::default()
@@ -8978,6 +9165,48 @@ mod tests {
     }
 
     #[test]
+    fn pending_assessment_blocks_manual_and_autonomous_dispatch_and_failure_requires_review() {
+        const SESSION: &str = "40000000-0000-4000-8000-000000000004";
+        let api = PolicyFixture::default();
+        let mut state = policy_state(
+            "run_command",
+            json!({"cwd":".","argv":["printf","assessment-fixture"]}),
+        );
+        submit_tool_call(
+            &api,
+            &mut state,
+            Some(SESSION),
+            true,
+            ExecutionMode::Full,
+            false,
+        )
+        .unwrap();
+        let (gate, sender) = crate::domain::services::command_safety::Gate::controlled_fixture();
+        state.pending_action.as_mut().unwrap().assessment = Some(gate);
+        let mut worker = ActionWorker::default();
+        auto_run_pending_action(&api, &mut state, Some(SESSION), &mut worker).unwrap();
+        assert_eq!(
+            answer_pending_action(&api, &mut state, SESSION, true, None, &mut worker),
+            Err(ChatFailure::CommandAssessmentPending)
+        );
+        assert!(worker.thread.is_none() && worker.result.is_none());
+        assert!(api.results.lock().unwrap().is_empty());
+        sender
+            .send(crate::domain::services::command_safety::Result {
+                assessment: None,
+                summary: "Unavailable".into(),
+            })
+            .unwrap_or_else(|_| panic!("fixture disconnected"));
+        auto_run_pending_action(&api, &mut state, Some(SESSION), &mut worker).unwrap();
+        assert!(matches!(
+            state.pending_action.as_ref().unwrap().decision,
+            ExecutionDecision::Ask { .. }
+        ));
+        assert!(worker.thread.is_none() && worker.result.is_none());
+        assert!(api.results.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn auto_run_follows_the_stored_guarded_decision() {
         const SESSION: &str = "40000000-0000-4000-8000-000000000004";
         let api = PolicyFixture::default();
@@ -9207,6 +9436,7 @@ mod tests {
                 cwd: std::path::PathBuf::from("."),
             },
             completed_result: Some("exit code: 0\nstdout:\nB".into()),
+            assessment: None,
             decision: crate::domain::models::execution::ExecutionDecision::Ask { notice: None },
         });
         let accepted = |id, call| {
@@ -11266,6 +11496,7 @@ mod tests {
                 receipt: api.receipt("pending"),
                 preimage,
                 completed_result: None,
+                assessment: None,
                 decision: crate::domain::models::execution::ExecutionDecision::Ask { notice: None },
             }),
             ..Default::default()
@@ -11327,6 +11558,7 @@ mod tests {
                 receipt: replay_api.receipt("pending"),
                 preimage: crate::domain::services::tools::prepare_action(&replay_request).unwrap(),
                 completed_result: None,
+                assessment: None,
                 decision: crate::domain::models::execution::ExecutionDecision::Ask { notice: None },
             }),
             ..Default::default()
@@ -11504,6 +11736,7 @@ mod tests {
                 receipt: ambiguous_api.receipt("pending"),
                 preimage: ambiguous_preimage,
                 completed_result: None,
+                assessment: None,
                 decision: crate::domain::models::execution::ExecutionDecision::Ask { notice: None },
             }),
             ..Default::default()
@@ -12219,6 +12452,7 @@ mod tests {
                 digest: String::new(),
             },
             completed_result: None,
+            assessment: None,
             decision: crate::domain::models::execution::ExecutionDecision::Ask { notice: None },
         };
         let card = approval_card(&action, false);
@@ -12268,6 +12502,7 @@ mod tests {
                 }
             },
             completed_result: None,
+            assessment: None,
             decision: crate::domain::models::execution::ExecutionDecision::Ask { notice: None },
         };
         let mut output = io::stdout().lock();
