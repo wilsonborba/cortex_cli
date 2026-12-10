@@ -118,11 +118,11 @@ jobs:
         run: |
           previous="$RUNNER_TEMP/cortex-keychain-previous"
           mkdir -p "$previous"
-          gh release download v0.9.13 --repo wilsonborba/cortex_cli \
-            --pattern "cortex-v0.9.13-${RELEASE_TARGET}.tar.gz" \
+          gh release download v0.9.16 --repo wilsonborba/cortex_cli \
+            --pattern "cortex-v0.9.16-${RELEASE_TARGET}.tar.gz" \
             --pattern SHA256SUMS --dir "$previous"
-          (cd "$previous" && grep "cortex-v0.9.13-${RELEASE_TARGET}.tar.gz$" SHA256SUMS | shasum -a 256 -c -)
-          tar -xzf "$previous/cortex-v0.9.13-${RELEASE_TARGET}.tar.gz" -C "$previous"
+          (cd "$previous" && grep "cortex-v0.9.16-${RELEASE_TARGET}.tar.gz$" SHA256SUMS | shasum -a 256 -c -)
+          tar -xzf "$previous/cortex-v0.9.16-${RELEASE_TARGET}.tar.gz" -C "$previous"
           python3 scripts/macos-keychain-upgrade.py \
             --previous "$previous/cortex" --current target/release/cortex \
             --report "$RUNNER_TEMP/macos-keychain-upgrade.json"
