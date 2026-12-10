@@ -36,6 +36,8 @@ pub enum VoiceFailure {
     Model,
     Transcription,
     NoSpeech,
+    TooLong,
+    TimedOut,
     Cancelled,
 }
 
@@ -48,6 +50,8 @@ impl std::fmt::Display for VoiceFailure {
             Self::Model => "The local speech model could not be downloaded or verified.",
             Self::Transcription => "Local speech transcription failed.",
             Self::NoSpeech => "No speech was detected.",
+            Self::TooLong => "Recording exceeds the local 15-minute transcription limit. Record a shorter message.",
+            Self::TimedOut => "Local speech transcription timed out. Try a shorter recording.",
             Self::Cancelled => "Local speech transcription cancelled.",
         })
     }
@@ -498,19 +502,225 @@ pub fn transcribe(samples: &[f32], cancel: &Arc<AtomicBool>) -> Result<String, V
     transcribe_with_model(samples, &model, cancel)
 }
 
+const MAX_ASR_SAMPLES: usize = RATE as usize * 60 * 15;
+const MAX_ASR_TEXT_BYTES: usize = 256 * 1024;
+const ASR_DEADLINE: Duration = Duration::from_secs(10 * 60);
+const PCM_MAGIC: &[u8; 8] = b"CTXPCM01";
+
+struct OwnedAsr(std::process::Child);
+impl Drop for OwnedAsr {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 fn transcribe_with_model(
     samples: &[f32],
     model: &Path,
     cancel: &Arc<AtomicBool>,
 ) -> Result<String, VoiceFailure> {
-    // whisper.cpp emits model diagnostics and decoded token text through its
-    // process-wide C logging callback even when FullParams print flags are off.
-    // With whisper-rs' default no-backend features this hook suppresses those
-    // logs; transcription errors still return through the Result below.
+    let executable = std::env::current_exe().map_err(|_| VoiceFailure::Transcription)?;
+    transcribe_in_process(samples, model, cancel, &executable)
+}
+
+fn transcribe_in_process(
+    samples: &[f32],
+    model: &Path,
+    cancel: &Arc<AtomicBool>,
+    executable: &Path,
+) -> Result<String, VoiceFailure> {
+    use std::{
+        process::{Command, Stdio},
+        sync::mpsc,
+        thread,
+    };
+    cancellation_requested(cancel)?;
+    if samples.len() > MAX_ASR_SAMPLES {
+        return Err(VoiceFailure::TooLong);
+    }
+    if samples.is_empty() || samples.iter().any(|v| !v.is_finite()) {
+        return Err(VoiceFailure::Transcription);
+    }
+    let name = model
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|name| [SMALL_NAME, BASE_NAME].contains(name))
+        .ok_or(VoiceFailure::Model)?;
+    let mut child = OwnedAsr(
+        Command::new(executable)
+            .args(["__voice-worker", name])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| VoiceFailure::Transcription)?,
+    );
+    let mut input = child.0.stdin.take().ok_or(VoiceFailure::Transcription)?;
+    let output = child.0.stdout.take().ok_or(VoiceFailure::Transcription)?;
+    // Only private pipes carry PCM; Drop/cancellation closes the child and
+    // unblocks both pipe threads even during model loading or language detection.
+    let pcm = zeroize::Zeroizing::new(samples.to_vec());
+    let write_cancel = cancel.clone();
+    let writer = thread::spawn(move || {
+        let result = (|| -> io::Result<()> {
+            input.write_all(PCM_MAGIC)?;
+            input.write_all(&(pcm.len() as u64).to_le_bytes())?;
+            let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(16384));
+            for chunk in pcm.chunks(4096) {
+                if write_cancel.load(Ordering::Relaxed) {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                bytes.clear();
+                for value in chunk {
+                    bytes.extend_from_slice(&value.to_le_bytes());
+                }
+                input.write_all(&bytes)?;
+                bytes.zeroize();
+            }
+            Ok(())
+        })();
+        drop(input);
+        result
+    });
+    let (tx, rx) = mpsc::sync_channel(1);
+    let reader = thread::spawn(move || {
+        let mut bytes = zeroize::Zeroizing::new(Vec::new());
+        let result = output
+            .take((MAX_ASR_TEXT_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .ok()
+            .filter(|_| bytes.len() <= MAX_ASR_TEXT_BYTES)
+            .and_then(|_| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+        let _ = tx.send(result);
+    });
+    let started = Instant::now();
+    let result = (|| {
+        loop {
+            cancellation_requested(cancel)?;
+            if started.elapsed() > ASR_DEADLINE {
+                return Err(VoiceFailure::TimedOut);
+            }
+            match child
+                .0
+                .try_wait()
+                .map_err(|_| VoiceFailure::Transcription)?
+            {
+                None => thread::sleep(Duration::from_millis(20)),
+                Some(status) => {
+                    if !status.success() {
+                        return Err(VoiceFailure::Transcription);
+                    }
+                    let value = rx
+                        .recv_timeout(Duration::from_secs(1))
+                        .ok()
+                        .flatten()
+                        .ok_or(VoiceFailure::Transcription)?;
+                    cancellation_requested(cancel)?;
+                    if value["schema_version"] != 1 {
+                        return Err(VoiceFailure::Transcription);
+                    }
+                    return match value["status"].as_str() {
+                        Some("done") => value["text"]
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_owned)
+                            .ok_or(VoiceFailure::NoSpeech),
+                        Some("no_speech") => Err(VoiceFailure::NoSpeech),
+                        _ => Err(VoiceFailure::Transcription),
+                    };
+                }
+            }
+        }
+    })();
+    drop(child); // kill/reap our exact child before joining a blocked pipe writer
+    let written = writer.join().is_ok_and(|outcome| outcome.is_ok());
+    let _ = reader.join();
+    if result.is_ok() && !written {
+        Err(VoiceFailure::Transcription)
+    } else {
+        result
+    }
+}
+
+fn read_worker_pcm(input: &mut impl Read) -> io::Result<zeroize::Zeroizing<Vec<f32>>> {
+    let failure = || io::Error::other("Invalid local speech worker input.");
+    let mut header = [0u8; 16];
+    input.read_exact(&mut header).map_err(|_| failure())?;
+    if &header[..8] != PCM_MAGIC {
+        return Err(failure());
+    }
+    let count = usize::try_from(u64::from_le_bytes(
+        header[8..].try_into().map_err(|_| failure())?,
+    ))
+    .map_err(|_| failure())?;
+    if count == 0 || count > MAX_ASR_SAMPLES {
+        return Err(failure());
+    }
+    let mut bytes = zeroize::Zeroizing::new(vec![0u8; count.checked_mul(4).ok_or_else(failure)?]);
+    input.read_exact(&mut bytes).map_err(|_| failure())?;
+    let mut samples = zeroize::Zeroizing::new(Vec::with_capacity(count));
+    for chunk in bytes.chunks_exact(4) {
+        let value = f32::from_le_bytes(chunk.try_into().map_err(|_| failure())?);
+        if !value.is_finite() {
+            return Err(failure());
+        }
+        samples.push(value);
+    }
+    bytes.zeroize();
+    Ok(samples)
+}
+
+/// Internal local worker, separate from microphone capture and all chat/auth
+/// paths. It only reads bounded PCM, verifies an existing pinned model and
+/// writes a private result envelope. It cannot download or submit chat content.
+pub fn worker_entry(model: &str, input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
+    let parent = nix::unistd::getppid();
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_millis(100));
+            if parent.as_raw() <= 1 || nix::unistd::getppid() != parent {
+                std::process::exit(143);
+            }
+        }
+    });
+    let failure = || io::Error::other("Local speech worker input/model unavailable.");
+    let mut samples = read_worker_pcm(input)?;
+    let digest = match model {
+        SMALL_NAME => SMALL_SHA256,
+        BASE_NAME => BASE_SHA256,
+        _ => return Err(failure()),
+    };
+    let path = model_file(model).map_err(|_| failure())?;
+    if !verify_model_with_cancel(&path, digest, &AtomicBool::new(false)).map_err(|_| failure())? {
+        return Err(failure());
+    }
+    let result = decode_with_model(&samples, &path);
+    samples.zeroize();
+    let mut result = match result {
+        Ok(text) => {
+            serde_json::to_vec(&serde_json::json!({"schema_version":1,"status":"done","text":text}))
+        }
+        Err(VoiceFailure::NoSpeech) => {
+            serde_json::to_vec(&serde_json::json!({"schema_version":1,"status":"no_speech"}))
+        }
+        Err(_) => serde_json::to_vec(&serde_json::json!({"schema_version":1,"status":"failed"})),
+    }
+    .map_err(|_| failure())?;
+    let written = output.write_all(&result);
+    result.zeroize();
+    written
+}
+
+fn decode_with_model(samples: &[f32], model: &Path) -> Result<String, VoiceFailure> {
+    // Upstream's ordinary full API: cancellation is enforced by the owned
+    // process boundary, including native stages that have no abort callback.
     whisper_rs::install_logging_hooks();
-    let path = model.to_str().ok_or(VoiceFailure::Model)?;
-    let context = WhisperContext::new_with_params(path, WhisperContextParameters::default())
-        .map_err(|_| VoiceFailure::Transcription)?;
+    let context = WhisperContext::new_with_params(
+        model.to_str().ok_or(VoiceFailure::Model)?,
+        WhisperContextParameters::default(),
+    )
+    .map_err(|_| VoiceFailure::Transcription)?;
     let mut state = context
         .create_state()
         .map_err(|_| VoiceFailure::Transcription)?;
@@ -518,27 +728,16 @@ fn transcribe_with_model(
     params.set_n_threads(
         std::thread::available_parallelism()
             .map_or(1, usize::from)
-            .min(4) as i32,
+            .min(2) as i32,
     );
     params.set_language(Some("auto"));
     params.set_print_progress(false);
     params.set_print_realtime(false);
     params.set_print_special(false);
     params.set_print_timestamps(false);
-    let cancel_for_abort = Arc::clone(cancel);
-    params.set_abort_callback_safe(move || cancel_for_abort.load(Ordering::Relaxed));
-    if let Err(error) = state.full(params, samples) {
-        #[cfg(test)]
-        eprintln!("ASR full error kind: {error:?}");
-        #[cfg(not(test))]
-        let _ = error;
-        return if cancel.load(Ordering::Relaxed) {
-            Err(VoiceFailure::Cancelled)
-        } else {
-            Err(VoiceFailure::Transcription)
-        };
-    }
-    cancellation_requested(cancel)?;
+    state
+        .full(params, samples)
+        .map_err(|_| VoiceFailure::Transcription)?;
     let mut text = String::new();
     for segment in state.as_iter() {
         if let Ok(part) = segment.to_str_lossy() {
@@ -1069,17 +1268,129 @@ mod private_cpal_acceptance {
             b"{\"stage\":\"stopped to PCM; submitting existing local Whisper\"}",
         )
         .unwrap();
-        let result = transcribe_with_model(
+        let result = transcribe_in_process(
             &samples,
             Path::new(&std::env::var("CORTEX_VOICE_QA_MODEL").unwrap()),
             &Arc::new(AtomicBool::new(false)),
+            Path::new(&std::env::var("CORTEX_VOICE_QA_BINARY").unwrap()),
         );
         let transcription = match result {
             Ok(_) => "completed",
             Err(VoiceFailure::NoSpeech) => "no speech",
             Err(error) => panic!("transcription failed: {error}"),
         };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let timed = cancel.clone();
+        let timer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            timed.store(true, Ordering::Relaxed);
+        });
+        let cancel_started = Instant::now();
+        let cancelled = transcribe_in_process(
+            &samples,
+            Path::new(&std::env::var("CORTEX_VOICE_QA_MODEL").unwrap()),
+            &cancel,
+            Path::new(&std::env::var("CORTEX_VOICE_QA_BINARY").unwrap()),
+        );
+        timer.join().unwrap();
+        assert_eq!(cancelled, Err(VoiceFailure::Cancelled));
+        assert!(
+            cancel_started.elapsed() < Duration::from_secs(8),
+            "cancellation must finish promptly"
+        );
         clear_audio_samples(&mut samples);
-        fs::write(report,serde_json::to_vec_pretty(&serde_json::json!({"capture":"ordinary CPAL with isolated virtual source; synthetic tone only","quiet_before":quiet_before,"real_pcm_signal_detected":signal,"quiet_after":quiet_after,"peak":peak,"rms":rms,"cancel_stopped_capture_and_zeroized":true,"stop_produced_16khz_samples":second_count,"actual_whisper_submission":transcription,"raw_audio_logged":false,"native_mac_hardware_tested":false})).unwrap()).unwrap();
+        fs::write(report,serde_json::to_vec_pretty(&serde_json::json!({"capture":"ordinary CPAL with isolated virtual source; synthetic speech only","quiet_before":quiet_before,"real_pcm_signal_detected":signal,"quiet_after":quiet_after,"peak":peak,"rms":rms,"cancel_stopped_capture_and_zeroized":true,"stop_produced_16khz_samples":second_count,"actual_whisper_submission":transcription,"same_pcm_timed_cancellation":true,"owned_asr_process_reaped":true,"raw_audio_logged":false,"native_mac_hardware_tested":false})).unwrap()).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod process_boundary_tests {
+    use super::*;
+    #[test]
+    fn binary_pcm_protocol_rejects_closed_truncated_nonfinite_and_oversized_input() {
+        for input in [
+            vec![],
+            b"wrong input".to_vec(),
+            [
+                PCM_MAGIC.as_slice(),
+                &((MAX_ASR_SAMPLES + 1) as u64).to_le_bytes(),
+            ]
+            .concat(),
+            [
+                PCM_MAGIC.as_slice(),
+                &1u64.to_le_bytes(),
+                &f32::NAN.to_le_bytes(),
+            ]
+            .concat(),
+        ] {
+            assert!(read_worker_pcm(&mut input.as_slice()).is_err());
+        }
+        let frame = [
+            PCM_MAGIC.as_slice(),
+            &2u64.to_le_bytes(),
+            &0.1f32.to_le_bytes(),
+            &(-0.2f32).to_le_bytes(),
+        ]
+        .concat();
+        assert_eq!(
+            read_worker_pcm(&mut frame.as_slice()).unwrap().as_slice(),
+            &[0.1, -0.2]
+        );
+    }
+    #[test]
+    fn failed_spawn_and_cancelled_pipe_write_do_not_leave_a_worker_or_partial_text() {
+        use std::os::unix::fs::PermissionsExt;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let model = Path::new(SMALL_NAME);
+        assert_eq!(
+            transcribe_in_process(
+                &[0.1; 160],
+                model,
+                &cancel,
+                Path::new("/nonexistent/cortex-asr-worker")
+            ),
+            Err(VoiceFailure::Transcription)
+        );
+        let root = std::env::temp_dir().join(format!(
+            "cortex-asr-process-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let worker = root.join("worker");
+        let pid_path = root.join("pid");
+        fs::write(
+            &worker,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"$$\" > '{}'\nexec sleep 10\n",
+                pid_path.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+        let trigger = cancel.clone();
+        let timer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            trigger.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        assert_eq!(
+            transcribe_in_process(&vec![0.1; 16000 * 5], model, &cancel, &worker),
+            Err(VoiceFailure::Cancelled)
+        );
+        timer.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let pid = fs::read_to_string(&pid_path)
+            .unwrap()
+            .parse::<i32>()
+            .unwrap();
+        assert_eq!(
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
+            Err(nix::errno::Errno::ESRCH)
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 }

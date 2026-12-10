@@ -13,6 +13,8 @@ pub enum Command {
     Logout,
     Provider(ProviderCommand),
     RemoveVoiceModel,
+    /// Private pipe worker used only for local speech decoding.
+    VoiceWorker(String),
     InspectDirectory(String),
     Chat(ChatOptions),
 }
@@ -54,6 +56,19 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, ParseE
         .into_iter()
         .map(|s| s.into_string().map_err(|_| ParseError))
         .collect::<Result<_, _>>()?;
+    if values
+        .first()
+        .is_some_and(|value| value == "__voice-worker")
+    {
+        return match values.as_slice() {
+            [_, model]
+                if ["ggml-small-q5_1.bin", "ggml-base-q5_1.bin"].contains(&model.as_str()) =>
+            {
+                Ok(Command::VoiceWorker(model.clone()))
+            }
+            _ => Err(ParseError),
+        };
+    }
     if values
         .first()
         .is_some_and(|value| value == "inspect-directory")

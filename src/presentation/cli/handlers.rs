@@ -6,6 +6,19 @@ use super::{commands::Command, formatters};
 
 pub fn execute(command: Command, output: &mut impl Write) -> io::Result<()> {
     match command {
+        Command::VoiceWorker(model) => {
+            #[cfg(not(target_os = "android"))]
+            {
+                crate::dal::local::voice::worker_entry(&model, &mut io::stdin().lock(), output)
+            }
+            #[cfg(target_os = "android")]
+            {
+                let _ = model;
+                Err(io::Error::other(
+                    "Local voice transcription is unavailable in Termux.",
+                ))
+            }
+        }
         Command::InspectDirectory(path) => {
             let report =
                 crate::domain::services::directory_inspection::inspect(std::path::Path::new(&path))
