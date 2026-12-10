@@ -124,6 +124,57 @@ fn prepare_action_at(request: &ToolRequest, root: &Path) -> Result<ActionPreimag
     }
 }
 
+fn applied_change_result(path: &str, before: &str, after: &str) -> String {
+    let old = before.split_inclusive('\n').collect::<Vec<_>>();
+    let new = after.split_inclusive('\n').collect::<Vec<_>>();
+    let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let suffix = old[prefix..]
+        .iter()
+        .rev()
+        .zip(new[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let removed = &old[prefix..old.len() - suffix];
+    let added = &new[prefix..new.len() - suffix];
+    let old_start = if removed.is_empty() {
+        prefix
+    } else {
+        prefix + 1
+    };
+    let new_start = if added.is_empty() { prefix } else { prefix + 1 };
+    let path = path.escape_debug().to_string();
+    let mut result = format!(
+        "File change applied.\nUpdated {path} +{} -{}\n@@ -{old_start},{} +{new_start},{} @@\n",
+        added.len(),
+        removed.len(),
+        removed.len(),
+        added.len()
+    );
+    for (marker, lines) in [('-', removed), ('+', added)] {
+        for line in lines {
+            result.push(marker);
+            result.push(' ');
+            result.push_str(line.strip_suffix('\n').unwrap_or(line));
+            result.push('\n');
+            if !line.ends_with('\n') {
+                result.push_str("\\ No newline at end of file\n");
+            }
+        }
+    }
+    if result.len() > MAX_TOOL_RESULT_BYTES {
+        let mut keep = MAX_TOOL_RESULT_BYTES.saturating_sub(160);
+        while !result.is_char_boundary(keep) {
+            keep -= 1;
+        }
+        let omitted = result.len() - keep;
+        result.truncate(keep);
+        result.push_str(&format!(
+            "\n… Diff preview omitted {omitted} bytes; the exact replacement was applied.\n"
+        ));
+    }
+    result
+}
+
 pub fn execute_approved_action(
     request: &ToolRequest,
     preimage: &ActionPreimage,
@@ -217,13 +268,16 @@ fn execute_approved_action_at_deadline(
             if Instant::now() >= deadline {
                 return Err(ToolError::ActionTimedOut);
             }
+            // Bound the diff before writing so presentation cannot turn an
+            // applied change into a result-size failure.
+            let result = applied_change_result(&args.path, &content, &changed);
             file.seek(SeekFrom::Start(0))
                 .map_err(|_| ToolError::ActionOutcomeUnknown)?;
             file.set_len(0)
                 .map_err(|_| ToolError::ActionOutcomeUnknown)?;
             file.write_all(changed.as_bytes())
                 .map_err(|_| ToolError::ActionOutcomeUnknown)?;
-            Ok("File change applied.".into())
+            Ok(result)
         }
         (ToolName::RunCommand, ActionPreimage::Command { cwd }) => {
             let args: CommandActionArgs = serde_json::from_value(request.arguments.clone())
@@ -887,8 +941,9 @@ fn grep(root: &Path, args: &GrepArgs) -> Result<String, ToolError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ActionPreimage, ToolError, execute_approved_action_at, execute_approved_action_at_deadline,
-        execute_readonly_at, prepare_action_at,
+        ActionPreimage, MAX_TOOL_RESULT_BYTES, ToolError, applied_change_result,
+        execute_approved_action_at, execute_approved_action_at_deadline, execute_readonly_at,
+        prepare_action_at,
     };
     use crate::domain::models::tools::ToolRequest;
     use serde_json::json;
@@ -1079,6 +1134,57 @@ mod tests {
             let result = execute_readonly_at(&request, &root).unwrap().unwrap();
             assert_eq!(result.lines().count(), 1);
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn change_diff_uses_actual_lines_handles_newlines_and_bounds_long_lines() {
+        let changed = applied_change_result("sample", "prefix old suffix\n", "prefix new suffix\n");
+        assert!(changed.contains("- prefix old suffix\n+ prefix new suffix"));
+        assert!(changed.contains("Updated sample +1 -1"));
+        let inserted = applied_change_result("sample", "a\nb\n", "a\nx\nb\n");
+        assert!(inserted.contains("Updated sample +1 -0"));
+        assert!(inserted.contains("+ x\n"));
+        let removed = applied_change_result("sample", "a\nx\nb\n", "a\nb\n");
+        assert!(removed.contains("Updated sample +0 -1"));
+        let newline = applied_change_result("sample", "same", "same\n");
+        assert!(newline.contains("- same\n\\ No newline at end of file\n+ same\n"));
+        let large =
+            applied_change_result("sample", &"a".repeat(1024 * 1024), &"b".repeat(1024 * 1024));
+        assert!(large.len() <= MAX_TOOL_RESULT_BYTES);
+        assert!(large.starts_with("File change applied."));
+        assert!(large.contains("Diff preview omitted"));
+    }
+
+    #[test]
+    fn actual_edit_returns_bounded_diff_and_literal_argv_does_not_expand_shell_syntax() {
+        let root = std::env::temp_dir().join(format!(
+            "cortex-actual-diff-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("fixture.txt"), "heading\nbefore\nending\n").unwrap();
+        let request = ToolRequest::from_event(&json!({"call_id":"30000000-0000-4000-8000-000000000003", "name":"replace_file_content", "arguments":{"path":"fixture.txt","find":"before", "replace":"after\nsecond"}})).unwrap();
+        let preimage = prepare_action_at(&request, &root).unwrap();
+        let result =
+            execute_approved_action_at(&request, &preimage, &AtomicBool::new(false), &root)
+                .unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("fixture.txt")).unwrap(),
+            "heading\nafter\nsecond\nending\n"
+        );
+        assert!(result.contains("Updated fixture.txt +2 -1"));
+        assert!(result.contains("@@ -2,1 +2,2 @@\n- before\n+ after\n+ second"));
+        let literal = ToolRequest::from_event(&json!({"call_id":"30000000-0000-4000-8000-000000000003", "name":"run_command", "arguments":{"cwd":".","argv":["printf","%s", "*.txt ; touch unapproved-marker"]}})).unwrap();
+        let preimage = prepare_action_at(&literal, &root).unwrap();
+        let result =
+            execute_approved_action_at(&literal, &preimage, &AtomicBool::new(false), &root)
+                .unwrap();
+        assert!(result.contains("*.txt ; touch unapproved-marker"));
+        assert!(!root.join("unapproved-marker").exists());
         fs::remove_dir_all(root).unwrap();
     }
 

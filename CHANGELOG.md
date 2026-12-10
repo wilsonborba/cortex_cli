@@ -1,3 +1,7 @@
+## 0.9.4
+
+- Applied file replacements return a real change summary and diff from the verified preimage, including added/removed full-line counts and explicit final-newline markers. Oversize diffs include an explicit bounded-preview omission notice without changing local completion status. The conversation preview and Ctrl+O display line numbers and +/- colors. Unapproved shell operators and globs remain literal argv.
+
 ## 0.9.3
 
 - Show completed command/file actions, observed exit status, duration and an output preview in the conversation; Ctrl+O retains full output and diffs. Pipeline diagnostics stay in /logs. Model availability updates one live status rather than repeating history rows.
