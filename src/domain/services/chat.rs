@@ -765,6 +765,7 @@ impl ChatState {
                     "file.transcribe" => Some("Transcribing audio"),
                     "memory.search" => Some("Searching memory"),
                     "memory.found" | "chunks.selected" => Some("Loading context"),
+                    "history.compacting" => Some("Summarizing earlier conversation"),
                     _ => self.task,
                 };
                 let detail = event
