@@ -1578,6 +1578,7 @@ fn draw_resume_menu(
     out: &mut impl Write,
     list: &[&crate::domain::models::chat::ChatSummary],
     selected: usize,
+    query: &str,
     drawn_lines: &mut usize,
 ) -> io::Result<()> {
     if *drawn_lines > 0 {
@@ -1593,6 +1594,12 @@ fn draw_resume_menu(
         out,
         "\rSaved conversations ({} shown) - Up/Down, Enter select, Esc cancel:\r\n",
         list.len()
+    )?;
+    count += 1;
+    write!(
+        out,
+        "\rSearch title / ID, or type a number: {}\r\n",
+        clean(query)
     )?;
     count += 1;
     let mark0 = if selected == 0 { ">" } else { " " };
@@ -1617,6 +1624,44 @@ fn draw_resume_menu(
     out.flush()?;
     *drawn_lines = count;
     Ok(())
+}
+
+fn resume_matches<'a>(
+    chats: &'a [crate::domain::models::chat::ChatSummary],
+    query: &str,
+) -> Vec<&'a crate::domain::models::chat::ChatSummary> {
+    let query = query.trim().to_lowercase();
+    let numeric = query.bytes().all(|byte| byte.is_ascii_digit());
+    chats
+        .iter()
+        .filter(|chat| {
+            numeric
+                || chat.title.to_lowercase().contains(&query)
+                || chat.session_id.to_lowercase().contains(&query)
+        })
+        .take(12)
+        .collect()
+}
+
+fn resume_number(query: &str, count: usize) -> Option<usize> {
+    query
+        .parse::<usize>()
+        .ok()
+        .filter(|number| *number <= count)
+}
+
+fn resume_query_selection(
+    chats: &[crate::domain::models::chat::ChatSummary],
+    query: &str,
+) -> usize {
+    let list = resume_matches(chats, query);
+    if query.is_empty() {
+        0
+    } else if query.bytes().all(|byte| byte.is_ascii_digit()) {
+        resume_number(query, list.len()).unwrap_or(0)
+    } else {
+        usize::from(!list.is_empty())
+    }
 }
 
 fn pick_resume_interactive(
@@ -1646,11 +1691,14 @@ fn pick_resume_interactive(
     }
 
     let mut selected = 0usize;
-    let total = list.len() + 1;
+    let mut query = String::new();
     let mut drawn = 0usize;
     writeln!(out)?;
-    draw_resume_menu(out, &list, selected, &mut drawn)?;
     loop {
+        let list = resume_matches(chats, &query);
+        let total = list.len() + 1;
+        selected = selected.min(total - 1);
+        draw_resume_menu(out, &list, selected, &query, &mut drawn)?;
         let Event::Key(key) = crossterm::event::read()? else {
             continue;
         };
@@ -1658,15 +1706,19 @@ fn pick_resume_interactive(
             continue;
         }
         match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                selected = selected.checked_sub(1).unwrap_or(total - 1);
-                draw_resume_menu(out, &list, selected, &mut drawn)?;
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                selected = (selected + 1) % total;
-                draw_resume_menu(out, &list, selected, &mut drawn)?;
-            }
+            KeyCode::Up => selected = selected.checked_sub(1).unwrap_or(total - 1),
+            KeyCode::Down => selected = (selected + 1) % total,
             KeyCode::Enter => {
+                if !query.is_empty() && query.bytes().all(|byte| byte.is_ascii_digit()) {
+                    let Some(number) = resume_number(&query, list.len()) else {
+                        continue;
+                    };
+                    selected = number;
+                }
+                // An unmatched title must never silently start a new conversation.
+                if selected == 0 && !query.is_empty() && query != "0" {
+                    continue;
+                }
                 writeln!(out)?;
                 return if selected == 0 {
                     Ok(Some(None))
@@ -1674,15 +1726,23 @@ fn pick_resume_interactive(
                     Ok(Some(Some(list[selected - 1].session_id.clone())))
                 };
             }
-            KeyCode::Esc | KeyCode::Char('q') => {
+            KeyCode::Esc => {
                 writeln!(out, "\r\nResume canceled.\r")?;
                 return Ok(None);
             }
-            KeyCode::Char(c) if c.is_ascii_digit() => {
-                let n = c.to_digit(10).unwrap_or(0) as usize;
-                if n < total {
-                    selected = n;
-                    draw_resume_menu(out, &list, selected, &mut drawn)?;
+            KeyCode::Backspace => {
+                query.pop();
+                selected = resume_query_selection(chats, &query);
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && !c.is_control() =>
+            {
+                if query.len() < 256 {
+                    query.push(c);
+                    selected = resume_query_selection(chats, &query);
                 }
             }
             _ => {}
@@ -7102,6 +7162,30 @@ mod tests {
         surface.stats(&mut out, &lines).unwrap();
         let _ = crossterm::event::read().unwrap();
         drop(guard);
+    }
+
+    #[test]
+    fn resume_picker_accepts_two_digit_selection_and_searches_beyond_first_page() {
+        let chats = (1..=30)
+            .map(|index| ChatSummary {
+                session_id: format!("10000000-0000-4000-8000-{index:012}"),
+                app_id: "cortex".into(),
+                chat_origin: "cli".into(),
+                title: format!("Project {index}"),
+                updated_at: "2026-12-10T00:00:00Z".into(),
+                model_id: None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(resume_query_selection(&chats, "1"), 1);
+        assert_eq!(resume_query_selection(&chats, "12"), 12);
+        assert_eq!(resume_number("13", 12), None);
+        assert_eq!(resume_number("0", 12), Some(0));
+        let found = resume_matches(&chats, "PROJECT 30");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].session_id, chats[29].session_id);
+        assert_eq!(resume_query_selection(&chats, "PROJECT 30"), 1);
+        assert!(resume_matches(&chats, "unmatched").is_empty());
+        assert_eq!(resume_query_selection(&chats, ""), 0);
     }
 
     #[test]
