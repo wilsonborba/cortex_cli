@@ -1155,6 +1155,28 @@ impl ChatApi for CortexClient {
         CortexClient::telemetry_data(self, route)
     }
 
+    fn validate_provider_key(&self, key: &str) -> Result<(), ChatFailure> {
+        let mut value = reqwest::header::HeaderValue::from_str(key)
+            .map_err(|_| ChatFailure::ProviderKeyUnavailable)?;
+        value.set_sensitive(true);
+        let response = self
+            .authenticated(
+                self.client
+                    .post(format!("{}/providers/openrouter/validate", self.base))
+                    .header("x-cortex-provider-key", value)
+                    .timeout(Duration::from_secs(12)),
+                true,
+            )
+            .send()
+            .map_err(|_| ChatFailure::Connection)?;
+        let body = Self::json(Self::checked(response)?)?;
+        if body["data"]["verified"] == true && body["data"]["model_started"] == false {
+            Ok(())
+        } else {
+            Err(ChatFailure::InvalidResponse)
+        }
+    }
+
     fn account_settings(&self) -> Result<Value, ChatFailure> {
         self.get("/me/settings")
     }

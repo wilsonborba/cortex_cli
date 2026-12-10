@@ -16,6 +16,7 @@ pub enum SlashCommand {
     Attach(String),
     Stats(StatsGroup),
     Models,
+    Connect(bool),
     SelectModel(String),
     WebStatus,
     SetWeb {
@@ -51,6 +52,16 @@ pub struct CommandSuggestion {
 }
 
 pub const COMMANDS: &[CommandSuggestion] = &[
+    CommandSuggestion {
+        command: "/connect",
+        description: "connect a model provider with a hidden device key and choose a model",
+        remote_safe: false,
+    },
+    CommandSuggestion {
+        command: "/connect openrouter",
+        description: "connect OpenRouter with a hidden device key",
+        remote_safe: false,
+    },
     CommandSuggestion {
         command: "/attach",
         description: "attach a local image, document, audio or video file by path to the next prompt",
@@ -255,6 +266,8 @@ pub fn parse(input: &str) -> Result<Option<SlashCommand>, ParseError> {
         "/stats runs" => SlashCommand::Stats(StatsGroup::Runs),
         "/stats timing" => SlashCommand::Stats(StatsGroup::Timing),
         "/model" => SlashCommand::Models,
+        "/connect" => SlashCommand::Connect(false),
+        "/connect openrouter" => SlashCommand::Connect(true),
         "/web" => SlashCommand::WebStatus,
         "/web on" => SlashCommand::SetWeb {
             enabled: true,
@@ -375,6 +388,7 @@ pub fn valid_token(input: &str) -> Option<&'static str> {
             "/stats" => "/stats",
             "/resume" => "/resume",
             "/model" => "/model",
+            "/connect" => "/connect",
             "/web" => "/web",
             "/memory" => "/memory",
             "/effort" => "/effort",
@@ -711,5 +725,25 @@ mod tests {
             enter_intent("/help\npasted prompt", &[], 0),
             InputIntent::Prompt
         );
+    }
+}
+
+#[cfg(test)]
+mod connect_tests {
+    use super::*;
+    #[test]
+    fn connect_is_discoverable_local_only_and_accepts_no_key_argument() {
+        assert_eq!(
+            parse("/connect").unwrap(),
+            Some(SlashCommand::Connect(false))
+        );
+        assert_eq!(
+            parse("/connect openrouter").unwrap(),
+            Some(SlashCommand::Connect(true))
+        );
+        assert!(parse("/connect openrouter sk-or-synthetic-secret").is_err());
+        assert!(suggestions("/").iter().any(|x| x.command == "/connect"));
+        assert!(!remote_safe("/connect"));
+        assert!(!remote_safe("/connect openrouter"));
     }
 }
