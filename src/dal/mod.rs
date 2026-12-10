@@ -4,6 +4,7 @@
 //! Keyring and local persistence adapters belong in `local`.
 
 pub mod local {
+    pub mod command_safety;
     #[cfg(not(target_os = "android"))]
     pub mod provider_key;
     #[cfg(target_os = "android")]
