@@ -813,7 +813,10 @@ fn action_task_description(
                 .cloned()
                 .unwrap_or_default();
             let argv = serde_json::to_string(&argv).unwrap_or_else(|_| "[]".into());
-            ("Run".into(), format!("{argv} · {cwd}"))
+            (
+                "Run".into(),
+                crate::core::terminal_text::tool_display(&format!("{argv} · {cwd}")),
+            )
         }
         ToolName::ReplaceFileContent => (
             "Change".into(),
@@ -918,7 +921,7 @@ impl WorkLog {
 
     fn snapshot(&mut self, state: &ChatState) {
         for entry in &state.activity {
-            self.push(&activity_summary(entry));
+            self.add(&activity_summary(entry), activity_is_diagnostic(entry));
         }
         for notice in &state.notices {
             self.push(&format!("  ! Notice {notice}"));
@@ -956,6 +959,20 @@ impl WorkLog {
         }
         page.into_iter().collect()
     }
+}
+
+fn activity_is_diagnostic(text: &str) -> bool {
+    ![
+        "(file.read.page)",
+        "(file.ocr.page)",
+        "(file.transcribe)",
+        "(web.search)",
+        "(web.page.read)",
+        "(grep.search)",
+        "(context.reduced)",
+    ]
+    .iter()
+    .any(|step| text.contains(step))
 }
 
 fn activity_summary(text: &str) -> String {
@@ -1454,6 +1471,7 @@ pub struct Surface {
     diagnostics: bool,
     title: String,
     directory: String,
+    runtime_metadata: Option<String>,
     link: Option<bool>,
     awaiting_approval: bool,
     approval_choice: super::choice::ChoicePrompt,
@@ -1486,6 +1504,7 @@ impl Surface {
             directory: std::env::current_dir()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
+            runtime_metadata: None,
             link: None,
             awaiting_approval: false,
             approval_choice: super::choice::ChoicePrompt::approval(),
@@ -1779,7 +1798,15 @@ impl Surface {
         match event {
             "stage" | "step" | "sources" | "memories" | "tool_context_accepted" => {
                 if let Some(line) = state.activity.last() {
-                    self.work.push(&activity_summary(line));
+                    // Pipeline phases are diagnostics; the live status already
+                    // represents model availability without repeating history rows.
+                    if !line.contains("(model.ready)")
+                        && !line.contains("(model.load)")
+                        && !line.contains("(queue.wait)")
+                    {
+                        self.work
+                            .add(&activity_summary(line), activity_is_diagnostic(line));
+                    }
                 }
             }
             "notice" => {
@@ -1809,6 +1836,19 @@ impl Surface {
         self.work.add(text, true);
     }
 
+    pub fn set_runtime_metadata(&mut self, model: &str, effort: &str, context: Option<(u64, u64)>) {
+        let context = context
+            .map(|(used, limit)| format!(" · Context ~{used}/{limit}"))
+            .unwrap_or_default();
+        self.runtime_metadata = Some(format!(
+            "{} · {}{} · {}",
+            clean(model),
+            clean(effort),
+            context,
+            clean(&self.directory)
+        ));
+    }
+
     fn footer(&self) -> (String, String, String) {
         let width = self.columns.saturating_sub(1);
         let compact = width < 38;
@@ -1822,7 +1862,9 @@ impl Surface {
         };
         let status = clipped(status, width);
         let left_width = width.saturating_sub(status.width() + 1);
-        let title = if self.title.is_empty() {
+        let title = if let Some(metadata) = self.runtime_metadata.as_deref() {
+            metadata
+        } else if self.title.is_empty() {
             "New conversation"
         } else {
             &self.title
@@ -1867,8 +1909,10 @@ impl Surface {
         verb: &str,
         target: &str,
     ) -> io::Result<()> {
-        let label = format!("  • {verb} {}", visible_literal(target));
-        self.work.push(&label);
+        let label = format!(
+            "  • {verb} {}",
+            visible_literal(&crate::core::terminal_text::tool_display(target))
+        );
         // A synchronous local read may finish before the next event-loop paint.
         self.clear(out)?;
         let row = clipped(&label, self.columns.saturating_sub(1));
@@ -1885,8 +1929,42 @@ impl Surface {
         out: &mut impl Write,
         entry: &crate::domain::services::chat::OperationTranscriptEntry,
     ) -> io::Result<()> {
+        let entry = crate::domain::services::chat::OperationTranscriptEntry {
+            target: crate::core::terminal_text::tool_display(&entry.target),
+            output: crate::core::terminal_text::tool_display(&entry.output),
+            ..entry.clone()
+        };
+        let entry = &entry;
         self.work.result(entry);
-        self.clear(out)
+        self.flush_responses(out)?;
+        self.clear(out)?;
+        self.raw_text(
+            out,
+            &format!(
+                "\n{}\n    └ {}\n",
+                operation_header(entry),
+                operation_outcome(entry)
+            ),
+        )?;
+        let preview = entry.output.lines().take(3).collect::<Vec<_>>();
+        for line in &preview {
+            self.raw_text(
+                out,
+                &format!(
+                    "      {}\n",
+                    clipped(&clean(line), self.columns.saturating_sub(8))
+                ),
+            )?;
+        }
+        let remaining = entry.output.lines().count().saturating_sub(preview.len());
+        if remaining > 0 {
+            self.raw_text(
+                out,
+                &format!("      … +{remaining} lines · Ctrl+O to expand\n"),
+            )?;
+        }
+        self.has_transcript_block = true;
+        Ok(())
     }
 
     pub fn scroll_details(&mut self, pages: isize) {
@@ -2336,7 +2414,7 @@ impl Surface {
         suggestions: &[&CommandSuggestion],
         selected_suggestion: usize,
         command_token: Option<&str>,
-        thinking_visible: bool,
+        _thinking_visible: bool,
     ) -> io::Result<()> {
         if self.stats_open() && editor.is_some() && elapsed.is_none() {
             return self.paint_stats(out);
@@ -2351,16 +2429,6 @@ impl Surface {
             for line in &mut lines {
                 *line = clipped(line, self.columns.saturating_sub(1));
             }
-        } else if thinking_visible && !state.thinking.is_empty() {
-            let tail: Vec<_> = state.thinking.graphemes(true).rev().take(180).collect();
-            let text = tail.into_iter().rev().collect::<String>();
-            lines.push(format!(
-                "  ◦ Thinking  {}",
-                clipped(
-                    &clean(&text).replace(['\n', '\r'], " "),
-                    self.columns.saturating_sub(16)
-                )
-            ));
         }
         let suggestion_limit = if self.height < 8 {
             0
@@ -2503,7 +2571,7 @@ impl Surface {
         let (footer_left, footer_status, footer_path) = self.footer();
         let status_row = lines.len();
         lines.push(format!("{footer_left}{footer_status}"));
-        if self.height >= 8 {
+        if self.height >= 8 && self.runtime_metadata.is_none() {
             lines.push(footer_path);
         }
         let cursor_logical_row = cursor.map(|(_, row)| usize::from(row));
@@ -3325,7 +3393,7 @@ mod editor_tests {
     }
 
     #[test]
-    fn operation_start_tracks_wrapped_target_and_result_has_no_duplicate_header() {
+    fn operation_start_is_transient_and_result_is_committed_once() {
         let mut surface = Surface::new(24, 8, false);
         let mut output = Vec::new();
         let target = "workspace/path/with/a/long/filename.rs";
@@ -3357,8 +3425,9 @@ mod editor_tests {
             )
             .unwrap();
         let output = String::from_utf8(output).unwrap();
-        assert_eq!(output.matches("• Read").count(), 1);
-        assert!(!output.contains("└ 2 lines"));
+        // The raw stream contains the cleared live indicator and committed result.
+        assert_eq!(output.matches("• Read").count(), 2);
+        assert!(output.contains("└ 2 lines"));
         let work = surface.work.page(0, 20, 80, false).join("\n");
         assert!(work.contains(target));
         assert_eq!(work.matches("└ 2 lines").count(), 1);
@@ -3641,13 +3710,84 @@ mod editor_tests {
         let compact = activity_lines(&state, false, Some(Duration::from_secs(1)), 24);
         assert_eq!(compact.len(), 1);
         let expanded = activity_lines(&state, true, Some(Duration::from_secs(1)), 24).join("\n");
-        for text in ["Read src/main.rs", "1: actual line", "Accepted"] {
+        for text in ["Read src/main.rs", "1: actual line"] {
             assert!(expanded.contains(text));
         }
     }
 
     #[test]
-    fn model_thinking_uses_a_separate_muted_panel_and_can_be_hidden() {
+    fn completed_tool_output_is_committed_with_expandable_preview() {
+        let mut surface = Surface::new(80, 24, false);
+        let entry = crate::domain::services::chat::OperationTranscriptEntry {
+            kind: "Command".into(),
+            target: "ls /tmp · cwd /tmp".into(),
+            status: "exit code 0".into(),
+            elapsed_ms: 125,
+            output: "exit code: 0\nstdout:\nfixture.txt\nsecond.txt\nstderr:\n".into(),
+        };
+        let mut output = Vec::new();
+        surface.operation_result(&mut output, &entry).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("ls /tmp"));
+        assert!(output.contains("exit 0"));
+        assert!(output.contains("fixture.txt"));
+        assert!(output.contains("Ctrl+O to expand"));
+        assert!(
+            surface
+                .work
+                .page(0, 20, 80, false)
+                .join("\n")
+                .contains("second.txt")
+        );
+        let state = ChatState {
+            activity: vec!["answer: started".into()],
+            ..Default::default()
+        };
+        surface.record_event(&state, "stage");
+        assert!(
+            !surface
+                .work
+                .page(0, 20, 80, false)
+                .join("\n")
+                .contains("answer: started")
+        );
+        assert!(
+            surface
+                .work
+                .page(0, 20, 80, true)
+                .join("\n")
+                .contains("answer: started")
+        );
+    }
+
+    #[test]
+    fn tool_credentials_are_masked_in_default_preview_error_summary_and_work_details() {
+        let mut surface = Surface::new(100, 24, false);
+        let entry = crate::domain::services::chat::OperationTranscriptEntry {
+            kind: "Command".into(), target: "curl -H Authorization: Bearer fixture-target-secret".into(),
+            status: "exit code 1".into(), elapsed_ms: 5,
+            output: "exit code: 1\nstdout:\nAuthorization: Bearer fixture-bearer-secret\nAPI_KEY=fixture-api-secret\nstderr:\nfailed password=fixture-error-secret".into(),
+        };
+        let mut output = Vec::new();
+        surface.operation_result(&mut output, &entry).unwrap();
+        let visible = String::from_utf8(output).unwrap();
+        let history = surface.work.page(0, 40, 100, true).join("\n");
+        for secret in [
+            "fixture-target-secret",
+            "fixture-bearer-secret",
+            "fixture-api-secret",
+            "fixture-error-secret",
+        ] {
+            assert!(!visible.contains(secret));
+            assert!(!history.contains(secret));
+        }
+        assert!(visible.contains("[redacted]"));
+        assert!(history.contains("exit code: 1"));
+        assert!(entry.output.contains("fixture-bearer-secret"));
+    }
+
+    #[test]
+    fn private_provider_thinking_is_never_rendered_as_public_activity() {
         let state = ChatState {
             answer: "final answer".into(),
             thinking: "actual server reasoning delta".into(),
@@ -3671,7 +3811,7 @@ mod editor_tests {
                 .unwrap();
             String::from_utf8(output).unwrap()
         };
-        assert!(paint(true, true).contains("actual server reasoning delta"));
+        assert!(!paint(true, true).contains("actual server reasoning delta"));
         assert!(!paint(true, false).contains("actual server reasoning delta"));
         assert!(!paint(false, true).contains("actual server reasoning delta"));
 
@@ -3756,7 +3896,7 @@ mod editor_tests {
         assert!(!collapsed.contains("Notice 1201 · Context was shortened"));
         assert!(!collapsed.contains("provider.reasoning"));
         let expanded = activity_lines(&state, true, None, 24).join("\n");
-        assert!(expanded.contains("provider.reasoning"));
+        assert!(!expanded.contains("provider.reasoning"));
         assert!(expanded.contains("Notice 1201 · Context was shortened"));
     }
 

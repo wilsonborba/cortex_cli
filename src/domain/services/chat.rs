@@ -495,6 +495,8 @@ pub struct ChatState {
     pub stage: String,
     pub task: Option<&'static str>,
     pub expected_ms: Option<u64>,
+    /// Server estimates for the actual assembled context, never a local guess.
+    pub context_usage: Option<(u64, u64)>,
     pub complete: bool,
     pub total_ms: Option<u64>,
     pub tool_request: Option<ToolRequest>,
@@ -738,6 +740,12 @@ impl ChatState {
                 let step = event.data["step"]
                     .as_str()
                     .ok_or(ChatFailure::InvalidResponse)?;
+                if matches!(step, "context.budget" | "context.reduced") {
+                    self.context_usage = event.data["params"]["estimated_input_tokens"]
+                        .as_u64()
+                        .zip(event.data["params"]["model_context_tokens"].as_u64())
+                        .filter(|(_, limit)| *limit > 0);
+                }
                 self.task = match step {
                     "queue.wait" => Some("Waiting for model"),
                     "model.load" => Some("Loading model"),
