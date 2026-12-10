@@ -1,0 +1,249 @@
+//! Owned optional local stdio worker. No command execution, installation,
+//! network access or raw request diagnostics occur during assessment.
+use crate::domain::models::command_safety::{Assessment, Request};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::{Mutex, mpsc},
+    thread,
+    time::Duration,
+};
+
+const FILES: &[(&str, &[u8])] = &[
+    (
+        "worker.py",
+        include_bytes!("../../../scripts/command-safety/worker.py"),
+    ),
+    (
+        "setup.py",
+        include_bytes!("../../../scripts/command-safety/setup.py"),
+    ),
+    (
+        "resources.py",
+        include_bytes!("../../../scripts/command-safety/resources.py"),
+    ),
+    (
+        "manifest.json",
+        include_bytes!("../../../scripts/command-safety/manifest.json"),
+    ),
+    (
+        "lancet_runtime.py",
+        include_bytes!("../../../scripts/command-safety/lancet_runtime.py"),
+    ),
+    (
+        "LICENSE-LANCET.md",
+        include_bytes!("../../../scripts/command-safety/LICENSE-LANCET.md"),
+    ),
+    (
+        "NOTICE-LANCET.txt",
+        include_bytes!("../../../scripts/command-safety/NOTICE-LANCET.txt"),
+    ),
+];
+pub fn cache() -> Option<PathBuf> {
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache")))
+        .map(|p| p.join("asodya/cortex/command-safety"))
+}
+pub fn bundle(cache: &Path) -> std::io::Result<PathBuf> {
+    let mut hash = Sha256::new();
+    for (name, bytes) in FILES {
+        hash.update(name.as_bytes());
+        hash.update(bytes)
+    }
+    let directory = cache.join("bundles").join(format!("{:x}", hash.finalize()));
+    if [cache.join("bundles"), directory.clone()]
+        .iter()
+        .any(|p| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()))
+    {
+        return Err(std::io::Error::other(
+            "Owned model bundle directory is a symlink",
+        ));
+    }
+    fs::create_dir_all(&directory)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+    }
+    for (name, bytes) in FILES {
+        let path = directory.join(name);
+        if path.exists() {
+            if fs::symlink_metadata(&path)?.file_type().is_symlink() || fs::read(&path)? != *bytes {
+                return Err(std::io::Error::other(
+                    "Owned model bundle failed integrity verification",
+                ));
+            }
+        } else {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)?;
+            file.write_all(bytes)?;
+        }
+    }
+    directory.canonicalize()
+}
+
+struct Worker {
+    child: Child,
+    input: ChildStdin,
+    output: mpsc::Receiver<Option<Vec<u8>>>,
+    readers: Vec<thread::JoinHandle<()>>,
+    ready: bool,
+}
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        for task in self.readers.drain(..) {
+            let _ = task.join();
+        }
+    }
+}
+fn read_line_bounded(reader: &mut impl BufRead) -> Option<Vec<u8>> {
+    let mut line = vec![];
+    loop {
+        let available = reader.fill_buf().ok()?;
+        if available.is_empty() {
+            return None;
+        }
+        let count = available
+            .iter()
+            .position(|c| *c == b'\n')
+            .map_or(available.len(), |x| x + 1);
+        if line.len().saturating_add(count) > 131072 {
+            return None;
+        }
+        let ended = available[count - 1] == b'\n';
+        line.extend_from_slice(&available[..count]);
+        reader.consume(count);
+        if ended {
+            return Some(line);
+        }
+    }
+}
+impl Worker {
+    fn start(cache: &Path) -> Option<Self> {
+        let runtime = cache.join("runtime").canonicalize().ok()?;
+        if !runtime.starts_with(cache.canonicalize().ok()?.join("runtimes")) {
+            return None;
+        }
+        let python = runtime.join("bin/python"); // preserve venv; never canonicalize this symlink
+        let scripts = bundle(cache).ok()?;
+        let mut child = Command::new(python)
+            .arg("-I")
+            .arg(scripts.join("worker.py"))
+            .args(["--serve", "--location", "local", "--deadline-ms", "3000"])
+            .arg("--cache-dir")
+            .arg(cache)
+            .current_dir(&scripts)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .ok()?;
+        let input = child.stdin.take()?;
+        let stdout = child.stdout.take()?;
+        let stderr = child.stderr.take()?;
+        let (tx, output) = mpsc::sync_channel(1);
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let reader = thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            while let Some(line) = read_line_bounded(&mut reader) {
+                if tx.try_send(Some(line)).is_err() {
+                    return;
+                }
+            }
+            let _ = tx.try_send(None);
+        });
+        let diagnostics = thread::spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut ready = Some(ready_tx);
+            while let Some(line) = read_line_bounded(&mut reader) {
+                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line) {
+                    if value["type"] == "ready" && value["schema_version"] == 1 {
+                        if let Some(tx) = ready.take() {
+                            let names = value["models_ready"].as_array();
+                            let both = names.is_some_and(|names| {
+                                names.len() == 2
+                                    && names.iter().any(|v| v == "lancet")
+                                    && names.iter().any(|v| v == "shellkeeper")
+                            });
+                            let _ = tx.send(both);
+                        }
+                    }
+                }
+            }
+        });
+        let mut worker = Self {
+            child,
+            input,
+            output,
+            readers: vec![reader, diagnostics],
+            ready: false,
+        };
+        worker.ready = ready_rx.recv_timeout(Duration::from_secs(30)).ok()?;
+        Some(worker)
+    }
+    fn assess(&mut self, request: &Request) -> Option<Assessment> {
+        if !self.ready {
+            return None;
+        }
+        let mut bytes = serde_json::to_vec(request).ok()?;
+        if bytes.len() >= 131072 {
+            return None;
+        }
+        bytes.push(b'\n');
+        self.input.write_all(&bytes).ok()?;
+        self.input.flush().ok()?;
+        let line = self
+            .output
+            .recv_timeout(Duration::from_millis(3500))
+            .ok()??;
+        let assessment: Assessment = serde_json::from_slice(&line).ok()?;
+        assessment.valid_for(request, "local").then_some(assessment)
+    }
+}
+
+#[derive(Default)]
+pub struct Supervisor {
+    worker: Mutex<Option<Worker>>,
+}
+impl Supervisor {
+    pub fn assess(&self, request: &Request) -> Option<Assessment> {
+        let cache = cache()?;
+        let mut guard = self.worker.lock().ok()?;
+        if guard.is_none() {
+            *guard = Worker::start(&cache)
+        }
+        let result = guard.as_mut()?.assess(request);
+        // Kill/reap our process if protocol/inference failed. Never queue additional
+        // work behind a timed-out native call or leave an owned orphan.
+        if result.is_none()
+            || result
+                .as_ref()
+                .is_some_and(|a| a.lancet.status == "timeout" || a.shellkeeper.status == "timeout")
+        {
+            *guard = None;
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bounded_lines_do_not_accept_truncated_or_oversized_responses() {
+        assert_eq!(
+            read_line_bounded(&mut BufReader::new(&b"{}\n"[..])),
+            Some(b"{}\n".to_vec())
+        );
+        assert!(read_line_bounded(&mut BufReader::new(&b"{}"[..])).is_none());
+        assert!(read_line_bounded(&mut BufReader::new(vec![b'a'; 131073].as_slice())).is_none());
+    }
+}

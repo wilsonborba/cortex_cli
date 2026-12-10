@@ -3,6 +3,7 @@
 pub mod models {
     pub mod annotations;
     pub mod chat;
+    pub mod command_safety;
     pub mod execution;
     pub mod native_auth;
     pub mod provider;
