@@ -11,6 +11,11 @@ on:
 permissions:
   contents: write
 
+env:
+  CARGO_BUILD_JOBS: '2'
+  CARGO_INCREMENTAL: '0'
+  RUST_TEST_THREADS: '2'
+
 jobs:
   resolve-version:
     runs-on: ubuntu-24.04
@@ -87,7 +92,8 @@ jobs:
       - name: Run release installer and CLI fixtures
         run: >-
           cargo test --locked --release
-          --test install_script --test package_release --test cli
+          --lib --test install_script --test package_release --test cli
+          --test tools --test execution
 
       # Keychain trusts an application by its code signature. One stable
       # identity keeps "Always Allow" valid after an update, so macOS does
@@ -200,7 +206,7 @@ jobs:
           retention-days: 14
 
   assemble-release:
-    needs: [resolve-version, build, build-android]
+    needs: [resolve-version, build, build-android, command-model-mac-availability]
     runs-on: ubuntu-24.04
     steps:
       - name: Download all native artifacts
@@ -280,6 +286,7 @@ jobs:
 
   command-model-mac-availability:
     runs-on: macos-15
+    timeout-minutes: 6
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
