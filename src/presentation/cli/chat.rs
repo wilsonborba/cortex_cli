@@ -4308,7 +4308,7 @@ fn auto_run_pending_action(
         let Some(result) = gate.poll() else {
             return Ok(());
         };
-        pending.decision = crate::domain::models::command_safety::tighten(
+        pending.decision = crate::domain::services::command_safety_policy::tighten(
             pending.decision,
             result.assessment.as_ref(),
         );
@@ -4343,7 +4343,7 @@ fn refresh_command_assessment(
         return Ok(false);
     };
     if let Some(action) = state.pending_action.as_mut() {
-        action.decision = crate::domain::models::command_safety::tighten(
+        action.decision = crate::domain::services::command_safety_policy::tighten(
             action.decision,
             result.assessment.as_ref(),
         );

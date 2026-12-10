@@ -30,3 +30,8 @@ Hosted-Mac release CI availability step (use a supported ARM64 runner, e.g.`maco
 Darwin reference: [Apple XNU userspace pressure mapping](https://github.com/apple-oss-distributions/xnu/blob/xnu-10002.61.3/bsd/kern/kern_memorystatus_notify.c), [vm_stat accounting](https://github.com/apple-oss-distributions/system_cmds/tree/main/vm_stat.tproj).
 
 The supervisor launches Python with `-I` to ignore project/PYTHONPATH/user-site startup hooks. Bundle imports use the resolved owned release directory; the isolated interpreter and model files are never selected by request content.
+
+
+The public CLI repository is authoritative for this worker and its shared Rust protocol/supervisor. `bundle-source.json` records exact source-file digests. API fallback vendors the identical snapshot and pins the public CLI commit in `source.json`; CI compares every listed byte against that commit. Updating the worker requires updating the authoritative CLI snapshot first, then the API pin. Local and first-party receipts carry the compiled worker-bundle digest; a client rejects a different bundle rather than accepting a drifted fallback assessment.
+
+Authenticated Cortex actions default to local-first with the existing first-party Cortex fallback only when local models cannot assess. `cortex safety policy local-only` explicitly disables this fallback on the device; existing explicit policy is preserved. A valid local review/risk or disagreement never goes elsewhere for a second verdict. Busy, timed-out or failed assessment does not authorize execution. The fallback uses the already-owned pending action and server-held human task rather than transmitting human conversation again; commands containing recognized credential material stay local/manual.

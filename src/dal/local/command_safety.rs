@@ -49,13 +49,16 @@ pub fn cache() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache")))
         .map(|p| p.join("asodya/cortex/command-safety"))
 }
-pub fn bundle(cache: &Path) -> std::io::Result<PathBuf> {
+pub fn bundle_fingerprint() -> String {
     let mut hash = Sha256::new();
     for (name, bytes) in FILES {
         hash.update(name.as_bytes());
-        hash.update(bytes)
+        hash.update(bytes);
     }
-    let directory = cache.join("bundles").join(format!("{:x}", hash.finalize()));
+    format!("{:x}", hash.finalize())
+}
+pub fn bundle(cache: &Path) -> std::io::Result<PathBuf> {
+    let directory = cache.join("bundles").join(bundle_fingerprint());
     if [cache.join("bundles"), directory.clone()]
         .iter()
         .any(|p| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()))
@@ -95,6 +98,7 @@ struct Worker {
     output: mpsc::Receiver<Option<Vec<u8>>>,
     readers: Vec<thread::JoinHandle<()>>,
     ready: bool,
+    location: &'static str,
 }
 impl Drop for Worker {
     fn drop(&mut self) {
@@ -128,7 +132,7 @@ fn read_line_bounded(reader: &mut impl BufRead) -> Option<Vec<u8>> {
     }
 }
 impl Worker {
-    fn start(cache: &Path) -> Option<Self> {
+    fn start(cache: &Path, location: &'static str) -> Option<Self> {
         let runtime = cache.join("runtime").canonicalize().ok()?;
         if !runtime.starts_with(cache.canonicalize().ok()?.join("runtimes")) {
             return None;
@@ -138,7 +142,7 @@ impl Worker {
         let mut child = Command::new(python)
             .arg("-I")
             .arg(scripts.join("worker.py"))
-            .args(["--serve", "--location", "local", "--deadline-ms", "3000"])
+            .args(["--serve", "--location", location, "--deadline-ms", "3000"])
             .arg("--parent-pid")
             .arg(std::process::id().to_string())
             .arg("--cache-dir")
@@ -188,6 +192,7 @@ impl Worker {
             output,
             readers: vec![reader, diagnostics],
             ready: false,
+            location,
         };
         worker.ready = ready_rx.recv_timeout(Duration::from_secs(30)).ok()?;
         Some(worker)
@@ -207,8 +212,11 @@ impl Worker {
             .output
             .recv_timeout(Duration::from_millis(3500))
             .ok()??;
-        let assessment: Assessment = serde_json::from_slice(&line).ok()?;
-        assessment.valid_for(request, "local").then_some(assessment)
+        let mut assessment: Assessment = serde_json::from_slice(&line).ok()?;
+        assessment.worker_bundle_sha256 = bundle_fingerprint();
+        assessment
+            .valid_for(request, self.location, &bundle_fingerprint())
+            .then_some(assessment)
     }
 }
 
@@ -232,11 +240,27 @@ impl Default for State {
         }
     }
 }
-#[derive(Default)]
 pub struct Supervisor {
     state: Mutex<State>,
+    location: &'static str,
+}
+impl Default for Supervisor {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            location: "local",
+        }
+    }
 }
 impl Supervisor {
+    /// Trusted server composition only; request JSON cannot set worker location.
+    pub fn first_party() -> Self {
+        Self {
+            state: Mutex::default(),
+            location: "first_party",
+        }
+    }
+
     pub fn assess(&self, request: &Request) -> LocalResult {
         let Ok(mut state) = self.state.try_lock() else {
             return LocalResult::Busy;
@@ -259,7 +283,7 @@ impl Supervisor {
                 state.retry_after = Some(Instant::now() + Duration::from_secs(60));
                 return LocalResult::Unavailable;
             }
-            state.worker = Worker::start(&cache);
+            state.worker = Worker::start(&cache, self.location);
             if state.worker.is_none() {
                 state.retry_after = Some(Instant::now() + Duration::from_secs(60));
                 return LocalResult::Failed;
@@ -310,7 +334,7 @@ mod tests {
             command: crate::domain::models::command_safety::Command {
                 argv: vec!["pwd".into()],
                 cwd: "/tmp".into(),
-                execution_kind: "argv",
+                execution_kind: "argv".into(),
                 shell: None,
             },
             task: crate::domain::models::command_safety::Task {

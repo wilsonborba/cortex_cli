@@ -11,9 +11,14 @@ fn policy_path() -> Option<PathBuf> {
     super::update::cortex_config_root().map(|p| p.join("command-safety-policy"))
 }
 pub fn first_party_allowed() -> bool {
-    policy_path()
-        .and_then(|p| fs::read_to_string(p).ok())
-        .is_some_and(|s| s.trim() == "first-party")
+    match policy_path().map(fs::read_to_string) {
+        Some(Ok(value)) => value.trim() == "first-party",
+        Some(Err(error)) if error.kind() == io::ErrorKind::NotFound => true,
+        // An unreadable or unknown saved privacy preference must never permit
+        // transmission. Missing preferences use the authenticated local-first
+        // first-party fallback requested by the owner.
+        _ => false,
+    }
 }
 pub fn execute(action: SafetyCommand, out: &mut impl Write) -> io::Result<()> {
     let cache = crate::dal::local::command_safety::cache()
@@ -55,11 +60,16 @@ pub fn execute(action: SafetyCommand, out: &mut impl Write) -> io::Result<()> {
         SafetyCommand::Status => {
             writeln!(
                 out,
+                "Paired model bundle: {}",
+                crate::dal::local::command_safety::bundle_fingerprint()
+            )?;
+            writeln!(
+                out,
                 "Command assessment: local first; policy {}.",
                 if first_party_allowed() {
                     "first-party fallback allowed"
                 } else {
-                    "local-only (no assessment data leaves this device)"
+                    "local-only (no assessment fallback request leaves this device)"
                 }
             )?;
             writeln!(

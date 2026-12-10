@@ -2548,7 +2548,11 @@ impl Surface {
             .is_some_and(|gate| gate.pending())
         {
             self.set_awaiting_approval(false);
-            self.work("Assessing command on this device · nothing dispatched · Ctrl+C cancels");
+            let first_party = action
+                .assessment
+                .as_ref()
+                .is_some_and(|gate| gate.first_party_allowed);
+            self.work(if first_party { "Assessing command · local first; authenticated Cortex fallback if unavailable · nothing dispatched · Ctrl+C cancels" } else { "Assessing command · local-only; no fallback request · nothing dispatched · Ctrl+C cancels" });
             return Ok(());
         }
 

@@ -991,9 +991,11 @@ impl ChatApi for CortexClient {
         {
             return Err(ChatFailure::InvalidInput);
         }
+        let mut payload = serde_json::to_value(request).map_err(|_| ChatFailure::InvalidInput)?;
+        payload["task"]["human_messages"] = json!([]);
         let response = self.authenticated(self.client.post(format!(
-            "{}/remote/sessions/{remote}/outputs/{chat}/{output}/actions/{action}/assessment", self.base
-        )).timeout(Duration::from_secs(38)).json(request), true).send().map_err(|_|ChatFailure::Connection)?;
+            "{}/remote/sessions/{remote}/outputs/{chat}/{output}/actions/{action}/assessment?human_message_count={}", self.base, request.task.human_messages.len()
+        )).timeout(Duration::from_secs(38)).json(&payload), true).send().map_err(|_|ChatFailure::Connection)?;
         let response = Self::checked(response)?;
         if response.content_length().is_some_and(|n| n > 65536) {
             return Err(ChatFailure::InvalidResponse);

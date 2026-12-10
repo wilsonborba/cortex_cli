@@ -78,6 +78,9 @@ jobs:
           rustup toolchain install 1.91.1 --profile minimal
           rustup default 1.91.1
 
+      - name: Verify paired worker source snapshot
+        run: python3 -I scripts/command-safety/verify_bundle.py
+
       - name: Build native CLI
         run: cargo build --locked --release --bin cortex
 
@@ -274,3 +277,19 @@ jobs:
           # asset successfully. Publication and latest status are explicit.
           gh release edit "$TAG" --repo "${{ github.repository }}" --draft=false --latest --title "Cortex CLI $VERSION" --target "${{ github.sha }}"
           test "$(gh release view "$TAG" --repo "${{ github.repository }}" --json isDraft --jq '.isDraft')" = false
+
+  command-model-mac-availability:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify source and hosted Mac availability (no inference)
+        run: |
+          python3 -I scripts/command-safety/verify_bundle.py
+          python3 -I scripts/command-safety/mac_smoke.py --report "$RUNNER_TEMP/command-safety-mac-availability.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: command-safety-mac-availability
+          path: ${{ runner.temp }}/command-safety-mac-availability.json
