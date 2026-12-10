@@ -1790,7 +1790,14 @@ fn pick_resume_interactive(
             continue;
         };
         if let Some(selection) = picker.key(chats, key) {
-            writeln!(out)?;
+            let (_, height) = crossterm::terminal::size().unwrap_or((80, 24));
+            crossterm::queue!(
+                out,
+                crossterm::cursor::MoveUp(drawn.min(usize::from(height.saturating_sub(1))) as u16),
+                crossterm::cursor::MoveToColumn(0),
+                crossterm::terminal::Clear(crossterm::terminal::ClearType::FromCursorDown)
+            )?;
+            out.flush()?;
             return Ok(match selection {
                 ResumeSelection::Cancelled => None,
                 ResumeSelection::New => Some(None),
@@ -4144,7 +4151,7 @@ fn record_cli_operation_with_target(
     elapsed: Duration,
     trusted_status: Option<&str>,
 ) -> String {
-    let target = clean(target);
+    let target = crate::core::terminal_text::tool_display(target);
     let status = if let Some(status) = trusted_status {
         status.to_owned()
     } else {
@@ -4193,7 +4200,7 @@ fn record_cli_operation_with_target(
             | ToolName::RequestDecision => "Returned".into(),
         }
     };
-    let output = clean(output);
+    let output = crate::core::terminal_text::tool_display(output);
     let elapsed_ms = elapsed.as_millis().min(u128::from(u64::MAX)) as u64;
     if state.operations.len() == 256 {
         state.operations.remove(0);
@@ -6170,6 +6177,11 @@ fn interactive<G: ChatApi + 'static>(
                 r.listener_online.load(Ordering::Relaxed)
                     && !r.publisher.failed.load(Ordering::Relaxed)
             }));
+            surface.set_runtime_metadata(
+                agent_options.model_id.as_deref().unwrap_or("default model"),
+                agent_options.effort.as_deref().unwrap_or("default effort"),
+                state.context_usage,
+            );
             surface.paint_with_commands(
                 out,
                 &state,

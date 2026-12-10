@@ -1,3 +1,10 @@
+## 0.9.3
+
+- Show completed command/file actions, observed exit status, duration and an output preview in the conversation; Ctrl+O retains full output and diffs. Pipeline diagnostics stay in /logs. Model availability updates one live status rather than repeating history rows.
+- Compact the footer into the actual model, effort, working directory, Remote state and server context estimate when available. Clear the saved-conversation picker after selection or cancellation.
+- Explain tool idle/deadline errors and preserve uncertain-execution safeguards. Raw private provider thinking is not shown as public action text.
+- Requires API 2.13.2 to correct local supervised action reservations when phone Remote control is off.
+
 ## 0.9.2
 
 - Restored transcripts keep verified Phone/Web input labels across all history pages. Local, legacy and unknown input origins use a neutral Input label (#28).
