@@ -1928,6 +1928,7 @@ fn render_history(page: &ChatPage, surface: &mut Surface, out: &mut impl Write) 
 fn switch_to_conversation<G: ChatApi + 'static>(
     target: String,
     api: Arc<G>,
+    explicit_web: bool,
     remote: &mut Option<RemoteSessionGuard>,
     remote_publisher: Option<RemotePublisher>,
     chat: &mut Option<String>,
@@ -1957,6 +1958,25 @@ fn switch_to_conversation<G: ChatApi + 'static>(
         }
     };
     let running = running_output(&page).map_err(failure)?;
+    let defaults = match api.account_settings() {
+        Ok(value) => value,
+        Err(error) => {
+            surface.error(
+                out,
+                &format!("Could not restore conversation settings: {error}"),
+            )?;
+            return Ok(false);
+        }
+    };
+    let mut restored_options = AgentOptions {
+        decisions: agent_options.decisions,
+        ..Default::default()
+    };
+    apply_account_preferences(&defaults["data"], &mut restored_options);
+    apply_chat_preferences(&page.chat, &mut restored_options, !explicit_web);
+    if explicit_web {
+        restored_options.needs_web = true;
+    }
     if let Some(remote) = remote.as_mut()
         && remote.bound_chat_session_id.as_deref() != Some(target.as_str())
         && remote.bind_chat(&target).is_err()
@@ -1968,9 +1988,7 @@ fn switch_to_conversation<G: ChatApi + 'static>(
         return Ok(false);
     }
     let title = clean(&page.chat.title);
-    if let Some(model_id) = page.chat.model_id.as_ref() {
-        agent_options.model_id = Some(model_id.clone());
-    }
+    *agent_options = restored_options;
 
     surface.text(out, &format!("\n-- Resuming: {title} --\n"))?;
     surface.reset_conversation_state();
@@ -5164,6 +5182,53 @@ fn ask_telemetry_consent(version: &str) -> Option<bool> {
     }
 }
 
+fn apply_account_preferences(defaults: &Value, options: &mut AgentOptions) {
+    if let Some(effort) = defaults["effort"].as_str() {
+        options.effort = Some(effort.to_owned());
+    }
+    if let Some(scope) = defaults["memory_scope"].as_str() {
+        options.memory_scope = Some(scope.to_owned());
+        options.use_memory = scope != "off";
+    }
+    if let Some(enabled) = defaults["thinking"].as_bool() {
+        options.thinking = enabled;
+    }
+    if let Some(enabled) = defaults["needs_web"].as_bool() {
+        options.needs_web = enabled;
+    }
+    if let Some(mode) = defaults["web_mode"].as_str() {
+        options.web_mode = mode.to_owned();
+    }
+    // A topic from the previously selected conversation is not an account default.
+    options.memory_topic = None;
+}
+
+fn apply_chat_preferences(
+    chat: &crate::domain::models::chat::ChatSummary,
+    options: &mut AgentOptions,
+    restore_web: bool,
+) {
+    options.model_id = chat.model_id.clone();
+    if let Some(effort) = &chat.effort_override {
+        options.effort = Some(effort.clone());
+    }
+    if let Some(scope) = &chat.memory_scope_override {
+        options.memory_scope = Some(scope.clone());
+        options.use_memory = scope != "off";
+    }
+    if let Some(enabled) = chat.thinking_override {
+        options.thinking = enabled;
+    }
+    if restore_web {
+        if let Some(enabled) = chat.needs_web_override {
+            options.needs_web = enabled;
+        }
+    }
+    if let Some(mode) = &chat.web_mode_override {
+        options.web_mode = mode.clone();
+    }
+}
+
 fn interactive<G: ChatApi + 'static>(
     api: Arc<G>,
     mut chat: Option<String>,
@@ -5180,23 +5245,9 @@ fn interactive<G: ChatApi + 'static>(
     };
     if let Ok(settings) = api.account_settings() {
         let d = &settings["data"];
-        if let Some(effort) = d["effort"].as_str() {
-            agent_options.effort = Some(effort.to_owned());
-        }
-        if let Some(scope) = d["memory_scope"].as_str() {
-            agent_options.memory_scope = Some(scope.to_owned());
-            agent_options.use_memory = scope != "off";
-        }
-        if !runtime.web
-            && let Some(needs_web) = d["needs_web"].as_bool()
-        {
-            agent_options.needs_web = needs_web;
-        }
-        if let Some(web_mode) = d["web_mode"].as_str() {
-            agent_options.web_mode = web_mode.to_owned();
-        }
-        if let Some(thinking) = d["thinking"].as_bool() {
-            agent_options.thinking = thinking;
+        apply_account_preferences(d, &mut agent_options);
+        if runtime.web {
+            agent_options.needs_web = true;
         }
         if let Some(auto) = d["cli_auto_update"].as_bool() {
             let _ = super::update::set_auto_update_enabled(auto);
@@ -5205,11 +5256,8 @@ fn interactive<G: ChatApi + 'static>(
             }
         }
     }
-    if let Some(model_id) = history
-        .as_ref()
-        .and_then(|page| page.chat.model_id.as_ref())
-    {
-        agent_options.model_id = Some(model_id.clone());
+    if let Some(page) = history.as_ref() {
+        apply_chat_preferences(&page.chat, &mut agent_options, !runtime.web);
     }
     if let Some(selected) = api.preferred_model() {
         agent_options.model_id = Some(selected);
@@ -6188,6 +6236,7 @@ fn interactive<G: ChatApi + 'static>(
                                 let switched = switch_to_conversation(
                                     target,
                                     api.clone(),
+                                    runtime.web,
                                     &mut remote,
                                     remote_publisher.clone(),
                                     &mut chat,
@@ -6782,6 +6831,7 @@ fn interactive<G: ChatApi + 'static>(
                                         switch_to_conversation(
                                             target,
                                             api.clone(),
+                                            runtime.web,
                                             &mut remote,
                                             remote_publisher.clone(),
                                             &mut chat,
@@ -7406,6 +7456,7 @@ mod tests {
                 title: format!("Project {index}"),
                 updated_at: "2026-12-10T00:00:00Z".into(),
                 model_id: None,
+                ..Default::default()
             })
             .collect::<Vec<_>>();
         assert_eq!(resume_query_selection(&chats, "1"), 1);
@@ -7430,6 +7481,7 @@ mod tests {
                 title: format!("Project {index}"),
                 updated_at: "2026-12-10T00:00:00Z".into(),
                 model_id: None,
+                ..Default::default()
             })
             .collect::<Vec<_>>();
         let key = |code| crossterm::event::KeyEvent::new(code, KeyModifiers::NONE);
@@ -7475,6 +7527,7 @@ mod tests {
                         .into(),
                 updated_at: "2026-12-10T00:00:00Z".into(),
                 model_id: None,
+                ..Default::default()
             })
             .collect::<Vec<_>>();
         let list = chats.iter().collect::<Vec<_>>();
@@ -7504,6 +7557,7 @@ mod tests {
             title: "Saved CLI chat".into(),
             updated_at: "2026-12-05T00:00:00Z".into(),
             model_id: None,
+            ..Default::default()
         }];
         assert_eq!(resume_target("1", &chats), Ok(uuid.into()));
         assert_eq!(resume_target("sAvEd", &chats), Ok(uuid.into()));
@@ -11011,6 +11065,7 @@ mod tests {
                     title: "Synthetic capture conversation".into(),
                     updated_at: "2026-12-05T00:00:00Z".into(),
                     model_id: Some("cortex-t0".into()),
+                    ..Default::default()
                 },
                 inputs: Vec::new(),
                 outputs: vec![crate::domain::models::chat::ChatOutput {
@@ -11619,5 +11674,184 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(CONTEXT_UPLOADS.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+}
+
+#[cfg(test)]
+mod preference_restore_tests {
+    use super::*;
+    use crate::domain::models::chat::ChatSummary;
+
+    fn saved_chat(overrides: Value) -> ChatSummary {
+        let mut value = json!({"session_id":"10000000-0000-4000-8000-000000000001","app_id":"cortex","chat_origin":"cli","title":"Synthetic preferences","updated_at":"2026-12-10T00:00:00Z","model_id":"openrouter:fixture/model"});
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(overrides.as_object().unwrap().clone());
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn saved_chat_preferences_override_account_defaults_on_resume() {
+        let chat = saved_chat(
+            json!({"effort_override":"medium","memory_scope_override":"off","thinking_override":false,"needs_web_override":false,"web_mode_override":"deep"}),
+        );
+        let mut options = AgentOptions {
+            thinking: true,
+            needs_web: true,
+            ..Default::default()
+        };
+        apply_account_preferences(
+            &json!({"effort":"low","memory_scope":"local","thinking":true,"needs_web":true,"web_mode":"fast"}),
+            &mut options,
+        );
+        apply_chat_preferences(&chat, &mut options, true);
+        assert_eq!(
+            options.model_id.as_deref(),
+            Some("openrouter:fixture/model")
+        );
+        assert_eq!(options.effort.as_deref(), Some("medium"));
+        assert_eq!(options.memory_scope.as_deref(), Some("off"));
+        assert!(!options.use_memory && !options.thinking && !options.needs_web);
+        assert_eq!(options.web_mode, "deep");
+    }
+
+    #[test]
+    fn inherited_settings_reset_the_previous_chat_preferences() {
+        let mut options = AgentOptions {
+            effort: Some("high".into()),
+            memory_scope: Some("global".into()),
+            memory_topic: Some("previous chat".into()),
+            ..Default::default()
+        };
+        let chat = saved_chat(json!({"effort_override":null,"memory_scope_override":null}));
+        apply_account_preferences(
+            &json!({"effort":"low","memory_scope":"local","thinking":false,"needs_web":false,"web_mode":"fast"}),
+            &mut options,
+        );
+        apply_chat_preferences(&chat, &mut options, true);
+        assert_eq!(options.effort.as_deref(), Some("low"));
+        assert_eq!(options.memory_scope.as_deref(), Some("local"));
+        assert!(options.use_memory && options.memory_topic.is_none());
+    }
+
+    #[test]
+    fn explicit_web_flag_keeps_web_enabled_with_saved_mode() {
+        let chat = saved_chat(json!({"needs_web_override":false,"web_mode_override":"deep"}));
+        let mut options = AgentOptions {
+            needs_web: true,
+            ..Default::default()
+        };
+        apply_chat_preferences(&chat, &mut options, false);
+        assert!(options.needs_web);
+        assert_eq!(options.web_mode, "deep");
+    }
+    struct SwitchFixture {
+        settings: Result<Value, ChatFailure>,
+    }
+    impl ChatApi for SwitchFixture {
+        fn send(&self, _: Option<&str>, _: &str) -> Result<Box<dyn Read + Send>, ChatFailure> {
+            Err(ChatFailure::InvalidInput)
+        }
+        fn chats(&self) -> Result<Vec<ChatSummary>, ChatFailure> {
+            Ok(vec![])
+        }
+        fn history(&self, _: &str) -> Result<ChatPage, ChatFailure> {
+            Ok(ChatPage {
+                chat: saved_chat(json!({"needs_web_override":false,"web_mode_override":"deep"})),
+                input_origins: Default::default(),
+                input_attachments: Default::default(),
+                inputs: vec![],
+                outputs: vec![],
+            })
+        }
+        fn reconnect(&self, _: &str, _: &str, _: u64) -> Result<Box<dyn Read + Send>, ChatFailure> {
+            Err(ChatFailure::InvalidInput)
+        }
+        fn cancel(&self, _: &str, _: &str) -> Result<(), ChatFailure> {
+            Err(ChatFailure::InvalidInput)
+        }
+        fn account_settings(&self) -> Result<Value, ChatFailure> {
+            self.settings.clone()
+        }
+    }
+    fn switch_fixture(
+        explicit_web: bool,
+        settings: Result<Value, ChatFailure>,
+        options: &mut AgentOptions,
+    ) -> (bool, Option<String>, String) {
+        let mut chat = Some("20000000-0000-4000-8000-000000000002".to_owned());
+        let mut out = Vec::new();
+        let switched = switch_to_conversation(
+            "10000000-0000-4000-8000-000000000001".into(),
+            Arc::new(SwitchFixture { settings }),
+            explicit_web,
+            &mut None,
+            None,
+            &mut chat,
+            &mut ChatState::default(),
+            &mut None,
+            &mut None,
+            None,
+            &mut None,
+            &mut ParentEventPump::default(),
+            &mut None,
+            &mut None,
+            &mut None,
+            &mut false,
+            &mut false,
+            &mut TurnControl::default(),
+            options,
+            &mut TerminalText::default(),
+            &mut false,
+            &mut Surface::new(80, 24, false),
+            &mut out,
+        )
+        .unwrap();
+        (switched, chat, String::from_utf8(out).unwrap())
+    }
+    #[test]
+    fn actual_switch_preserves_explicit_web_and_resets_sparse_preferences() {
+        let mut options = AgentOptions {
+            needs_web: true,
+            thinking: true,
+            effort: Some("high".into()),
+            memory_scope: Some("global".into()),
+            memory_topic: Some("old chat".into()),
+            decisions: true,
+            ..Default::default()
+        };
+        let (switched, chat, _) =
+            switch_fixture(true, Ok(json!({"data":{"needs_web":false}})), &mut options);
+        assert!(switched);
+        assert_eq!(
+            chat.as_deref(),
+            Some("10000000-0000-4000-8000-000000000001")
+        );
+        assert!(options.needs_web && options.decisions);
+        assert!(!options.thinking);
+        assert!(
+            options.effort.is_none()
+                && options.memory_scope.is_none()
+                && options.memory_topic.is_none()
+        );
+        assert_eq!(options.web_mode, "deep");
+    }
+    #[test]
+    fn actual_switch_keeps_current_conversation_when_defaults_are_unavailable() {
+        let mut options = AgentOptions {
+            effort: Some("high".into()),
+            ..Default::default()
+        };
+        let original = options.clone();
+        let (switched, chat, text) =
+            switch_fixture(false, Err(ChatFailure::Connection), &mut options);
+        assert!(!switched);
+        assert_eq!(
+            chat.as_deref(),
+            Some("20000000-0000-4000-8000-000000000002")
+        );
+        assert_eq!(options, original);
+        assert!(text.contains("Could not restore conversation settings"));
     }
 }
