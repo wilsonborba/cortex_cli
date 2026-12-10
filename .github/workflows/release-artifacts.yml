@@ -86,6 +86,9 @@ jobs:
       - name: Verify paired worker source snapshot
         run: python3 -I scripts/command-safety/verify_bundle.py
 
+      - name: Set portable Whisper CPU baseline
+        run: python3 scripts/portable-voice-build.py --target '${{ matrix.target }}' --env-file "$GITHUB_ENV"
+
       - name: Build native CLI
         run: cargo build --locked --release --bin cortex
 
@@ -130,6 +133,34 @@ jobs:
           path: ${{ runner.temp }}/macos-keychain-upgrade.json
           if-no-files-found: error
           retention-days: 30
+
+      - name: Verify actual portable Whisper compiler flags
+        run: >-
+          python3 scripts/portable-voice-build.py --target '${{ matrix.target }}'
+          --check-build-root target/release/build
+          --report "$RUNNER_TEMP/portable-voice-build.json"
+
+      - name: Cache pinned voice QA model
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/cortex-voice-qa-cache/cortex/voice/ggml-small-q5_1.bin
+          key: whisper-small-q5_1-ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb
+          enableCrossOsArchive: true
+
+      - name: Execute packaged speech worker on synthetic PCM
+        run: >-
+          python3 scripts/smoke-voice-worker.py --binary target/release/cortex
+          --cache-dir "$RUNNER_TEMP/cortex-voice-qa-cache" --download-model
+          --report "$RUNNER_TEMP/portable-voice-worker.json"
+
+      - name: Upload production speech worker receipts
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: portable-voice-worker-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/portable-voice-build.json
+            ${{ runner.temp }}/portable-voice-worker.json
 
       - name: Check release binary version
         env:
