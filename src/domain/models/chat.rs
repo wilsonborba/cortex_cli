@@ -21,6 +21,7 @@ pub enum ChatFailure {
     ExecutionOutcomeUncertain,
     ChatDeleted,
     ProviderKeyUnavailable,
+    CommandAssessmentPending,
     ProviderProtocolUnavailable,
 }
 
@@ -28,6 +29,7 @@ impl fmt::Display for ChatFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ProviderProtocolUnavailable => f.write_str("This Cortex backend does not support the selected OpenRouter workflow. Update the backend before retrying; no local action was dispatched."),
+            Self::CommandAssessmentPending => f.write_str("Command assessment is still running. Nothing has been dispatched; wait for its outcome or cancel."),
             Self::ProviderKeyUnavailable => f.write_str("OpenRouter key could not be read. Unlock the OS keyring, or configure a key with cortex provider set openrouter."),
             Self::ExecutionOutcomeUncertain => f.write_str("A previous or unconfirmed executor may own this operation. This CLI will not run it again or report that it did not run. Waiting for its result; Ctrl+C can stop the output."),
             Self::AgentProtocolUnavailable => f.write_str("This Cortex backend does not support the required agent protocol. No local tools will run; update the backend before retrying."),

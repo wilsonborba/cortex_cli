@@ -36,6 +36,14 @@ class Fake:
 
 
 class Tests(unittest.TestCase):
+    def test_owner_exit_and_idle_exit_only_owned_worker(self):
+        exits = []
+        worker.watch_owner(55, lambda: (True, 0), parent=lambda: 1, clock=lambda: 1, exit_process=exits.append, wait=lambda _: None)
+        self.assertEqual(exits, [0])
+        exits.clear()
+        worker.watch_owner(55, lambda: (False, 0), parent=lambda: 55, clock=lambda: 121, exit_process=exits.append, wait=lambda _: None)
+        self.assertEqual(exits, [0])
+
     def test_same_request_parallel_and_no_combined_authorization(self):
         barrier = threading.Barrier(2)
         p = worker.Pair(

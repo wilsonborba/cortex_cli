@@ -45,6 +45,7 @@ const FILES: &[(&str, &[u8])] = &[
 pub fn cache() -> Option<PathBuf> {
     std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache")))
         .map(|p| p.join("asodya/cortex/command-safety"))
 }
@@ -138,6 +139,8 @@ impl Worker {
             .arg("-I")
             .arg(scripts.join("worker.py"))
             .args(["--serve", "--location", "local", "--deadline-ms", "3000"])
+            .arg("--parent-pid")
+            .arg(std::process::id().to_string())
             .arg("--cache-dir")
             .arg(cache)
             .current_dir(&scripts)
@@ -244,6 +247,13 @@ impl Supervisor {
         let Some(cache) = cache() else {
             return LocalResult::Unavailable;
         };
+        if state
+            .worker
+            .as_mut()
+            .is_some_and(|worker| worker.child.try_wait().ok().flatten().is_some())
+        {
+            state.worker = None;
+        }
         if state.worker.is_none() {
             if !cache.join("runtime").exists() {
                 state.retry_after = Some(Instant::now() + Duration::from_secs(60));
