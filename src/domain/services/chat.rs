@@ -244,6 +244,9 @@ pub trait ChatApi: Send + Sync {
     fn model_catalog(&self) -> Result<Value, ChatFailure> {
         Err(ChatFailure::SourceUnavailable)
     }
+    fn validate_provider_key(&self, _key: &str) -> Result<(), ChatFailure> {
+        Err(ChatFailure::ProviderProtocolUnavailable)
+    }
     fn provider_model_catalog(&self) -> Result<Value, ChatFailure> {
         Err(ChatFailure::SourceUnavailable)
     }
