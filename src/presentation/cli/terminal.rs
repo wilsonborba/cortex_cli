@@ -729,7 +729,18 @@ fn operation_outcome(entry: &crate::domain::services::chat::OperationTranscriptE
             }
             outcome
         }
-        "File change" => format!("{} · {}", entry.status, clipped(first, 48)),
+        "File change" => format!(
+            "{} · {}",
+            entry.status,
+            clipped(
+                entry
+                    .output
+                    .lines()
+                    .find(|line| line.starts_with("Updated "))
+                    .unwrap_or(first),
+                64
+            )
+        ),
         _ => format!("{} · {}", entry.status, clipped(first, 48)),
     }
 }
@@ -914,7 +925,7 @@ impl WorkLog {
     fn result(&mut self, entry: &crate::domain::services::chat::OperationTranscriptEntry) {
         self.push(&operation_header(entry));
         self.push(&format!("    └ {}", operation_outcome(entry)));
-        for line in entry.output.lines() {
+        for line in operation_output_lines(entry) {
             self.push(&format!("      {line}"));
         }
     }
@@ -1045,6 +1056,45 @@ fn operation_verb(entry: &crate::domain::services::chat::OperationTranscriptEntr
     }
 }
 
+fn operation_output_lines(
+    entry: &crate::domain::services::chat::OperationTranscriptEntry,
+) -> Vec<String> {
+    let mut removed_line = 0usize;
+    let mut added_line = 0usize;
+    entry
+        .output
+        .lines()
+        .map(|line| {
+            if entry.kind == "File change" {
+                if line.starts_with("@@ -") {
+                    let mut positions = line.trim_start_matches("@@ ").split_whitespace();
+                    removed_line = positions
+                        .next()
+                        .and_then(|s| s.strip_prefix('-'))
+                        .and_then(|s| s.split(',').next())
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    added_line = positions
+                        .next()
+                        .and_then(|s| s.strip_prefix('+'))
+                        .and_then(|s| s.split(',').next())
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                } else if line.starts_with("- ") && removed_line > 0 {
+                    let result = format!("{removed_line:>5} {line}");
+                    removed_line += 1;
+                    return result;
+                } else if line.starts_with("+ ") && added_line > 0 {
+                    let result = format!("{added_line:>5} {line}");
+                    added_line += 1;
+                    return result;
+                }
+            }
+            line.to_owned()
+        })
+        .collect()
+}
+
 fn operation_header(entry: &crate::domain::services::chat::OperationTranscriptEntry) -> String {
     let elapsed = if entry.elapsed_ms > 0 {
         format!(" · {:.1}s", entry.elapsed_ms as f64 / 1000.0)
@@ -1149,8 +1199,14 @@ fn render_activity_line(
         }
         return Ok(());
     }
-    if line.starts_with("      + ") || line.starts_with("      - ") {
-        let added = line.starts_with("      + ");
+    let diff = line
+        .trim_start()
+        .split_once(' ')
+        .filter(|(number, _)| number.parse::<usize>().is_ok())
+        .map(|(_, rest)| rest)
+        .unwrap_or(line.trim_start());
+    if diff.starts_with("+ ") || diff.starts_with("- ") {
+        let added = diff.starts_with("+ ");
         if let Some(theme) = theme.filter(|_| colour) {
             queue!(
                 out,
@@ -1946,17 +2002,45 @@ impl Surface {
                 operation_outcome(entry)
             ),
         )?;
-        let preview = entry.output.lines().take(3).collect::<Vec<_>>();
+        let output_lines = operation_output_lines(entry);
+        let preview = output_lines
+            .iter()
+            .take(if entry.kind == "File change" { 7 } else { 3 })
+            .collect::<Vec<_>>();
         for line in &preview {
+            self.raw_text(out, "      ")?;
+            if self.colour && entry.kind == "File change" {
+                let color = if line
+                    .trim_start()
+                    .split_once(' ')
+                    .is_some_and(|(_, rest)| rest.starts_with("- "))
+                {
+                    Some(Color::Red)
+                } else if line
+                    .trim_start()
+                    .split_once(' ')
+                    .is_some_and(|(_, rest)| rest.starts_with("+ "))
+                {
+                    Some(Color::Green)
+                } else {
+                    None
+                };
+                if let Some(color) = color {
+                    queue!(out, SetForegroundColor(color))?;
+                }
+            }
             self.raw_text(
                 out,
                 &format!(
-                    "      {}\n",
+                    "{}\n",
                     clipped(&clean(line), self.columns.saturating_sub(8))
                 ),
             )?;
+            if self.colour {
+                queue!(out, ResetColor)?;
+            }
         }
-        let remaining = entry.output.lines().count().saturating_sub(preview.len());
+        let remaining = output_lines.len().saturating_sub(preview.len());
         if remaining > 0 {
             self.raw_text(
                 out,
