@@ -9,7 +9,7 @@ use std::{
     process::{Child, ChildStdin, Command, Stdio},
     sync::{Mutex, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const FILES: &[(&str, &[u8])] = &[
@@ -209,34 +209,109 @@ impl Worker {
     }
 }
 
+pub enum LocalResult {
+    Assessed(Assessment),
+    /// Eligible for first-party only under the user's explicit data policy.
+    Unavailable,
+    /// Busy/cooldown does not create another cold load or fallback request.
+    Busy,
+    Failed,
+}
+struct State {
+    worker: Option<Worker>,
+    retry_after: Option<Instant>,
+}
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            worker: None,
+            retry_after: None,
+        }
+    }
+}
 #[derive(Default)]
 pub struct Supervisor {
-    worker: Mutex<Option<Worker>>,
+    state: Mutex<State>,
 }
 impl Supervisor {
-    pub fn assess(&self, request: &Request) -> Option<Assessment> {
-        let cache = cache()?;
-        let mut guard = self.worker.lock().ok()?;
-        if guard.is_none() {
-            *guard = Worker::start(&cache)
+    pub fn assess(&self, request: &Request) -> LocalResult {
+        let Ok(mut state) = self.state.try_lock() else {
+            return LocalResult::Busy;
+        };
+        if state.retry_after.is_some_and(|at| Instant::now() < at) {
+            return LocalResult::Busy;
         }
-        let result = guard.as_mut()?.assess(request);
-        // Kill/reap our process if protocol/inference failed. Never queue additional
-        // work behind a timed-out native call or leave an owned orphan.
+        let Some(cache) = cache() else {
+            return LocalResult::Unavailable;
+        };
+        if state.worker.is_none() {
+            if !cache.join("runtime").exists() {
+                state.retry_after = Some(Instant::now() + Duration::from_secs(60));
+                return LocalResult::Unavailable;
+            }
+            state.worker = Worker::start(&cache);
+            if state.worker.is_none() {
+                state.retry_after = Some(Instant::now() + Duration::from_secs(60));
+                return LocalResult::Failed;
+            }
+        }
+        let worker = state.worker.as_mut().expect("initialized");
+        if !worker.ready {
+            state.worker = None;
+            state.retry_after = Some(Instant::now() + Duration::from_secs(60));
+            return LocalResult::Unavailable;
+        }
+        let result = worker.assess(request);
+        // Kill/reap our process on protocol/inference failure before admitting any
+        // later request. Context/digest matching rejects stale cross-operation data.
         if result.is_none()
             || result
                 .as_ref()
                 .is_some_and(|a| a.lancet.status == "timeout" || a.shellkeeper.status == "timeout")
         {
-            *guard = None;
+            state.worker = None;
+            state.retry_after = Some(Instant::now() + Duration::from_secs(60));
         }
-        result
+        match result {
+            Some(value) => LocalResult::Assessed(value),
+            None => LocalResult::Failed,
+        }
+    }
+    pub fn reset_after_explicit_setup(&self) -> bool {
+        let Ok(mut state) = self.state.try_lock() else {
+            return false;
+        };
+        state.worker = None;
+        state.retry_after = None;
+        true
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn concurrent_admission_is_immediate_busy_without_worker_or_network() {
+        let supervisor = Supervisor::default();
+        let _guard = supervisor.state.lock().unwrap();
+        let request = crate::domain::models::command_safety::Request {
+            schema_version: 1,
+            operation_digest: "a".repeat(64),
+            command: crate::domain::models::command_safety::Command {
+                argv: vec!["pwd".into()],
+                cwd: "/tmp".into(),
+                execution_kind: "argv",
+                shell: None,
+            },
+            task: crate::domain::models::command_safety::Task {
+                human_messages: vec![],
+            },
+            history: vec![],
+        };
+        let started = Instant::now();
+        assert!(matches!(supervisor.assess(&request), LocalResult::Busy));
+        assert!(started.elapsed() < Duration::from_millis(100));
+    }
     #[test]
     fn bounded_lines_do_not_accept_truncated_or_oversized_responses() {
         assert_eq!(
