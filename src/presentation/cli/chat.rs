@@ -25,7 +25,7 @@ use crate::{
     domain::{
         models::{
             annotations::SelectedContext,
-            chat::{ChatFailure, ChatPage, StreamEvent, valid_id},
+            chat::{ChatAttachment, ChatFailure, ChatPage, StreamEvent, valid_id},
             execution::{ExecutionDecision, ExecutionMode},
             native_auth::{AuthFailure, Session},
             remote_control::{RemoteEvent, RemoteEventKind},
@@ -686,7 +686,7 @@ struct LocalActionSession {
 
 #[derive(Default)]
 struct InteractiveRuntime {
-    attachments: Vec<String>,
+    attachments: Vec<ChatAttachment>,
     mode: ExecutionMode,
     web: bool,
     phone_api: Option<Arc<CortexClient>>,
@@ -1194,6 +1194,7 @@ struct RemoteCommandQueue {
 }
 
 struct QueuedRemotePrompt {
+    attachments: Vec<ChatAttachment>,
     source: &'static str,
     command_id: u64,
     text: String,
@@ -1212,6 +1213,13 @@ fn queued_remote_prompt(event: &RemoteEvent) -> Option<QueuedRemotePrompt> {
             },
             command_id: event.id,
             text: text.to_owned(),
+            attachments: event.payload["attachments"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| serde_json::from_value::<ChatAttachment>(entry.clone()).ok())
+                .filter(|file| file_ids.contains(&file.file_id))
+                .collect(),
             file_ids,
         })
 }
@@ -1433,7 +1441,7 @@ fn reset_active_conversation(
     controls: &mut TurnControl,
     active_remote_turn: &mut Option<RemoteTurnContext>,
     started: &mut Option<Instant>,
-    local_attachments: &mut Vec<String>,
+    local_attachments: &mut Vec<ChatAttachment>,
     surface: &mut Surface,
     out: &mut impl Write,
     notice: &str,
@@ -1724,11 +1732,63 @@ fn show_resume_choices(
     }
 }
 
+/// The download route requires an authenticated Asodya session. Remote file IDs
+/// are opaque. URL path segments prevent a file ID from changing the endpoint.
+fn show_attachment(
+    surface: &mut Surface,
+    out: &mut impl Write,
+    file_id: &str,
+    file: Option<&ChatAttachment>,
+) -> io::Result<()> {
+    let name = file
+        .and_then(|f| f.name.as_deref())
+        .filter(|name| !name.trim().is_empty());
+    let label = terminal::visible_literal(name.unwrap_or(file_id));
+    let mut metadata = Vec::new();
+    if let Some(kind) = file
+        .and_then(|f| f.content_type.as_deref())
+        .filter(|s| !s.is_empty())
+    {
+        metadata.push(terminal::visible_literal(kind));
+    }
+    if let Some(bytes) = file.and_then(|f| f.size_bytes) {
+        metadata.push(format!("{bytes} B"));
+    }
+    let status = if name.is_some() {
+        "Attached"
+    } else {
+        "Attached · metadata unavailable"
+    };
+    let suffix = if metadata.is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", metadata.join(" · "))
+    };
+    surface.text(out, &format!("  ↳ {label}{suffix}\n"))?;
+    surface.work(&format!("  {status} · {label}{suffix}"));
+    if !file_id.is_empty() && !matches!(file_id, "." | "..") {
+        let mut url = reqwest::Url::parse(settings::GATEWAY_URL).expect("static gateway URL");
+        url.set_path(settings::CORTEX_API_PATH);
+        url.path_segments_mut()
+            .expect("HTTPS has path segments")
+            .extend(["files", file_id, "content"]);
+        url.query_pairs_mut().append_pair("app_id", "cortex");
+        surface.work(&format!("    Download (sign-in required) · {url}"));
+    }
+    Ok(())
+}
+
 fn render_history(page: &ChatPage, surface: &mut Surface, out: &mut impl Write) -> io::Result<()> {
     surface.title(&page.chat.title);
     for input in &page.inputs {
+        surface.work_turn(&input.text);
         surface.begin_input_turn(out, "Input")?;
         surface.text(out, &format!("{}\n", clean(&input.text)))?;
+        if let Some(files) = page.input_attachments.get(&input.input_id) {
+            for file in files {
+                show_attachment(surface, out, &file.file_id, Some(file))?;
+            }
+        }
         for output in page
             .outputs
             .iter()
@@ -2307,16 +2367,16 @@ fn execute_slash(
         match command {
             SlashCommand::Logs => return Ok(SlashAction::ShowLogs),
             SlashCommand::Help if remote_request => (
-                "Commands: /help, /status, /settings, /stats, /model, /effort low|medium|high, /web on|off|fast|medium|deep, /memory on|off|local|global, /topic, /thinking on|off, /rc on".to_owned(),
+                "Commands: /help, /settings, /stats, /model, /effort low|medium|high, /web on|off|fast|medium|deep, /memory on|off|local|global, /topic, /thinking on|off, /rc on".to_owned(),
                 "completed",
             ),
             SlashCommand::Help => (
-                "Commands: /help, /logs, /status, /settings, /stats, /resume [number|ID|title], /model [id], /effort [low|medium|high], /web on|off|fast|medium|deep, /memory on|off|local|global, /topic [text|clear], /thinking on|off, /update, /auto-update [on|off], /rc on, /attach <file path>, /quit".to_owned(),
+                "Commands: /help, /logs, /settings, /stats, /resume [number|ID|title], /model [id], /effort [low|medium|high], /web on|off|fast|medium|deep, /memory on|off|local|global, /topic [text|clear], /thinking on|off, /update, /auto-update [on|off], /rc on, /attach <file path>, /quit".to_owned(),
                 "completed",
             ),
             SlashCommand::Attach(_) => ("Use /attach <file path> in the local terminal.".to_owned(), "unsupported"),
-            SlashCommand::Status => (
-                format!("Next prompt settings: model {}; effort {}; web {}; memory {} ({}); topic {}; thinking {}; auto-update {}. Phone control {}.",
+            SlashCommand::Settings => {
+                let current = format!("Current chat: model {}; effort {}; web {}; memory {} ({}); topic {}; thinking {}; auto-update {}. Phone control {}.",
                     agent_options.model_id.as_deref().unwrap_or("server default"),
                     agent_options.effort.as_deref().unwrap_or("account default"),
                     if agent_options.needs_web { format!("on ({})", agent_options.web_mode) } else { "off".into() },
@@ -2325,18 +2385,13 @@ fn execute_slash(
                     if agent_options.use_memory { agent_options.memory_topic.as_deref().filter(|s| !s.is_empty()).unwrap_or("default") } else { "unused" },
                     if agent_options.thinking { "on" } else { "off" },
                     if super::update::auto_update_enabled() { "on" } else { "off" },
-                    if remote.is_some() { "enabled" } else { "disabled" }),
-                "completed",
-            ),
-            SlashCommand::Settings => {
-                if let Some(api) = command_api {
-                    match api.account_settings() {
-                        Ok(value) => (account_defaults_text(&value["data"]), "completed"),
-                        Err(e) => (format!("Could not load the account defaults: {e}"), "failed"),
-                    }
-                } else {
-                    ("Account defaults require an authenticated Cortex session.".to_owned(), "failed")
-                }
+                    if remote.is_some() { "enabled" } else { "disabled" });
+                let (defaults, status) = match command_api.map(|api| api.account_settings()) {
+                    Some(Ok(value)) => (account_defaults_text(&value["data"]), "completed"),
+                    Some(Err(error)) => (format!("Could not load defaults for new chats: {error}"), "failed"),
+                    None => ("Defaults for new chats require an authenticated Cortex session.".to_owned(), "failed"),
+                };
+                (format!("{current}\n\n{defaults}"), status)
             }
             SlashCommand::SetDefault(field, value) => {
                 let patch = account_default_patch(field, &value);
@@ -4702,7 +4757,7 @@ pub fn execute(mut options: ChatOptions, out: &mut impl Write) -> io::Result<()>
     if options.continue_latest && chat.is_none() {
         return Err(failure("No Cortex conversation is available to continue."));
     }
-    let mut attachment_ids = Vec::new();
+    let mut attachments = Vec::new();
     if options.attachment_paths.len() > super::attachments::MAX_ATTACHMENTS {
         return Err(failure(format!(
             "At most {} attachments can be included per prompt.",
@@ -4710,12 +4765,16 @@ pub fn execute(mut options: ChatOptions, out: &mut impl Write) -> io::Result<()>
         )));
     }
     for path in options.attachment_paths {
-        let (name, id) = super::attachments::upload(api.as_ref(), std::path::Path::new(&path))
+        let file = super::attachments::upload(api.as_ref(), std::path::Path::new(&path))
             .map_err(failure)?;
         if options.prompt.is_none() {
-            writeln!(out, "Attached {} to the next local prompt.", clean(&name))?;
+            writeln!(
+                out,
+                "Attached {} to the next local prompt.",
+                terminal::visible_literal(file.name.as_deref().unwrap_or(&file.file_id))
+            )?;
         }
-        attachment_ids.push(id);
+        attachments.push(file);
     }
     if let Some(prompt) = options.prompt {
         if history
@@ -4732,7 +4791,7 @@ pub fn execute(mut options: ChatOptions, out: &mut impl Write) -> io::Result<()>
             api.upload_temporary_text("selected-annotations.txt", document)
         })
         .map_err(failure)?;
-        files.append(&mut attachment_ids);
+        files.extend(attachments.into_iter().map(|f| f.file_id));
         let mut state = ChatState {
             chat_id: chat.clone(),
             ..Default::default()
@@ -4767,7 +4826,7 @@ pub fn execute(mut options: ChatOptions, out: &mut impl Write) -> io::Result<()>
         telemetry,
         out,
         InteractiveRuntime {
-            attachments: attachment_ids,
+            attachments,
             mode: options.execution_mode,
             web: options.web,
             phone_api: remote_api,
@@ -5925,9 +5984,6 @@ fn interactive<G: ChatApi + 'static>(
                 dirty = true;
                 continue;
             }
-            surface.work_turn(&prompt.text);
-            surface.begin_input_turn(out, prompt.source)?;
-            surface.text(out, &format!("{}\n", clean(&prompt.text)))?;
             state = ChatState {
                 chat_id: chat.clone(),
                 ..Default::default()
@@ -5949,6 +6005,13 @@ fn interactive<G: ChatApi + 'static>(
                     continue;
                 }
             };
+            surface.work_turn(&prompt.text);
+            surface.begin_input_turn(out, prompt.source)?;
+            surface.text(out, &format!("{}\n", clean(&prompt.text)))?;
+            for file_id in &prompt.file_ids {
+                let metadata = prompt.attachments.iter().find(|f| &f.file_id == file_id);
+                show_attachment(&mut surface, out, file_id, metadata)?;
+            }
             state.workspace_root = Some(prepared_context.root.clone());
             state.workspace_instructions = prepared_context.instructions.clone();
             state.workspace_context_file_id = prepared_context.file_id.clone();
@@ -6349,15 +6412,19 @@ fn interactive<G: ChatApi + 'static>(
                                 } else {
                                     let path = super::attachments::selected_path(&path);
                                     match super::attachments::upload(api.as_ref(), &path) {
-                                        Ok((name, id)) => {
-                                            local_attachments.push(id);
+                                        Ok(file) => {
                                             surface.text(
                                                 out,
                                                 &format!(
                                                     "\nAttached {} to the next local prompt.\n",
-                                                    clean(&name)
+                                                    terminal::visible_literal(
+                                                        file.name
+                                                            .as_deref()
+                                                            .unwrap_or(&file.file_id)
+                                                    )
                                                 ),
                                             )?;
+                                            local_attachments.push(file);
                                         }
                                         Err(error) => {
                                             surface.error(out, &error)?;
@@ -6516,12 +6583,15 @@ fn interactive<G: ChatApi + 'static>(
                                 continue;
                             }
                         };
-                        file_ids.append(&mut local_attachments);
                         editor.take();
                         pending_context_files = None;
                         surface.work_turn(&text);
                         surface.begin_user_turn(out)?;
                         surface.text(out, &format!("{}\n", clean(&text)))?;
+                        for file in local_attachments.drain(..) {
+                            show_attachment(&mut surface, out, &file.file_id, Some(&file))?;
+                            file_ids.push(file.file_id);
+                        }
                         assistant_started = false;
                         state = ChatState {
                             chat_id: chat.clone(),
@@ -6659,8 +6729,7 @@ fn path_check_observation(
     )
 }
 
-/// `/settings`: the account defaults that every new chat starts with. The
-/// settings of the current chat are in `/status`.
+/// The account defaults section of the settings view.
 fn account_defaults_text(d: &Value) -> String {
     let on = |key: &str| {
         if d[key].as_bool().unwrap_or(false) {
@@ -6687,6 +6756,35 @@ fn account_defaults_text(d: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attachments_belong_to_the_prompt_and_resumed_input() {
+        let attachment = json!({"file_id":"resource-1","name":"contract.doc","content_type":"application/msword","size_bytes":1450});
+        let remote = RemoteEvent {
+            id: 5,
+            kind: RemoteEventKind::Prompt,
+            created_at_ms: 10,
+            payload: json!({"prompt":"Read this","file_ids":["resource-1"],"attachments":[attachment,{"file_id":"foreign","name":"unrelated.txt"}]}),
+        };
+        let prompt = queued_remote_prompt(&remote).unwrap();
+        assert_eq!(prompt.attachments.len(), 1);
+        assert_eq!(prompt.attachments[0].name.as_deref(), Some("contract.doc"));
+        let page: ChatPage = serde_json::from_value(json!({
+            "chat":{"session_id":"s","app_id":"cortex","title":"Docs","updated_at":"t"},
+            "inputs":[{"input_id":"first","text":"One"},{"input_id":"second","text":"Two"}],
+            "input_attachments":{"first":[attachment]}, "outputs":[]
+        }))
+        .unwrap();
+        let mut surface = Surface::new(100, 30, false);
+        let mut out = Vec::new();
+        render_history(&page, &mut surface, &mut out).unwrap();
+        let display = String::from_utf8(out).unwrap();
+        let position = display
+            .find("contract.doc · application/msword · 1450 B")
+            .unwrap();
+        assert!(display.find("One").unwrap() < position && position < display.find("Two").unwrap());
+        assert!(!display.contains("/content?"));
+    }
 
     /// cortex_cli#21: a keyring failure is named before a new sign-in; a
     /// missing session needs no reason, and a restored one needs no sign-in.
@@ -7036,6 +7134,7 @@ mod tests {
     fn remote_result_serialization_keeps_model_and_stats_text_in_bounded_typed_field() {
         let fixture = PaletteFixture;
         let prompt = QueuedRemotePrompt {
+            attachments: Vec::new(),
             source: "Phone",
             command_id: 77,
             text: "/stats".into(),
@@ -7094,6 +7193,7 @@ mod tests {
     #[test]
     fn command_result_statuses_match_the_remote_contract_for_all_outcomes() {
         let prompt = QueuedRemotePrompt {
+            attachments: Vec::new(),
             source: "Phone",
             command_id: 101,
             text: "/help".into(),
@@ -10512,6 +10612,7 @@ mod tests {
         }
         fn history(&self, _: &str) -> Result<ChatPage, ChatFailure> {
             Ok(ChatPage {
+                input_attachments: Default::default(),
                 chat: ChatSummary {
                     session_id: "10000000-0000-4000-8000-000000000001".into(),
                     app_id: "cortex".into(),

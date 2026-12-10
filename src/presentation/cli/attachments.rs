@@ -94,12 +94,18 @@ pub fn selected_path(input: &str) -> PathBuf {
 pub fn upload(
     api: &dyn crate::domain::services::chat::ChatApi,
     path: &Path,
-) -> Result<(String, String), String> {
+) -> Result<crate::domain::models::chat::ChatAttachment, String> {
     let (name, mime, bytes) = read(path)?;
+    let size_bytes = bytes.len() as u64;
     let id = api
         .upload_attachment(&name, mime, bytes)
         .map_err(|error| format!("Attachment upload failed: {}", upload_error(&error)))?;
-    Ok((name, id))
+    Ok(crate::domain::models::chat::ChatAttachment {
+        name: Some(name),
+        file_id: id,
+        content_type: Some(mime.into()),
+        size_bytes: Some(size_bytes),
+    })
 }
 
 fn read(path: &Path) -> Result<(String, &'static str, Vec<u8>), String> {

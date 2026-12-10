@@ -14,7 +14,6 @@ pub enum SlashCommand {
     Help,
     Logs,
     Attach(String),
-    Status,
     Stats(StatsGroup),
     Models,
     SelectModel(String),
@@ -63,11 +62,6 @@ pub const COMMANDS: &[CommandSuggestion] = &[
         remote_safe: true,
     },
     CommandSuggestion {
-        command: "/status",
-        description: "show the settings that the next prompt in this chat uses",
-        remote_safe: true,
-    },
-    CommandSuggestion {
         command: "/logs",
         description: "open session work and connection diagnostics",
         remote_safe: false,
@@ -84,7 +78,7 @@ pub const COMMANDS: &[CommandSuggestion] = &[
     },
     CommandSuggestion {
         command: "/settings",
-        description: "account defaults for new chats; change one: /settings effort|memory|web|thinking <value>",
+        description: "current chat and defaults for new chats; change a default: /settings effort|memory|web|thinking <value>",
         remote_safe: true,
     },
     CommandSuggestion {
@@ -255,7 +249,6 @@ pub fn parse(input: &str) -> Result<Option<SlashCommand>, ParseError> {
         _ if input.starts_with("/attach ") => SlashCommand::Attach(input[8..].trim().to_owned()),
         "/help" => SlashCommand::Help,
         "/logs" => SlashCommand::Logs,
-        "/status" => SlashCommand::Status,
         "/stats" => SlashCommand::Stats(StatsGroup::Overview),
         "/stats session" => SlashCommand::Stats(StatsGroup::Session),
         "/stats usage" => SlashCommand::Stats(StatsGroup::Usage),
@@ -379,7 +372,6 @@ pub fn valid_token(input: &str) -> Option<&'static str> {
             "/attach" => "/attach",
             "/help" => "/help",
             "/logs" => "/logs",
-            "/status" => "/status",
             "/stats" => "/stats",
             "/resume" => "/resume",
             "/model" => "/model",
@@ -432,7 +424,6 @@ pub fn remote_safe(input: &str) -> bool {
 pub fn remote_catalog() -> serde_json::Value {
     const CATALOG_COMMANDS: &[&str] = &[
         "/help",
-        "/status",
         "/settings",
         "/stats",
         "/model",
@@ -619,6 +610,9 @@ mod tests {
 
     #[test]
     fn remote_catalog_is_bounded_and_derived_from_remote_safe_registry_entries() {
+        assert!(parse("/status").is_err());
+        assert_eq!(valid_token("/status"), None);
+        assert!(!remote_safe("/status"));
         let catalog = remote_catalog();
         let commands = catalog["commands"].as_array().unwrap();
         assert_eq!(catalog["version"], 1);
@@ -629,7 +623,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 "/help",
-                "/status",
                 "/stats",
                 "/resume",
                 "/settings",
