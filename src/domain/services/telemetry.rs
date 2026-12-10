@@ -119,6 +119,14 @@ impl Telemetry {
                     "agent_protocol_unavailable",
                     "Backend agent protocol is unavailable.",
                 ),
+                crate::domain::models::chat::ChatFailure::ProviderProtocolUnavailable => (
+                    "provider_protocol_unavailable",
+                    "Backend provider protocol is unavailable.",
+                ),
+                crate::domain::models::chat::ChatFailure::ProviderKeyUnavailable => (
+                    "provider_key_unavailable",
+                    "Selected provider credential is unavailable.",
+                ),
                 crate::domain::models::chat::ChatFailure::ChatDeleted => {
                     ("chat_deleted", "Conversation was deleted.")
                 }
