@@ -92,10 +92,10 @@ def download_models(cache):
                 temporary.unlink(missing_ok=True)
 
 
-def runtime_identity():
+def runtime_identity(python_version=None):
     content = {
         "runtime": MANIFEST["runtime"],
-        "python": tuple(sys.version_info[:2]),
+        "python": python_version or tuple(sys.version_info[:2]),
         "system": platform.system(),
         "machine": platform.machine(),
     }
@@ -168,6 +168,49 @@ def inspect_runtime(target):
     return None
 
 
+def supported_runtime_python(target):
+    """Inspect the owned environment rather than assuming the setup interpreter.
+
+    A supported existing CPython may differ from the shell's current python3.
+    It still must have the same platform/ABI and its original identity stamp.
+    """
+    code = (
+        "import json,platform,sys,sysconfig; "
+        "print(json.dumps({'implementation':sys.implementation.name,"
+        "'python':list(sys.version_info[:2]),'system':platform.system(),"
+        "'machine':platform.machine(),'mac_version':platform.mac_ver()[0],"
+        "'libc':list(platform.libc_ver()),"
+        "'free_threaded':bool(sysconfig.get_config_var('Py_GIL_DISABLED'))}))"
+    )
+    try:
+        result = subprocess.run(
+            [str(target / "bin/python"), "-I", "-c", code],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        actual = json.loads(result.stdout)
+        if (
+            actual["implementation"] != "cpython"
+            or actual["free_threaded"]
+            or actual["system"] != platform.system()
+            or actual["machine"].lower() != platform.machine().lower()
+        ):
+            return None
+        version = tuple(actual["python"])
+        supported, _ = runtime_compatibility(
+            system=actual["system"],
+            machine=actual["machine"],
+            python=version,
+            mac_version=actual["mac_version"],
+            libc=tuple(actual["libc"]),
+        )
+        return version if supported else None
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return None
+
+
 def install_runtime(cache):
     """Publish a validated versioned environment; never mutate a live one."""
     identity = runtime_identity()
@@ -181,6 +224,13 @@ def install_runtime(cache):
         try:
             stamp = json.loads((current / ".ready.json").read_text())
             if stamp.get("runtime_identity") == identity and inspect_runtime(current):
+                return
+            actual_python = supported_runtime_python(current)
+            if (
+                actual_python is not None
+                and stamp.get("runtime_identity") == runtime_identity(actual_python)
+                and inspect_runtime(current)
+            ):
                 return
         except (OSError, ValueError):
             pass
