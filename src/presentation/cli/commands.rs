@@ -14,6 +14,8 @@ pub enum Command {
     Provider(ProviderCommand),
     Safety(SafetyCommand),
     RemoveVoiceModel,
+    /// Private pipe worker used only for local speech decoding.
+    VoiceWorker(String),
     InspectDirectory(String),
     Chat(ChatOptions),
 }
@@ -63,6 +65,19 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, ParseE
         .into_iter()
         .map(|s| s.into_string().map_err(|_| ParseError))
         .collect::<Result<_, _>>()?;
+    if values
+        .first()
+        .is_some_and(|value| value == "__voice-worker")
+    {
+        return match values.as_slice() {
+            [_, model]
+                if ["ggml-small-q5_1.bin", "ggml-base-q5_1.bin"].contains(&model.as_str()) =>
+            {
+                Ok(Command::VoiceWorker(model.clone()))
+            }
+            _ => Err(ParseError),
+        };
+    }
     if values
         .first()
         .is_some_and(|value| value == "inspect-directory")
@@ -264,6 +279,21 @@ mod execution_policy_tests {
 
     fn parsed(values: &[&str]) -> Result<Command, ParseError> {
         parse(values.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn private_voice_worker_accepts_only_pinned_names_and_no_extra_arguments() {
+        assert!(matches!(
+            parsed(&["__voice-worker", "ggml-small-q5_1.bin"]),
+            Ok(Command::VoiceWorker(_))
+        ));
+        for args in [
+            vec!["__voice-worker"],
+            vec!["__voice-worker", "/tmp/arbitrary-model"],
+            vec!["__voice-worker", "ggml-small-q5_1.bin", "extra"],
+        ] {
+            assert!(parsed(&args).is_err());
+        }
     }
 
     #[test]
