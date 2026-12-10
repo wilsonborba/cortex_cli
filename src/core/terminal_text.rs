@@ -78,8 +78,38 @@ mod tests {
 
 /// Presentation-only masking. Never changes argv, approval authority, file
 /// contents, or the tool result submitted to Cortex.
+fn redact_authorization_headers(mut value: String) -> String {
+    let mut offset = 0;
+    loop {
+        let lower = value.to_ascii_lowercase();
+        let Some(at) = lower[offset..].find("authorization").map(|n| offset + n) else {
+            break;
+        };
+        let mut colon = at + "authorization".len();
+        while value
+            .as_bytes()
+            .get(colon)
+            .is_some_and(|c| matches!(c, b' ' | b'\t' | b'"' | b'\'' | b'\\'))
+        {
+            colon += 1;
+        }
+        if value.as_bytes().get(colon) != Some(&b':') {
+            offset = colon;
+            continue;
+        }
+        let start = colon + 1;
+        let end = value[start..].find('\n').map_or(value.len(), |n| start + n);
+        // Display only: the entire header value can contain multiple Digest
+        // parameters or escaped JSON. Mask before token/key replacement so an
+        // opaque credential never loses only its recognizable scheme prefix.
+        value.replace_range(start..end, " [redacted]");
+        offset = start + " [redacted]".len();
+    }
+    value
+}
+
 pub fn tool_display(text: &str) -> String {
-    let mut value = clean(text);
+    let mut value = redact_authorization_headers(clean(text));
     let markers = [
         "authorization:",
         "authorization\":",
@@ -139,6 +169,27 @@ pub fn tool_display(text: &str) -> String {
 #[cfg(test)]
 mod tool_display_tests {
     use super::tool_display;
+    #[test]
+    fn whole_opaque_authorization_values_are_hidden_in_live_and_expanded_tool_text() {
+        for raw in [
+            "Authorization: Digest username=OPAQUE-DIGEST-SECRET, nonce=SECOND-OPAQUE-SECRET\nfiles: 12",
+            "Proxy-Authorization: Bearer OPAQUE-BEARER-SECRET\nfiles: 12",
+            r#"{"Authorization":"Basic OPAQUE-JSON-SECRET"}"#,
+            r#"["curl","-H","Authorization: Digest opaque=OPAQUE-CURL-SECRET"]"#,
+            r#"{\"proxy-authorization\":\"Bearer OPAQUE-ESCAPED-SECRET\"}"#,
+        ] {
+            let visible = tool_display(raw);
+            assert!(
+                !visible.contains("OPAQUE-"),
+                "opaque header credential leaked"
+            );
+            assert!(visible.contains("[redacted]"));
+            if raw.contains("files: 12") {
+                assert!(visible.contains("files: 12"));
+            }
+        }
+    }
+
     #[test]
     fn masks_credentials_in_output_and_json_argv_without_altering_observations() {
         let raw = "exit code: 1\nstdout:\nAPI_KEY=fixture-api-secret\nAuthorization: Bearer fixture-bearer-secret\nfiles: 12\nstderr:\nfailed password=fixture-password";
