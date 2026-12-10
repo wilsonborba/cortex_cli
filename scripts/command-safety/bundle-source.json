@@ -17,7 +17,7 @@
     "scripts/command-safety/measure.py": "9fc15ded3c4fc3300c5c89688675831a0ca4052bd270d2f0dc498a31170e01c1",
     "scripts/command-safety/resources.py": "b051b4ef09678986df68c4a06e6ee4bbcbeaa4fba8022c1852535c57f51e0bb7",
     "scripts/command-safety/setup.py": "cbb6666be834a62b6e3aad16ac06eb4f0423427514e359e58c1ad0523ed40541",
-    "scripts/command-safety/test_resources.py": "88785c737b36c735c4fc0929f6fa569812eefb54a0e10fb562cede62514a327a",
+    "scripts/command-safety/test_resources.py": "20ee71a158715a2739dc4d39a74992e038d186986299ce2217ef574a560bdca5",
     "scripts/command-safety/test_worker.py": "644564da5d9a002518e9ed4a6182b987a790da9887afe8c4b912f64b035f0769",
     "scripts/command-safety/verify_bundle.py": "affdbe7777fadef66d44d94b10076569b2a795f0774408d966ce156828ce89c4",
     "scripts/command-safety/worker.py": "bc4466d793208b87a68ba165c3f70cbe38db71dbdd32d95947fde6f36901217e",
