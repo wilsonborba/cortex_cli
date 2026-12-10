@@ -1,6 +1,6 @@
 [package]
 name = "cortex-cli"
-version = "0.9.4"
+version = "0.9.5"
 edition = "2024"
 rust-version = "1.91.1"
 description = "Cortex command-line client for macOS and Linux"
@@ -30,7 +30,7 @@ keyring = { version = "=3.6.3", features = ["sync-secret-service", "crypto-rust"
 keyring = { version = "=3.6.3", features = ["apple-native"] }
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "=0.29.0", features = ["fs", "process", "signal"] }
+nix = { version = "=0.29.0", features = ["dir", "fs", "process", "signal"] }
 
 [[bin]]
 name = "cortex"

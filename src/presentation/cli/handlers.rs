@@ -6,6 +6,17 @@ use super::{commands::Command, formatters};
 
 pub fn execute(command: Command, output: &mut impl Write) -> io::Result<()> {
     match command {
+        Command::InspectDirectory(path) => {
+            let report =
+                crate::domain::services::directory_inspection::inspect(std::path::Path::new(&path))
+                    .map_err(|_| {
+                        io::Error::other(
+                            "The requested directory cannot be opened for metadata inspection.",
+                        )
+                    })?;
+            serde_json::to_writer(&mut *output, &report).map_err(io::Error::other)?;
+            writeln!(output)
+        }
         Command::Help => output.write_all(formatters::help().as_bytes()),
         Command::Update => super::update::manual(output),
         Command::Version => writeln!(output, "{}", formatters::version()),
