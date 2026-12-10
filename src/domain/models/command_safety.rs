@@ -36,7 +36,7 @@ pub struct Request {
     pub task: Task,
     pub history: Vec<Observation>,
 }
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub struct ModelOutcome {
     pub status: String,
     pub model_id: String,
@@ -44,8 +44,18 @@ pub struct ModelOutcome {
     pub verdict: Option<String>,
     pub latency_ms: f64,
     pub supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probabilities: Option<std::collections::BTreeMap<String, f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_logit: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_logit: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsafe_probability: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Assessment {
     pub schema_version: u8,
     pub operation_digest: String,
@@ -62,10 +72,41 @@ impl Assessment {
             && self.lancet.revision == "abcaec3ace31c33f45a142ac9ed982a76888f9da"
             && self.shellkeeper.model_id == "hizkifw/shellkeeper-0.6b"
             && self.shellkeeper.revision == "f18972425907cfaedf9ad6eae8d2606c905b0030"
+            && (self.lancet.status != "ok"
+                || self.lancet.supported
+                    && self
+                        .lancet
+                        .verdict
+                        .as_deref()
+                        .is_some_and(|v| ["not_flagged", "review", "risky"].contains(&v)))
+            && (self.shellkeeper.status != "ok"
+                || self.shellkeeper.supported
+                    && self
+                        .shellkeeper
+                        .verdict
+                        .as_deref()
+                        .is_some_and(|v| ["safe", "unsafe"].contains(&v)))
             && [&self.lancet, &self.shellkeeper].iter().all(|x| {
                 ["ok", "abstain", "unavailable", "timeout"].contains(&x.status.as_str())
                     && x.latency_ms.is_finite()
                     && x.latency_ms >= 0.
+                    && [x.risk_logit, x.ask_logit]
+                        .into_iter()
+                        .flatten()
+                        .all(f64::is_finite)
+                    && x.unsafe_probability
+                        .is_none_or(|p| p.is_finite() && (0. ..=1.).contains(&p))
+                    && x.probabilities.as_ref().is_none_or(|m| {
+                        m.len() <= 4
+                            && m.iter().all(|(k, v)| {
+                                ["risk", "ask"].contains(&k.as_str())
+                                    && v.is_finite()
+                                    && (0. ..=1.).contains(v)
+                            })
+                    })
+                    && x.reason.as_ref().is_none_or(|r| {
+                        r.len() <= 80 && r.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                    })
             })
     }
     pub fn complete(&self) -> bool {
@@ -87,26 +128,35 @@ impl Assessment {
                 && self.shellkeeper.verdict.as_deref() == Some("unsafe")
     }
     pub fn summary(&self) -> String {
+        let location = match self.location.as_str() {
+            "local" => "this device",
+            "first_party" => "Cortex server fallback",
+            _ => "unknown",
+        };
+        let effects = match (self.lancet.status.as_str(), self.lancet.verdict.as_deref()) {
+            ("ok", Some("not_flagged")) => "not flagged",
+            ("ok", Some("review")) => "review requested",
+            ("ok", Some("risky")) => "risk flagged",
+            _ => "could not assess",
+        };
+        let context = match (
+            self.shellkeeper.status.as_str(),
+            self.shellkeeper.verdict.as_deref(),
+        ) {
+            ("ok", Some("safe")) => "no review flagged",
+            ("ok", Some("unsafe")) => "review required",
+            _ => "could not assess",
+        };
         format!(
-            "Command assessment · {} · effects: {} ({}) · task scope: {} ({})",
-            self.location,
-            self.lancet
-                .verdict
-                .as_deref()
-                .filter(|v| ["not_flagged", "review", "risky"].contains(v))
-                .unwrap_or("unassessed"),
-            self.lancet.status,
-            self.shellkeeper
-                .verdict
-                .as_deref()
-                .filter(|v| ["safe", "unsafe"].contains(v))
-                .unwrap_or("unassessed"),
-            self.shellkeeper.status
+            "Command assessment · {location} · effects (LANCET): {effects} · task/approval context (ShellKeeper): {context}. Your permissions still apply."
         )
     }
 }
 pub fn tighten(base: ExecutionDecision, assessment: Option<&Assessment>) -> ExecutionDecision {
-    if matches!(base, ExecutionDecision::Deny(_)) {
+    if matches!(
+        base,
+        ExecutionDecision::Deny(_) | ExecutionDecision::Ask { .. }
+    ) {
         return base;
     }
     if assessment.is_some_and(|a| {
@@ -138,6 +188,7 @@ mod tests {
                 verdict: Some(lancet.into()),
                 latency_ms: 1.,
                 supported: true,
+                ..Default::default()
             },
             shellkeeper: ModelOutcome {
                 status: "ok".into(),
@@ -146,6 +197,7 @@ mod tests {
                 verdict: Some(shellkeeper.into()),
                 latency_ms: 1.,
                 supported: true,
+                ..Default::default()
             },
         }
     }

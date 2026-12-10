@@ -124,6 +124,10 @@ impl Telemetry {
                     "provider_protocol_unavailable",
                     "Backend provider protocol is unavailable.",
                 ),
+                crate::domain::models::chat::ChatFailure::CommandAssessmentPending => (
+                    "command_assessment_pending",
+                    "Command assessment is pending; nothing dispatched.",
+                ),
                 crate::domain::models::chat::ChatFailure::ProviderKeyUnavailable => (
                     "provider_key_unavailable",
                     "Selected provider credential is unavailable.",

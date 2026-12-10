@@ -14,6 +14,7 @@ import shlex
 import socket
 import sys
 import time
+import threading
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -433,6 +434,21 @@ class Pair:
         return response
 
 
+def watch_owner(parent_pid, activity, *, parent=os.getppid, clock=time.monotonic, exit_process=os._exit, wait=time.sleep):
+    """Release only this worker after its owning process exits or 120s idle.
+
+    The PID is a trusted launch argument; assessment JSON cannot change it.
+    Native inference may outlive Python futures, so exit terminates our whole
+    owned worker rather than leaving model threads resident after the CLI exits.
+    """
+    while True:
+        wait(0.5)
+        active, touched = activity()
+        if parent() != parent_pid or (not active and clock() - touched >= 120):
+            exit_process(0)
+            return
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--cache-dir", type=Path, default=cache_default())
@@ -442,7 +458,10 @@ def main():
     p.add_argument("--deadline-ms", type=int, default=3000)
     p.add_argument("--min-available-mib", type=int, default=3072)
     p.add_argument("--max-context-tokens", type=int, default=1024)
+    p.add_argument("--parent-pid", type=int)
     a = p.parse_args()
+    if a.parent_pid is not None and (a.parent_pid <= 1 or a.parent_pid != os.getppid()):
+        p.error("Worker owner is not the launching parent")
     if (
         not 1 <= a.deadline_ms <= 3000
         or not 32 <= a.max_context_tokens <= 4096
@@ -454,6 +473,10 @@ def main():
         print(json.dumps(readiness))
         return
     no_network()
+    activity = [False, time.monotonic()]
+    if a.parent_pid is not None:
+        threading.Thread(target=watch_owner, args=(a.parent_pid, lambda: tuple(activity)), daemon=True).start()
+    activity[0] = True
     models = {}
     if readiness["ready"]:
         for name, loader in [
@@ -477,6 +500,7 @@ def main():
         flush=True,
     )
     pair = Pair(models, a.deadline_ms, a.location)
+    activity[:] = [False, time.monotonic()]
     while True:
         line = sys.stdin.buffer.readline(MAX_REQUEST + 1)
         if not line:
@@ -492,7 +516,9 @@ def main():
                 request = {}
         if not isinstance(request, dict):
             request = {}
+        activity[0] = True
         print(json.dumps(pair.assess(request), allow_nan=False), flush=True)
+        activity[:] = [False, time.monotonic()]
         if not a.serve:
             break
     # Caller owns process lifetime; native inference cannot be interrupted by a
