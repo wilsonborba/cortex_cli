@@ -4182,7 +4182,8 @@ fn record_cli_operation_with_target(
                 }
             }
             ToolName::ReplaceFileContent => {
-                if output == "File change applied." {
+                if output == "File change applied." || output.starts_with("File change applied.\n")
+                {
                     "Applied".to_owned()
                 } else if output.starts_with(REJECTED_PREFIX) {
                     "Denied".to_owned()
