@@ -34,6 +34,8 @@ impl fmt::Display for ChatFailure {
             Self::IncompleteStream => {
                 f.write_str("The connection ended before the output completed.")
             }
+            Self::Rejected(Some(1062)) => f.write_str("The active tool stopped reporting progress (error 1062). Its execution outcome is unconfirmed; inspect the work history before retrying."),
+            Self::Rejected(Some(1061)) => f.write_str("The tool turn reached its execution deadline (error 1061). Inspect the work history for completed or interrupted actions before retrying."),
             Self::Rejected(Some(number)) => {
                 write!(f, "Cortex could not complete the request (error {number}).")
             }

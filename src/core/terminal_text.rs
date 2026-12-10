@@ -75,3 +75,87 @@ mod tests {
         assert_eq!(clean("\u{202e}text\r\n\t"), "text\n\t");
     }
 }
+
+/// Presentation-only masking. Never changes argv, approval authority, file
+/// contents, or the tool result submitted to Cortex.
+pub fn tool_display(text: &str) -> String {
+    let mut value = clean(text);
+    let markers = [
+        "authorization:",
+        "authorization\":",
+        "x-api-key:",
+        "x-api-key\":",
+        "api_key=",
+        "api_key\":",
+        "api-key=",
+        "--api-key",
+        "--token",
+        "password=",
+        "password\":",
+        "access_token=",
+        "access_token\":",
+    ];
+    let mut offset = 0;
+    while offset < value.len() {
+        let lower = value.to_ascii_lowercase();
+        let next = markers
+            .iter()
+            .filter_map(|marker| {
+                lower[offset..]
+                    .find(marker)
+                    .map(|at| (offset + at, marker.len()))
+            })
+            .min_by_key(|x| x.0);
+        let Some((at, length)) = next else { break };
+        let mut start = at + length;
+        while value
+            .as_bytes()
+            .get(start)
+            .is_some_and(|c| matches!(c, b' ' | b'\t' | b'"' | b'\'' | b':' | b'=' | b','))
+        {
+            start += 1;
+        }
+        for scheme in ["bearer ", "basic "] {
+            if lower[start..].starts_with(scheme) {
+                start += scheme.len();
+                break;
+            }
+        }
+        let end = value[start..]
+            .char_indices()
+            .find(|(_, c)| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}' | ']'))
+            .map(|(index, _)| start + index)
+            .unwrap_or(value.len());
+        if end > start {
+            value.replace_range(start..end, "[redacted]");
+            offset = start + "[redacted]".len();
+        } else {
+            offset = start;
+        }
+    }
+    value
+}
+
+#[cfg(test)]
+mod tool_display_tests {
+    use super::tool_display;
+    #[test]
+    fn masks_credentials_in_output_and_json_argv_without_altering_observations() {
+        let raw = "exit code: 1\nstdout:\nAPI_KEY=fixture-api-secret\nAuthorization: Bearer fixture-bearer-secret\nfiles: 12\nstderr:\nfailed password=fixture-password";
+        let display = tool_display(raw);
+        for secret in [
+            "fixture-api-secret",
+            "fixture-bearer-secret",
+            "fixture-password",
+        ] {
+            assert!(!display.contains(secret));
+        }
+        assert!(display.contains("files: 12"));
+        assert!(raw.contains("fixture-api-secret"));
+        let argv =
+            r#"["curl","-H","Authorization: Bearer fixture-token","--api-key","fixture-key"]"#;
+        let display = tool_display(argv);
+        assert!(!display.contains("fixture-token"));
+        assert!(!display.contains("fixture-key"));
+    }
+}
