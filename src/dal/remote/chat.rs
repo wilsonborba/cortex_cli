@@ -59,10 +59,20 @@ fn openrouter_headers(
         .header("x-cortex-provider-key", header))
 }
 
-#[derive(Default)]
 struct AgentRequest {
+    tools: bool,
     workspace_context_file_id: Option<String>,
     options: AgentOptions,
+}
+
+impl Default for AgentRequest {
+    fn default() -> Self {
+        Self {
+            tools: true,
+            workspace_context_file_id: None,
+            options: AgentOptions::default(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -481,7 +491,7 @@ impl CortexClient {
             return Err(ChatFailure::InvalidInput);
         }
         let mut input = json!({"text":text,"stream":true});
-        let tools = agent.is_some();
+        let tools = agent.as_ref().is_some_and(|agent| agent.tools);
         // mapped-v3 is mapped-v2 plus the request_decision tool (Cortex 1.8).
         let protocol = if agent.as_ref().is_some_and(|agent| agent.options.decisions) {
             "mapped-v3"
@@ -700,6 +710,7 @@ impl ChatApi for CortexClient {
             text,
             file_ids,
             Some(AgentRequest {
+                tools: true,
                 workspace_context_file_id: workspace_context_file_id.map(str::to_owned),
                 options: AgentOptions {
                     needs_web,
@@ -722,7 +733,25 @@ impl ChatApi for CortexClient {
             text,
             file_ids,
             Some(AgentRequest {
+                tools: true,
                 workspace_context_file_id: workspace_context_file_id.map(str::to_owned),
+                options: options.clone(),
+            }),
+        )
+    }
+
+    fn send_background(
+        &self,
+        text: &str,
+        options: &AgentOptions,
+    ) -> Result<Box<dyn Read + Send>, ChatFailure> {
+        self.send_request(
+            None,
+            text,
+            &[],
+            Some(AgentRequest {
+                tools: false,
+                workspace_context_file_id: None,
                 options: options.clone(),
             }),
         )
@@ -1911,6 +1940,34 @@ mod tests {
             Err(ChatFailure::HttpStatus(502))
         ));
         let _ = worker.join().unwrap();
+    }
+
+    #[test]
+    fn background_request_uses_owned_chat_settings_without_enabling_tools() {
+        let (client, worker) = server(200, "text/event-stream", String::new());
+        client
+            .send_background(
+                "Synthetic background question",
+                &AgentOptions {
+                    model_id: Some("bonsai25-uncensored".into()),
+                    effort: Some("high".into()),
+                    memory_scope: Some("off".into()),
+                    use_memory: false,
+                    decisions: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let request = worker.join().unwrap();
+        assert!(request.starts_with("POST /apps/cortex/v1/chats "));
+        assert!(!request.to_ascii_lowercase().contains("x-cortex-tools:"));
+        let body: Value = serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["chat_origin"], "cli");
+        assert_eq!(body["effort"], "high");
+        assert_eq!(body["memory_scope"], "off");
+        assert_eq!(body["model_id"], "bonsai25-uncensored");
+        assert_eq!(body["use_memory"], false);
+        assert!(body.get("client_runtime").is_none());
     }
 
     #[test]
