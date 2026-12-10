@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.1
+
+- Search saved conversations by title or ID, select multi-digit numbers, and keep Enter aligned with the highlighted row after arrow navigation. The picker fits narrow terminals without leaving wrapped rows (#30).
+
 ## 0.9.0
 
 - Attached files appear with their input in live and resumed conversations. Ctrl+O shows attachment details and the authenticated download address. The /settings command shows both the current chat and defaults for new chats.
