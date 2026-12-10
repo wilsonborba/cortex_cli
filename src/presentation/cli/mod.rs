@@ -7,6 +7,7 @@ pub mod brand;
 pub mod chat;
 pub mod choice;
 pub mod commands;
+mod connect;
 pub mod formatters;
 pub mod handlers;
 mod markdown;

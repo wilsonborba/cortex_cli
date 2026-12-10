@@ -4,7 +4,7 @@ use super::markdown::{Markdown, Style as ResponseStyle};
 use super::slash::CommandSuggestion;
 use crate::{core::terminal_text::clean, domain::services::chat::ChatState};
 use crossterm::{
-    cursor::{MoveToColumn, MoveUp, Show},
+    cursor::{MoveTo, MoveToColumn, MoveUp, Show},
     event::{
         DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
         PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
@@ -20,6 +20,91 @@ use std::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+
+#[derive(Default)]
+pub(crate) struct ModalFrame {
+    rows: Vec<String>,
+    geometry: (u16, u16),
+}
+impl ModalFrame {
+    pub(crate) fn paint(
+        &mut self,
+        out: &mut impl Write,
+        lines: Vec<String>,
+        width: u16,
+        height: u16,
+    ) -> io::Result<()> {
+        use unicode_width::UnicodeWidthChar;
+        let rows = lines
+            .into_iter()
+            .take(height as usize)
+            .map(|line| {
+                let mut result = String::new();
+                let mut used = 0;
+                for c in clean(&line).chars() {
+                    let n = c.width().unwrap_or(0);
+                    if used + n >= width as usize {
+                        break;
+                    }
+                    used += n;
+                    result.push(c);
+                }
+                result
+            })
+            .collect::<Vec<_>>();
+        let changed_geometry = self.geometry != (width, height);
+        let mut frame = Vec::new();
+        if changed_geometry {
+            queue!(frame, Clear(ClearType::All), MoveTo(0, 0))?;
+        }
+        for index in 0..rows.len().max(self.rows.len()).min(height as usize) {
+            if changed_geometry || rows.get(index) != self.rows.get(index) {
+                crossterm::queue!(
+                    frame,
+                    MoveTo(0, index as u16),
+                    Clear(ClearType::CurrentLine)
+                )?;
+                if let Some(line) = rows.get(index) {
+                    write!(frame, "{line}")?;
+                }
+            }
+        }
+        if !frame.is_empty() {
+            out.write_all(b"\x1b[?2026h")?;
+            out.write_all(&frame)?;
+            out.write_all(b"\x1b[?2026l")?;
+            out.flush()?;
+        }
+        self.rows = rows;
+        self.geometry = (width, height);
+        Ok(())
+    }
+}
+
+/// A short keyboard modal restores the underlying inline conversation on exit.
+pub(crate) fn modal<W: Write, T>(
+    out: &mut W,
+    body: impl FnOnce(&mut W) -> io::Result<T>,
+) -> io::Result<T> {
+    execute!(
+        out,
+        crossterm::terminal::EnterAlternateScreen,
+        Clear(ClearType::All),
+        crossterm::cursor::MoveTo(0, 0)
+    )?;
+    let result = body(out);
+    let restored = execute!(out, crossterm::terminal::LeaveAlternateScreen);
+    match result {
+        Ok(value) => {
+            restored?;
+            Ok(value)
+        }
+        Err(error) => {
+            let _ = restored;
+            Err(error)
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StatsBarColor {
@@ -65,8 +150,13 @@ pub fn recording_meter(
     let fill = filled * bars / 8;
     let bar = format!("[{}{}]", "#".repeat(fill), "-".repeat(bars - fill));
     if compact {
+        let state = if state == "Quiet/silent" {
+            "Quiet"
+        } else {
+            state
+        };
         format!(
-            "Recording · Esc · {} {bar} {state}",
+            "Recording Esc {state} {} {bar}",
             crate::core::duration::elapsed(elapsed)
         )
     } else {
@@ -3043,7 +3133,11 @@ impl Surface {
                 } else {
                     "    ↑↓ run · Tab · Esc"
                 }
-            } else if editor.text.contains('\n') || self.columns < 64 || cfg!(target_os = "android")
+            } else if editor.text.contains('\n')
+                || self.columns < 64
+                || cfg!(target_os = "android")
+                || voice_status
+                    .is_some_and(|status| status.starts_with("Recording") && status.contains('['))
             {
                 "    Enter send   Ctrl+J newline"
             } else {
@@ -4652,7 +4746,8 @@ mod stable_work_view_tests {
             true,
         );
         assert!(quiet.contains("1m 1s"));
-        assert!(quiet.contains("Quiet/silent"));
+        assert!(quiet.contains("Quiet"));
+        assert!(quiet.chars().count() <= 40);
         assert!(quiet.contains("[---]"));
         let signal = recording_meter(
             Duration::from_secs(3661),
