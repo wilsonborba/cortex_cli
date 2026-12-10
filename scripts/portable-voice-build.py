@@ -43,8 +43,14 @@ def check_build(root, target):
                 raise ValueError('Built Whisper does not satisfy ' + name + '=' + value +
                                  '; invalidate only whisper-rs-sys in this CLI target and rebuild')
         checked_flags = 0
-        for flags in cache.parent.glob('ggml/src/ggml-cpu/**/flags.make'):
-            text = flags.read_text()
+        flags_texts = [flags.read_text() for flags in cache.parent.rglob('flags.make')
+                       if flags.parent.name.startswith('ggml-cpu')]
+        compile_commands = cache.parent / 'compile_commands.json'
+        if compile_commands.is_file():
+            flags_texts += [entry.get('command', ' '.join(entry.get('arguments', [])))
+                            for entry in json.loads(compile_commands.read_text())
+                            if 'ggml-cpu' in entry.get('file', '')]
+        for text in flags_texts:
             if re.search(r'-(?:march|mcpu)=native\b|-m(?:amx|avx|fma|f16c|bmi2|sse4)', text):
                 raise ValueError('Built Whisper still contains host-specific/optional CPU flags')
             checked_flags += 1
