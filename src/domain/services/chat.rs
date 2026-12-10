@@ -121,6 +121,14 @@ pub trait ChatApi: Send + Sync {
             options.needs_web,
         )
     }
+    /// Independent owned Cortex conversation with tool dispatch disabled.
+    fn send_background(
+        &self,
+        _text: &str,
+        _options: &AgentOptions,
+    ) -> Result<Box<dyn Read + Send>, ChatFailure> {
+        Err(ChatFailure::AgentProtocolUnavailable)
+    }
     fn submit_tool_result(
         &self,
         _chat: &str,
