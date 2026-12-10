@@ -1,3 +1,9 @@
+## 0.9.11
+
+- Discover /connect from the slash menu, or use /connect openrouter. Choose a provider, enter a masked device key, verify it through Cortex without a model generation, and choose a model for this chat or explicitly save an account default for new chats. Existing keys survive failed replacement checks; disconnecting changes only the device keyring. Requires API2.16 for guided verification/account model defaults.
+- Make the saved-conversation selector compact and stable: aligned short local dates, explicit title ellipses, selected-row marker, separate New conversation action, viewport bounds and clear navigation verbs. Narrow terminals show the selected date separately.
+- Escape cancels the generated /rc on offer without retaining a connect command in the composer. Recording uses a shorter quiet label on narrow terminals and omits the redundant dictate hint while capturing.
+
 ## 0.9.10
 
 - Keep the intentionally unavailable Android/Termux voice adapter compatible with the recording display interface. No microphone or synthetic meter is enabled there. Version0.9.9 failed its Android build gate and was not published.

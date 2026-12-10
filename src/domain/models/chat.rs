@@ -30,7 +30,7 @@ impl fmt::Display for ChatFailure {
         match self {
             Self::ProviderProtocolUnavailable => f.write_str("This Cortex backend does not support the selected OpenRouter workflow. Update the backend before retrying; no local action was dispatched."),
             Self::CommandAssessmentPending => f.write_str("Command assessment is still running. Nothing has been dispatched; wait for its outcome or cancel."),
-            Self::ProviderKeyUnavailable => f.write_str("OpenRouter key could not be read. Unlock the OS keyring, or configure a key with cortex provider set openrouter."),
+            Self::ProviderKeyUnavailable => f.write_str("OpenRouter key could not be read. Unlock the OS keyring or use /connect openrouter on this device. The selected model was not changed."),
             Self::ExecutionOutcomeUncertain => f.write_str("A previous or unconfirmed executor may own this operation. This CLI will not run it again or report that it did not run. Waiting for its result; Ctrl+C can stop the output."),
             Self::AgentProtocolUnavailable => f.write_str("This Cortex backend does not support the required agent protocol. No local tools will run; update the backend before retrying."),
             Self::HttpStatus(status) => write!(f,"Cortex returned HTTP {status}. The service may be restarting; existing actions will not be repeated."),
@@ -42,7 +42,7 @@ impl fmt::Display for ChatFailure {
             Self::IncompleteStream => {
                 f.write_str("The connection ended before the output completed.")
             }
-            Self::Rejected(Some(1070)) => f.write_str("OpenRouter refused provider credentials or model access. Check the selected model and the key configured with cortex provider set openrouter."),
+            Self::Rejected(Some(1070)) => f.write_str("OpenRouter refused provider credentials or model access. Check model access or replace the device key with /connect openrouter."),
             Self::Rejected(Some(1071)) => f.write_str("OpenRouter reports insufficient credits for this request. Check the provider account balance or select another available model."),
             Self::Rejected(Some(1072)) => f.write_str("OpenRouter rate limited this request. Retry later."),
             Self::Rejected(Some(1073)) => f.write_str("OpenRouter is temporarily unavailable. Retry later."),

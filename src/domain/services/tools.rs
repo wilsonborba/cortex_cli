@@ -761,15 +761,18 @@ fn resolve_command_cwd(root: &Path, raw: &str) -> Result<PathBuf, ToolError> {
 
 fn resolve(root: &Path, path: &str) -> Result<PathBuf, ToolError> {
     let relative = Path::new(path);
-    if relative.is_absolute()
-        || relative
-            .components()
-            .any(|part| matches!(part, Component::ParentDir | Component::Prefix(_)))
+    if relative
+        .components()
+        .any(|part| matches!(part, Component::ParentDir))
     {
         return Err(ToolError::InvalidPath);
     }
-    let path = root
-        .join(relative)
+    let candidate = if relative.is_absolute() {
+        relative.to_path_buf()
+    } else {
+        root.join(relative)
+    };
+    let path = candidate
         .canonicalize()
         .map_err(|_| ToolError::ReadFailed)?;
     if !path.starts_with(root) {
@@ -1075,6 +1078,43 @@ mod tests {
     }
 
     #[test]
+    fn absolute_and_relative_paths_share_the_same_canonical_workspace_boundary() {
+        let root =
+            std::env::temp_dir().join(format!("cortex-absolute-path-{}", rand::random::<u64>()));
+        fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        fs::write(root.join("settings.ini"), "environment=staging\n").unwrap();
+        symlink("settings.ini", root.join("first-link")).unwrap();
+        symlink("first-link", root.join("second-link")).unwrap();
+        for path in [
+            "settings.ini".to_owned(),
+            root.join("settings.ini").to_string_lossy().into_owned(),
+            root.join("second-link").to_string_lossy().into_owned(),
+        ] {
+            let request=ToolRequest::from_event(&json!({"call_id":"30000000-0000-4000-8000-000000000003","name":"view_file","arguments":{"path":path}})).unwrap();
+            assert!(
+                execute_readonly_at(&request, &root)
+                    .unwrap()
+                    .unwrap()
+                    .contains("environment=staging")
+            );
+            let request=ToolRequest::from_event(&json!({"call_id":"30000000-0000-4000-8000-000000000003","name":"replace_file_content","arguments":{"path":path,"find":"staging","replace":"production"}})).unwrap();
+            assert!(
+                matches!(prepare_action_at(&request,&root),Ok(ActionPreimage::File{path,..}) if path==root.join("settings.ini"))
+            );
+        }
+        assert_eq!(
+            super::resolve(&root, &root.parent().unwrap().to_string_lossy()),
+            Err(ToolError::InvalidPath)
+        );
+        assert_eq!(
+            super::resolve(&root, "../settings.ini"),
+            Err(ToolError::InvalidPath)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn symlinks_resolving_outside_the_workspace_are_rejected() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1090,6 +1130,8 @@ mod tests {
 
         for arguments in [
             json!({"path":"escape.txt"}),
+            json!({"path":root.join("escape.txt").to_string_lossy()}),
+            json!({"path":outside.to_string_lossy()}),
             json!({"query":"private","paths":["escape.txt"]}),
         ] {
             let name = if arguments.get("path").is_some() {
