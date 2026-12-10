@@ -93,7 +93,7 @@ jobs:
         run: >-
           cargo test --locked --release
           --lib --test install_script --test package_release --test cli
-          --test tools --test execution
+          --test tools --test tool_lifecycle
 
       # Keychain trusts an application by its code signature. One stable
       # identity keeps "Always Allow" valid after an update, so macOS does
