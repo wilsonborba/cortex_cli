@@ -1892,7 +1892,13 @@ fn render_history(page: &ChatPage, surface: &mut Surface, out: &mut impl Write) 
     surface.title(&page.chat.title);
     for input in &page.inputs {
         surface.work_turn(&input.text);
-        surface.begin_input_turn(out, "Input")?;
+        let source = match page.input_origins.get(&input.input_id).map(String::as_str) {
+            Some("phone") => "Phone",
+            Some("web") => "Web",
+            // Older servers and local/legacy turns have no verified provenance.
+            _ => "Input",
+        };
+        surface.begin_input_turn(out, source)?;
         surface.text(out, &format!("{}\n", clean(&input.text)))?;
         if let Some(files) = page.input_attachments.get(&input.input_id) {
             for file in files {
@@ -6868,6 +6874,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn restored_history_preserves_verified_origins_and_uses_neutral_legacy_labels() {
+        let page: ChatPage = serde_json::from_value(json!({
+            "chat":{"session_id":"s","app_id":"cortex","title":"Origins","updated_at":"t"},
+            "inputs":[{"input_id":"p","text":"phone text"},{"input_id":"w","text":"web text"},{"input_id":"l","text":"legacy text"}],
+            "input_origins":{"p":"phone","w":"web","l":"untrusted unknown"},"outputs":[]
+        })).unwrap();
+        let mut out = Vec::new();
+        render_history(&page, &mut Surface::new(80, 24, false), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Phone"));
+        assert!(text.contains("Web"));
+        assert!(text.contains("Input"));
+        assert!(!text.contains("untrusted unknown"));
+        assert!(text.find("Phone").unwrap() < text.find("phone text").unwrap());
+        assert!(text.find("Web").unwrap() < text.find("web text").unwrap());
+        assert!(text.find("Input").unwrap() < text.find("legacy text").unwrap());
+    }
+
+    #[test]
     fn attachments_belong_to_the_prompt_and_resumed_input() {
         let attachment = json!({"file_id":"resource-1","name":"contract.doc","content_type":"application/msword","size_bytes":1450});
         let remote = RemoteEvent {
@@ -10820,6 +10845,7 @@ mod tests {
         }
         fn history(&self, _: &str) -> Result<ChatPage, ChatFailure> {
             Ok(ChatPage {
+                input_origins: Default::default(),
                 input_attachments: Default::default(),
                 chat: ChatSummary {
                     session_id: "10000000-0000-4000-8000-000000000001".into(),
