@@ -78,7 +78,8 @@ impl Telemetry {
         if let Err(error) = result {
             let (error_type, message) = match error {
                 crate::domain::models::chat::ChatFailure::Connection
-                | crate::domain::models::chat::ChatFailure::HttpStatus(_) => {
+                | crate::domain::models::chat::ChatFailure::HttpStatus(_)
+                | crate::domain::models::chat::ChatFailure::ProgressRetry { .. } => {
                     ("connection", "Chat connection failed.")
                 }
                 crate::domain::models::chat::ChatFailure::Unauthorized => {
