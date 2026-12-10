@@ -42,6 +42,30 @@ impl CortexClient {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn local_staging_qa() -> Result<Self, ChatFailure> {
+        let mut client = Self::with_base(
+            "http://127.0.0.1:18003",
+            Arc::new(Session {
+                session_id: "staging-session".into(),
+                csrf_token: "staging-csrf".into(),
+            }),
+        )?;
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "x-uuid",
+            reqwest::header::HeaderValue::from_static("cortex-staging-qa"),
+        );
+        client.client = Client::builder()
+            .default_headers(headers)
+            .redirect(Policy::none())
+            .connect_timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(900))
+            .build()
+            .map_err(|_| ChatFailure::Connection)?;
+        Ok(client)
+    }
+
     fn with_base(base: &str, session: Arc<Session>) -> Result<Self, ChatFailure> {
         if !session.is_valid() {
             return Err(ChatFailure::Unauthorized);
