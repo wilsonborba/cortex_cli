@@ -36,7 +36,7 @@ fn editing_preserves_unicode_and_multiline_paste_without_submitting() {
 #[test]
 fn detail_toggle_is_data_sensitive_and_estimates_are_never_invented() {
     let state = ChatState {
-        activity: vec!["Read page 3 of 10".into()],
+        activity: vec![r#"Reading page (file.read.page) 3/10 {"file":"fixture.txt"}"#.into()],
         stage: "gather".into(),
         ..Default::default()
     };
@@ -44,7 +44,7 @@ fn detail_toggle_is_data_sensitive_and_estimates_are_never_invented() {
     let expanded = activity_lines(&state, true, Some(Duration::from_millis(2500)), 24).join("\n");
     assert!(!collapsed.contains("Read page"));
     assert!(!collapsed.contains("Gathering"));
-    assert!(expanded.contains("Read page 3 of 10"));
+    assert!(expanded.contains("Attachment fixture.txt · pages 3/10"));
     assert!(expanded.contains("2.5s"));
     assert!(!expanded.contains("average"));
     let state = ChatState {
@@ -63,7 +63,7 @@ fn inline_frames_do_not_capture_mouse_or_use_alternate_screen() {
     let mut output = Vec::new();
     let mut surface = Surface::new(40, 24, true);
     let state = ChatState {
-        activity: vec!["Reading a source".into()],
+        activity: vec![r#"Reading a source (web.page.read) {"url":"https://example.test"}"#.into()],
         ..Default::default()
     };
     surface.text(&mut output, "สวัสดี answer").unwrap();
