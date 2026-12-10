@@ -3,10 +3,12 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 struct TestDir(PathBuf);
+static FIXTURE_ID: AtomicU64 = AtomicU64::new(0);
 
 impl TestDir {
     fn new() -> Self {
@@ -15,8 +17,9 @@ impl TestDir {
             .unwrap()
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "cortex-cli-package-release-{}-{nonce}",
-            std::process::id()
+            "cortex-cli-package-release-{}-{nonce}-{}",
+            std::process::id(),
+            FIXTURE_ID.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir_all(&path).unwrap();
         Self(path)
@@ -111,7 +114,11 @@ fn failed_manifest_publish_removes_only_new_archive_and_preserves_existing_asset
     let result = run_with_manifest_move_failure(root.path(), &binary, &output_dir, &mv_path);
 
     assert!(!result.status.success(), "manifest publication must fail");
-    assert!(!output_dir.join(archive_name).exists());
+    assert!(
+        !output_dir.join(archive_name).exists(),
+        "new archive survived failed publication; stderr: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
     assert_eq!(
         fs::read(output_dir.join("SHA256SUMS")).unwrap(),
         old_manifest
@@ -157,7 +164,12 @@ fn package_archive_records_neutral_owner_metadata() {
         .arg(&archive)
         .output()
         .unwrap();
-    assert!(listing.status.success());
+    assert!(
+        listing.status.success(),
+        "archive could not be read; packaging stderr: {}; tar stderr: {}",
+        String::from_utf8_lossy(&result.stderr),
+        String::from_utf8_lossy(&listing.stderr)
+    );
     let listing = String::from_utf8(listing.stdout).unwrap();
     let member = listing
         .lines()

@@ -13,23 +13,28 @@ use crossterm::{
 use std::io::{self, IsTerminal, Write};
 use zeroize::Zeroizing;
 
-struct RawInput;
+struct RawInput(bool);
 
 impl RawInput {
     fn enter() -> io::Result<Self> {
-        terminal::enable_raw_mode()?;
-        Ok(Self)
+        let was_raw = terminal::is_raw_mode_enabled()?;
+        if !was_raw {
+            terminal::enable_raw_mode()?;
+        }
+        Ok(Self(was_raw))
     }
 }
 
 impl Drop for RawInput {
     fn drop(&mut self) {
-        let _ = terminal::disable_raw_mode();
+        if !self.0 {
+            let _ = terminal::disable_raw_mode();
+        }
     }
 }
 
-fn read_key() -> io::Result<Zeroizing<String>> {
-    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+pub(crate) fn read_key_into(out: &mut impl Write) -> io::Result<Option<Zeroizing<String>>> {
+    if !io::stdin().is_terminal() {
         return Err(io::Error::other(
             "Provider keys require an interactive terminal.",
         ));
@@ -37,25 +42,47 @@ fn read_key() -> io::Result<Zeroizing<String>> {
     let _raw = RawInput::enter()?;
     let mut value = Zeroizing::new(String::new());
     loop {
-        if let Event::Key(key) = event::read()? {
-            if key.kind == KeyEventKind::Release {
-                continue;
-            }
-            match key.code {
-                KeyCode::Enter => break,
-                KeyCode::Esc => return Err(io::Error::other("Provider key entry cancelled.")),
-                KeyCode::Backspace => {
-                    value.pop();
+        match event::read()? {
+            Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
+                KeyCode::Enter if !value.trim().is_empty() => return Ok(Some(value)),
+                KeyCode::Esc => return Ok(None),
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    return Ok(None);
                 }
-                KeyCode::Char(c) if printable_key_char(key).is_some() => value.push(c),
+                KeyCode::Backspace => {
+                    if value.pop().is_some() {
+                        write!(out, "\x08 \x08")?;
+                    }
+                }
+                KeyCode::Char(c)
+                    if printable_key_char(key).is_some()
+                        && !c.is_control()
+                        && value.len() < 512 =>
+                {
+                    value.push(c);
+                    write!(out, "*")?;
+                }
                 _ => {}
+            },
+            Event::Paste(text) => {
+                let text = Zeroizing::new(text);
+                if text.len() <= 512
+                    && text.bytes().all(|b| b.is_ascii_graphic())
+                    && value.len() + text.len() <= 512
+                {
+                    value.push_str(&text);
+                    write!(out, "{}", "*".repeat(text.len()))?;
+                }
             }
+            _ => {}
         }
+        out.flush()?;
     }
-    if value.trim().is_empty() {
-        return Err(io::Error::other("Provider key cannot be empty."));
-    }
-    Ok(value)
+}
+
+fn read_key() -> io::Result<Zeroizing<String>> {
+    read_key_into(&mut io::stderr().lock())?
+        .ok_or_else(|| io::Error::other("Provider key entry cancelled."))
 }
 
 fn printable_key_char(key: KeyEvent) -> Option<char> {

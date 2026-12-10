@@ -527,7 +527,11 @@ fn transcribe_with_model(
     params.set_print_timestamps(false);
     let cancel_for_abort = Arc::clone(cancel);
     params.set_abort_callback_safe(move || cancel_for_abort.load(Ordering::Relaxed));
-    if state.full(params, samples).is_err() {
+    if let Err(error) = state.full(params, samples) {
+        #[cfg(test)]
+        eprintln!("ASR full error kind: {error:?}");
+        #[cfg(not(test))]
+        let _ = error;
         return if cancel.load(Ordering::Relaxed) {
             Err(VoiceFailure::Cancelled)
         } else {
@@ -1034,15 +1038,37 @@ mod private_cpal_acceptance {
             quiet_before && signal && quiet_after,
             "virtual PCM must show silence, signal and decay"
         );
+        fs::write(
+            &report,
+            b"{\"stage\":\"measured quiet, signal and decay; stopping capture\"}",
+        )
+        .unwrap();
         drop(recorder);
+        fs::write(
+            &report,
+            b"{\"stage\":\"cancelled capture and zeroized; starting stop fixture\"}",
+        )
+        .unwrap();
         let count = observed.lock().unwrap().len();
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(observed.lock().unwrap().len(), count);
         assert!(observed.lock().unwrap().iter().all(|value| *value == 0.0));
         let next = Recorder::start().unwrap();
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(2500));
         let mut samples = next.stop().unwrap();
         let second_count = samples.len();
+        let levels = pcm_levels(&samples);
+        eprintln!(
+            "ASR fixture sample_count={} peak={} rms={}",
+            second_count,
+            levels.map_or(0., |x| x.peak),
+            levels.map_or(0., |x| x.rms)
+        );
+        fs::write(
+            &report,
+            b"{\"stage\":\"stopped to PCM; submitting existing local Whisper\"}",
+        )
+        .unwrap();
         let result = transcribe_with_model(
             &samples,
             Path::new(&std::env::var("CORTEX_VOICE_QA_MODEL").unwrap()),
