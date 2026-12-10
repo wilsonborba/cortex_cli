@@ -71,7 +71,7 @@ impl fmt::Display for ChatFailure {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub struct ChatSummary {
     pub session_id: String,
     pub app_id: String,
@@ -81,6 +81,16 @@ pub struct ChatSummary {
     pub updated_at: String,
     #[serde(default)]
     pub model_id: Option<String>,
+    #[serde(default)]
+    pub effort_override: Option<String>,
+    #[serde(default)]
+    pub memory_scope_override: Option<String>,
+    #[serde(default)]
+    pub thinking_override: Option<bool>,
+    #[serde(default)]
+    pub needs_web_override: Option<bool>,
+    #[serde(default)]
+    pub web_mode_override: Option<String>,
 }
 
 #[derive(Deserialize)]

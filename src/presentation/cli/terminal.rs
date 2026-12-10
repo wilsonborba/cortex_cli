@@ -932,13 +932,20 @@ impl WorkLog {
 
     fn snapshot(&mut self, state: &ChatState) {
         for entry in &state.activity {
-            self.add(&activity_summary(entry), activity_is_diagnostic(entry));
+            self.activity(entry);
         }
         for notice in &state.notices {
             self.push(&format!("  ! Notice {notice}"));
         }
         for operation in &state.operations {
             self.result(operation);
+        }
+    }
+
+    fn activity(&mut self, text: &str) {
+        self.add(&activity_summary(text), activity_is_diagnostic(text));
+        if let Some(details) = context_coverage_details(text) {
+            self.add(&format!("Context details: {details}"), true);
         }
     }
 
@@ -1012,6 +1019,47 @@ fn activity_summary(text: &str) -> String {
         .and_then(|(_, rest)| rest.split_once(')'))
         .map(|(step, _)| step)
         .unwrap_or("");
+    if step == "context.reduced" {
+        let mut parts = vec!["Context reduced".to_owned()];
+        if let Some(included) = params["history_included"].as_u64() {
+            let total = if params["history_total_known"].as_bool() == Some(true) {
+                params["history_total"]
+                    .as_u64()
+                    .map(|total| format!("{total} turns"))
+            } else {
+                params["history_fetched"]
+                    .as_u64()
+                    .map(|total| format!("{total} fetched turns"))
+            };
+            if let Some(total) = total {
+                parts.push(format!("history {included}/{total}"));
+            }
+        }
+        for (included, available, label) in [
+            (
+                "history_bytes_included",
+                "history_bytes_fetched",
+                "fetched history text",
+            ),
+            (
+                "source_records_included",
+                "source_records_available",
+                "source excerpts",
+            ),
+            (
+                "source_bytes_included",
+                "source_bytes_available",
+                "source text bytes",
+            ),
+        ] {
+            if let Some((used, total)) = params[included].as_u64().zip(params[available].as_u64())
+                && used < total
+            {
+                parts.push(format!("{label} {used}/{total}"));
+            }
+        }
+        return parts.join(" · ");
+    }
     let file = params
         .get("file")
         .or_else(|| params.get("path"))
@@ -1040,6 +1088,45 @@ fn activity_summary(text: &str) -> String {
             }
         }
     }
+}
+
+fn context_coverage_details(text: &str) -> Option<serde_json::Value> {
+    if !text.contains("(context.budget)") && !text.contains("(context.reduced)") {
+        return None;
+    }
+    let open = text.rfind(" {")?;
+    let params: serde_json::Value = serde_json::from_str(&text[open + 1..]).ok()?;
+    let mut details = serde_json::Map::new();
+    // Only the declared coverage scalars may enter diagnostics. Unknown fields
+    // could contain text or credentials and are deliberately not copied.
+    for key in [
+        "history_fetched",
+        "history_total",
+        "history_total_known",
+        "history_older_omitted",
+        "history_continuation_boundary",
+        "history_included",
+        "history_budget_omitted",
+        "history_bytes_fetched",
+        "history_bytes_included",
+        "source_records_available",
+        "source_records_included",
+        "source_bytes_available",
+        "source_bytes_included",
+        "question_bytes",
+        "workspace_bytes",
+        "estimated_input_tokens",
+        "model_context_tokens",
+        "reserved_output_tokens",
+    ] {
+        if let Some(value) = params
+            .get(key)
+            .filter(|value| value.is_u64() || value.is_boolean())
+        {
+            details.insert(key.to_owned(), value.clone());
+        }
+    }
+    (!details.is_empty()).then_some(serde_json::Value::Object(details))
 }
 
 fn operation_verb(entry: &crate::domain::services::chat::OperationTranscriptEntry) -> String {
@@ -1860,8 +1947,7 @@ impl Surface {
                         && !line.contains("(model.load)")
                         && !line.contains("(queue.wait)")
                     {
-                        self.work
-                            .add(&activity_summary(line), activity_is_diagnostic(line));
+                        self.work.activity(line);
                     }
                 }
             }
@@ -4032,5 +4118,56 @@ mod editor_tests {
         };
         assert_eq!(operation_outcome(&failed), "Failed · File not found");
         assert_eq!(operation_outcome_color(&failed, None), Color::Red);
+    }
+}
+
+#[cfg(test)]
+mod context_coverage_tests {
+    use super::*;
+
+    fn event(known: bool) -> String {
+        format!(
+            "Some earlier context did not fit; see context details (context.reduced) {}",
+            serde_json::json!({
+                "history_total_known":known,"history_total":25,"history_fetched":20,"history_included":10,
+                "history_older_omitted":5,"history_budget_omitted":10,"history_bytes_fetched":1000,"history_bytes_included":400,
+                "source_records_available":4,"source_records_included":2,"source_bytes_available":900,"source_bytes_included":300,
+                "model_context_tokens":8192,"estimated_input_tokens":4000,"reserved_output_tokens":1024,
+                "unexpected_private_text":"synthetic-secret-must-not-render"
+            })
+        )
+    }
+
+    #[test]
+    fn omitted_context_counts_remain_visible_and_scalar_details_are_available() {
+        let mut work = WorkLog::default();
+        work.activity(&event(true));
+        let visible = work.page(0, 100, 200, false).join("\n");
+        assert!(visible.contains("history 10/25 turns"));
+        assert!(visible.contains("fetched history text 400/1000"));
+        assert!(visible.contains("source excerpts 2/4"));
+        assert!(visible.contains("source text bytes 300/900"));
+        assert!(!visible.contains("see context details"));
+        let diagnostic = work.page(0, 100, 2000, true).join("\n");
+        assert!(diagnostic.contains("\"history_older_omitted\":5"));
+        assert!(diagnostic.contains("\"reserved_output_tokens\":1024"));
+        assert!(!diagnostic.contains("synthetic-secret"));
+    }
+
+    #[test]
+    fn unknown_total_is_identified_as_only_fetched_history() {
+        let visible = activity_summary(&event(false));
+        assert!(visible.contains("history 10/20 fetched turns"));
+        assert!(!visible.contains("25 turns"));
+    }
+
+    #[test]
+    fn budget_detail_stays_diagnostic_and_does_not_invent_missing_counts() {
+        let mut work = WorkLog::default();
+        work.activity("Context fits the model budget (context.budget) {\"model_context_tokens\":32768,\"estimated_input_tokens\":4567}");
+        assert!(work.page(0, 100, 200, false).is_empty());
+        let details = work.page(0, 100, 200, true).join("\n");
+        assert!(details.contains("\"model_context_tokens\":32768"));
+        assert!(!details.contains("history_total"));
     }
 }
