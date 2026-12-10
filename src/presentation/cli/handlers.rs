@@ -21,6 +21,7 @@ pub fn execute(command: Command, output: &mut impl Write) -> io::Result<()> {
         Command::Update => super::update::manual(output),
         Command::Version => writeln!(output, "{}", formatters::version()),
         Command::Login | Command::Logout => super::auth::execute(command, output),
+        Command::Safety(action) => super::safety::execute(action, output),
         Command::Provider(action) => super::providers::manage(action, output),
         Command::Chat(options)
             if options.provider.is_some_and(|provider| {
