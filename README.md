@@ -5,6 +5,14 @@ browser flow, then use an inline conversation or print one answer.
 
 In interactive chat, type `/attach "/path/to/my screenshot.png"` and press Enter. Then type your question and press Enter. Repeat `/attach` for additional files. For a single prompt, run `cortex --attach "./my screenshot.png" -p "What does this show?"`. In Android Remote, use the paperclip.
 
+## Agent activity and execution
+
+Interactive supervised mode shows the actual command and working directory before approval. Completed tools show observed status, duration and a short output preview. Ctrl+O opens full tool output and file diffs; `/logs` adds backend pipeline and connection diagnostics. Model availability updates the live status. The compact footer shows selected model, effort, directory, Remote state and the server's context estimate when available. Raw private provider thinking is not displayed as an activity summary.
+
+API 2.13.2 or newer is required for local supervised approvals while phone Remote control is off. Older APIs could reserve then cancel an unapproved action because they tried to publish it into a phone-only stream; the CLI conservatively waited and the backend returned tool idle error 1062. Upgrading the API fixes this reservation path without replaying uncertain commands or bypassing approvals. Error 1061 is the tool turn deadline; 1062 is missing tool progress. Inspect the work history before retrying a turn with uncertain effects.
+
+Tool output masking affects presentation only. Original argv, approval authority and submitted tool results remain intact. The terminal masks recognizable authorization/API-key/password fields; avoid printing credentials in commands or files.
+
 ## Build and install
 
 Install Rust 1.91.1 or newer with Cargo, rustfmt and Clippy. From this repository:
