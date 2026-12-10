@@ -988,6 +988,7 @@ fn activity_is_diagnostic(text: &str) -> bool {
         "(web.page.read)",
         "(grep.search)",
         "(context.reduced)",
+        "(history.compacting)",
     ]
     .iter()
     .any(|step| text.contains(step))
@@ -1034,6 +1035,17 @@ fn activity_summary(text: &str) -> String {
             if let Some(total) = total {
                 parts.push(format!("history {included}/{total}"));
             }
+        }
+        if let Some(summarized) = params["history_summarized"]
+            .as_u64()
+            .filter(|count| *count > 0)
+        {
+            parts.push(format!("{summarized} turns summarized (lossy)"));
+        } else if params["history_summary_available"]
+            .as_u64()
+            .is_some_and(|count| count > 0)
+        {
+            parts.push("earlier summary incomplete or omitted".into());
         }
         for (included, available, label) in [
             (
@@ -1109,6 +1121,9 @@ fn context_coverage_details(text: &str) -> Option<serde_json::Value> {
         "history_budget_omitted",
         "history_bytes_fetched",
         "history_bytes_included",
+        "history_summary_available",
+        "history_summarized",
+        "history_summary_partial",
         "source_records_available",
         "source_records_included",
         "source_bytes_available",
@@ -1964,6 +1979,15 @@ impl Surface {
             }
             _ => {}
         }
+    }
+
+    pub fn context_notice(&mut self, out: &mut impl Write, activity: &str) -> io::Result<()> {
+        let summary = context_coverage_details(activity)
+            .map(|details| {
+                activity_summary(&format!("Context reduced (context.reduced) {details}"))
+            })
+            .unwrap_or_else(|| "Context reduced; detailed coverage is unavailable.".into());
+        self.text(out, &format!("\n  • {summary}\n"))
     }
 
     pub fn title(&mut self, title: &str) {
@@ -4169,5 +4193,35 @@ mod context_coverage_tests {
         let details = work.page(0, 100, 200, true).join("\n");
         assert!(details.contains("\"model_context_tokens\":32768"));
         assert!(!details.contains("history_total"));
+    }
+}
+
+#[cfg(test)]
+mod compaction_activity_tests {
+    use super::*;
+    #[test]
+    fn direct_summarized_and_missing_history_remain_distinct() {
+        let prefix = "Some earlier context did not fit; see context details (context.reduced) ";
+        let full = format!(
+            "{prefix}{}",
+            serde_json::json!({"history_total_known":true,"history_total":25,"history_fetched":4,"history_included":4,"history_summary_available":21,"history_summarized":21,"history_summary_partial":false})
+        );
+        let shown = activity_summary(&full);
+        assert!(shown.contains("history 4/25 turns"));
+        assert!(shown.contains("21 turns summarized (lossy)"));
+        let partial = format!(
+            "{prefix}{}",
+            serde_json::json!({"history_total_known":true,"history_total":25,"history_fetched":4,"history_included":4,"history_summary_available":21,"history_summarized":0,"history_summary_partial":true})
+        );
+        let shown = activity_summary(&partial);
+        assert!(shown.contains("summary incomplete or omitted"));
+        assert!(!shown.contains("21 turns summarized"));
+        let mut work = WorkLog::default();
+        work.activity(&full);
+        let diagnostics = work.page(0, 100, 2000, true).join("\n");
+        assert!(diagnostics.contains("\"history_summarized\":21"));
+        assert!(!activity_is_diagnostic(
+            "Summarizing earlier conversation (history.compacting)"
+        ));
     }
 }
