@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.0
+
+- Attached files appear with their input in live and resumed conversations. Ctrl+O shows attachment details and the authenticated download address. The /settings command shows both the current chat and defaults for new chats.
+
 ## 0.8.1
 
 - When the OS keyring does not give Cortex its saved Asodya session, the CLI now says so before it asks you to sign in. On macOS, choose Always Allow when Keychain asks; on Linux, unlock the keyring. Before, the CLI started a new sign-in without a reason, so a Keychain prompt and the Asodya password looked like one request.
