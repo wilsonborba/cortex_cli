@@ -304,11 +304,11 @@ fn run_command(
     if Instant::now() >= deadline {
         return Err(ToolError::ActionTimedOut);
     }
-    // The command runs without a shell. Like a shell, the CLI reads a leading
-    // `~` in an argument as the home directory, the same as in `cwd`.
-    let mut command = Command::new(expand_home(&args.argv[0]));
+    // Only cwd is resolved as a path. Every approved argv element reaches the
+    // program unchanged; any shell evaluation must be explicitly approved.
+    let mut command = Command::new(&args.argv[0]);
     command
-        .args(args.argv[1..].iter().map(|arg| expand_home(arg)))
+        .args(&args.argv[1..])
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1498,7 +1498,7 @@ mod tests {
     }
 
     #[test]
-    fn commands_say_whether_they_ran_and_expand_home_in_arguments() {
+    fn commands_report_start_and_preserve_approved_literal_arguments() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -1536,14 +1536,18 @@ mod tests {
         let output = run(&empty).unwrap();
         assert!(output.starts_with("exit code: 0"), "{output}");
         assert!(output.ends_with("The command ran and printed no output."));
-        // `~` in an argument is the home directory, the same as in `cwd`.
+        let literal = request(
+            json!({"cwd":".","argv":["printf","%s\n","~","~/literal","$HOME","*.rs","|","a b"]}),
+        );
+        let output = run(&literal).unwrap();
+        assert!(
+            output.contains("stdout:\n~\n~/literal\n$HOME\n*.rs\n|\na b\n"),
+            "{output}"
+        );
         if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
             let home = PathBuf::from(home).canonicalize().unwrap();
-            let tilde = request(
-                json!({"cwd": "~", "argv": ["sh", "-c", "cd \"$1\" && pwd -P", "sh", "~"]}),
-            );
-            let output = run(&tilde).unwrap();
-            assert!(output.contains(&*home.to_string_lossy()), "{output}");
+            let output = run(&request(json!({"cwd":"~","argv":["pwd","-P"]}))).unwrap();
+            assert!(output.contains(&*home.to_string_lossy()));
         }
         fs::remove_dir_all(root).unwrap();
     }
