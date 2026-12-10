@@ -863,8 +863,108 @@ struct ActionWorker {
     progress_deadline: Option<Arc<std::sync::Mutex<Option<Instant>>>>,
 }
 
+#[derive(Clone)]
+struct ApprovalProgressTarget {
+    chat: String,
+    output: String,
+    request: crate::domain::models::tools::ToolRequest,
+    action_id: String,
+}
+fn approval_progress_target(
+    parent: &ChatState,
+    child: Option<&ChatState>,
+) -> Option<ApprovalProgressTarget> {
+    for state in child.into_iter().chain(std::iter::once(parent)) {
+        let Some((chat, output)) = state.chat_id.as_ref().zip(state.output_id.as_ref()) else {
+            continue;
+        };
+        let (request, action_id) = if let Some(action) = state
+            .pending_action
+            .as_ref()
+            .filter(|a| a.completed_result.is_none())
+        {
+            (action.request.clone(), action.receipt.action_id.clone())
+        } else if let Some(decision) = state.pending_decision.as_ref() {
+            (decision.request.clone(), decision.request.call_id.clone())
+        } else if let Some(delegation) = state.pending_delegation.as_ref() {
+            (delegation.clone(), delegation.call_id.clone())
+        } else {
+            continue;
+        };
+        return Some(ApprovalProgressTarget {
+            chat: chat.clone(),
+            output: output.clone(),
+            request,
+            action_id,
+        });
+    }
+    None
+}
+fn sync_approval_progress(
+    api: &dyn ChatApi,
+    parent: &ChatState,
+    child: Option<&ChatState>,
+    worker: &mut ActionWorker,
+) {
+    // A claimed or executing OS effect keeps its existing worker and receipt.
+    if worker.thread.is_some() || worker.result.is_some() {
+        return;
+    }
+    let target = approval_progress_target(parent, child);
+    if target
+        .as_ref()
+        .is_some_and(|target| worker.owns_progress(&target.action_id, &target.request.call_id))
+    {
+        return;
+    }
+    // Presence of a progress thread is insufficient: parent/child and decision
+    // transitions must stop/join the previous owner before starting the next.
+    if worker.progress_thread.is_some() {
+        worker.cancel();
+        worker.join();
+    }
+    if let (Some(target), Some(progress_api)) = (target, api.clone_for_progress()) {
+        worker.start_approval_progress(
+            progress_api,
+            target.chat,
+            target.output,
+            target.request,
+            target.action_id,
+        );
+    }
+}
+
 fn progress_state_is_live(state: &str) -> bool {
-    matches!(state, "awaiting_approval" | "awaiting_decision" | "running")
+    matches!(
+        state,
+        "awaiting_approval" | "awaiting_decision" | "awaiting_delegation" | "running"
+    )
+}
+
+fn transient_progress_delay(error: ChatFailure, attempt: u32) -> Option<Duration> {
+    let minimum = Duration::from_secs(1u64.checked_shl(attempt.min(4)).unwrap_or(16).min(10));
+    match error {
+        ChatFailure::ProgressRetry { retry_after_ms, .. } => {
+            Some(minimum.max(Duration::from_millis(retry_after_ms)))
+        }
+        ChatFailure::Connection | ChatFailure::HttpStatus(429 | 502 | 503 | 504) => Some(minimum),
+        _ => None,
+    }
+}
+fn wait_progress_retry(stop: &AtomicBool, delay: Duration) -> bool {
+    let end = Instant::now()
+        .checked_add(delay)
+        .unwrap_or_else(Instant::now);
+    while Instant::now() < end {
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+        thread::sleep(
+            end.saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(50)),
+        );
+    }
+    !stop.load(Ordering::Acquire)
 }
 
 fn tighten_progress_deadline(
@@ -966,6 +1066,8 @@ impl ActionWorker {
         let worker_deadline = deadline.clone();
         let owned_call_id = request.call_id.clone();
         let handle = thread::spawn(move || {
+            let mut retry_attempt = 0u32;
+            let mut retry_until = Instant::now() + Duration::from_secs(100);
             loop {
                 if worker_stop.load(Ordering::Acquire) {
                     return;
@@ -983,12 +1085,29 @@ impl ActionWorker {
                     {
                         receipt
                     }
+                    Err(error) if transient_progress_delay(error, retry_attempt).is_some() => {
+                        let delay = transient_progress_delay(error, retry_attempt)
+                            .expect("matched transient error");
+                        if delay >= retry_until.saturating_duration_since(Instant::now()) {
+                            worker_failed.store(true, Ordering::Release);
+                            worker_cancel.store(true, Ordering::Release);
+                            return;
+                        }
+                        retry_attempt = retry_attempt.saturating_add(1);
+                        if !wait_progress_retry(&worker_stop, delay) {
+                            return;
+                        }
+                        continue;
+                    }
                     _ => {
                         worker_failed.store(true, Ordering::Release);
                         worker_cancel.store(true, Ordering::Release);
                         return;
                     }
                 };
+                retry_attempt = 0;
+                retry_until = (request_started + Duration::from_millis(receipt.remaining_ms))
+                    .min(Instant::now() + Duration::from_secs(100));
                 let candidate = worker_deadline.lock().ok().and_then(|prior| {
                     progress_deadline_for_state(
                         &receipt.state,
@@ -5666,60 +5785,12 @@ fn interactive<G: ChatApi + 'static>(
                 dirty = true;
             }
         }
-        let pending_progress = child_state
-            .as_ref()
-            .filter(|child| child.pending_action.is_some())
-            .unwrap_or(&state);
-        // A waiting decision keeps its turn alive with the same heartbeat as an
-        // approval (Cortex 1.8). The heartbeat stops when the decision ends.
-        let decision_call = state
-            .pending_decision
-            .as_ref()
-            .map(|pending| pending.request.call_id.clone());
-        if action_worker.progress_thread.is_some()
-            && action_worker.result.is_none()
-            && pending_progress.pending_action.is_none()
-            && (decision_call.is_none() || action_worker.owned_call_id != decision_call)
-        {
-            action_worker.cancel();
-            action_worker.join();
-        }
-        if action_worker.progress_thread.is_none()
-            && let Some(pending) = state.pending_decision.as_ref()
-            && let (Some(chat), Some(output), Some(progress_api)) = (
-                state.chat_id.clone(),
-                state.output_id.clone(),
-                api.clone_for_progress(),
-            )
-        {
-            // A decision has no output action; its call id marks ownership.
-            action_worker.start_approval_progress(
-                progress_api,
-                chat,
-                output,
-                pending.request.clone(),
-                pending.request.call_id.clone(),
-            );
-        }
-        if action_worker.progress_thread.is_none()
-            && let Some(action) = pending_progress
-                .pending_action
-                .as_ref()
-                .filter(|action| action.completed_result.is_none())
-            && let (Some(chat), Some(output), Some(progress_api)) = (
-                pending_progress.chat_id.clone(),
-                pending_progress.output_id.clone(),
-                api.clone_for_progress(),
-            )
-        {
-            action_worker.start_approval_progress(
-                progress_api,
-                chat,
-                output,
-                action.request.clone(),
-                action.receipt.action_id.clone(),
-            );
-        }
+        sync_approval_progress(
+            api.as_ref(),
+            &state,
+            child_state.as_ref(),
+            &mut action_worker,
+        );
         if chat != hydrated_chat {
             saved_work = chat.clone().map(|id| begin_saved_work(api.clone(), id));
             hydrated_chat = chat.clone();
@@ -8067,6 +8138,243 @@ mod tests {
         );
         assert!(!slash::remote_safe("/unknown"));
         assert!(!slash::remote_safe("/quit"));
+    }
+
+    #[derive(Clone)]
+    struct RetryProgressFixture {
+        responses: Arc<Mutex<VecDeque<Result<String, ChatFailure>>>>,
+        calls: Arc<Mutex<Vec<(Instant, String, String, String)>>>,
+        authority_calls: Arc<std::sync::atomic::AtomicUsize>,
+        remaining_ms: u64,
+    }
+    impl RetryProgressFixture {
+        fn new(responses: Vec<Result<&str, ChatFailure>>, remaining_ms: u64) -> Self {
+            Self {
+                responses: Arc::new(Mutex::new(
+                    responses
+                        .into_iter()
+                        .map(|r| r.map(str::to_owned))
+                        .collect(),
+                )),
+                calls: Arc::default(),
+                authority_calls: Arc::default(),
+                remaining_ms,
+            }
+        }
+    }
+    impl ChatApi for RetryProgressFixture {
+        fn clone_for_progress(&self) -> Option<Arc<dyn ChatApi>> {
+            Some(Arc::new(self.clone()))
+        }
+        fn report_tool_progress(
+            &self,
+            chat: &str,
+            output: &str,
+            request: &crate::domain::models::tools::ToolRequest,
+        ) -> Result<crate::domain::services::chat::ToolProgressReceipt, ChatFailure> {
+            self.calls.lock().unwrap().push((
+                Instant::now(),
+                chat.into(),
+                output.into(),
+                request.call_id.clone(),
+            ));
+            let state = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Ok("awaiting_approval".into()))?;
+            Ok(crate::domain::services::chat::ToolProgressReceipt {
+                protocol_version: 1,
+                session_id: chat.into(),
+                output_id: output.into(),
+                call_id: request.call_id.clone(),
+                name: request.name.as_str().into(),
+                state,
+                remaining_ms: self.remaining_ms,
+            })
+        }
+        fn send(&self, _: Option<&str>, _: &str) -> Result<Box<dyn Read + Send>, ChatFailure> {
+            unreachable!()
+        }
+        fn chats(&self) -> Result<Vec<ChatSummary>, ChatFailure> {
+            unreachable!()
+        }
+        fn history(&self, _: &str) -> Result<crate::domain::models::chat::ChatPage, ChatFailure> {
+            unreachable!()
+        }
+        fn reconnect(&self, _: &str, _: &str, _: u64) -> Result<Box<dyn Read + Send>, ChatFailure> {
+            unreachable!()
+        }
+        fn cancel(&self, _: &str, _: &str) -> Result<(), ChatFailure> {
+            unreachable!()
+        }
+        fn claim_output_action(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &crate::domain::models::tools::ToolRequest,
+        ) -> Result<crate::domain::models::tools::OutputActionReceipt, ChatFailure> {
+            self.authority_calls.fetch_add(1, Ordering::SeqCst);
+            unreachable!("progress never claims execution")
+        }
+    }
+    fn progress_request() -> crate::domain::models::tools::ToolRequest {
+        crate::domain::models::tools::ToolRequest::from_event(&json!({"call_id":"30000000-0000-4000-8000-000000000003","name":"run_command","arguments":{"cwd":".","argv":["printf","fixture"]}})).unwrap()
+    }
+    fn wait_progress_calls(api: &RetryProgressFixture, count: usize, limit: Duration) {
+        let until = Instant::now() + limit;
+        while api.calls.lock().unwrap().len() < count && Instant::now() < until {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(api.calls.lock().unwrap().len() >= count);
+    }
+    #[test]
+    fn approval_heartbeat_honors_retry_after_and_recovers_without_any_execution_claim() {
+        let api = Arc::new(RetryProgressFixture::new(
+            vec![
+                Err(ChatFailure::ProgressRetry {
+                    status: 429,
+                    retry_after_ms: 1200,
+                }),
+                Ok("awaiting_delegation"),
+                Err(ChatFailure::Connection),
+                Ok("awaiting_approval"),
+            ],
+            30000,
+        ));
+        let mut worker = ActionWorker::default();
+        worker.start_approval_progress_with_interval(
+            api.clone(),
+            "chat".into(),
+            "output".into(),
+            progress_request(),
+            "action".into(),
+            Duration::from_millis(5),
+        );
+        wait_progress_calls(&api, 4, Duration::from_secs(4));
+        worker.cancel();
+        worker.join();
+        let calls = api.calls.lock().unwrap();
+        assert!(calls[1].0.duration_since(calls[0].0) >= Duration::from_millis(1200));
+        assert!(calls[3].0.duration_since(calls[2].0) >= Duration::from_secs(1));
+        assert_eq!(api.authority_calls.load(Ordering::SeqCst), 0);
+        assert!(worker.thread.is_none() && worker.result.is_none());
+        assert!(
+            !worker
+                .progress_failed
+                .as_ref()
+                .unwrap()
+                .load(Ordering::Acquire)
+        );
+    }
+    #[test]
+    fn heartbeat_never_retries_beyond_confirmed_lease_or_after_authorization_denial() {
+        for responses in [
+            vec![
+                Ok("awaiting_approval"),
+                Err(ChatFailure::ProgressRetry {
+                    status: 503,
+                    retry_after_ms: 1000,
+                }),
+            ],
+            vec![Err(ChatFailure::Unauthorized)],
+        ] {
+            let expected = responses.len();
+            let api = Arc::new(RetryProgressFixture::new(responses, 30));
+            let mut worker = ActionWorker::default();
+            worker.start_approval_progress_with_interval(
+                api.clone(),
+                "chat".into(),
+                "output".into(),
+                progress_request(),
+                "action".into(),
+                Duration::from_millis(2),
+            );
+            wait_progress_calls(&api, expected, Duration::from_secs(1));
+            thread::sleep(Duration::from_millis(30));
+            assert_eq!(api.calls.lock().unwrap().len(), expected);
+            assert!(
+                worker
+                    .progress_failed
+                    .as_ref()
+                    .unwrap()
+                    .load(Ordering::Acquire)
+            );
+            assert_eq!(api.authority_calls.load(Ordering::SeqCst), 0);
+            worker.cancel();
+            worker.join();
+        }
+    }
+    #[test]
+    fn cancellation_during_server_retry_after_is_prompt_and_does_not_repeat_request() {
+        let api = Arc::new(RetryProgressFixture::new(
+            vec![Err(ChatFailure::ProgressRetry {
+                status: 429,
+                retry_after_ms: 5000,
+            })],
+            30000,
+        ));
+        let mut worker = ActionWorker::default();
+        worker.start_approval_progress_with_interval(
+            api.clone(),
+            "chat".into(),
+            "output".into(),
+            progress_request(),
+            "action".into(),
+            Duration::from_millis(2),
+        );
+        wait_progress_calls(&api, 1, Duration::from_secs(1));
+        let start = Instant::now();
+        worker.cancel();
+        worker.join();
+        assert!(start.elapsed() < Duration::from_millis(200));
+        assert_eq!(api.calls.lock().unwrap().len(), 1);
+    }
+    #[test]
+    fn progress_moves_from_parent_delegation_to_exact_child_action_and_stops_after_completion() {
+        let api = RetryProgressFixture::new(vec![], 30000);
+        let mut parent=ChatState{chat_id:Some("parent-chat".into()),output_id:Some("parent-output".into()),pending_delegation:Some(crate::domain::models::tools::ToolRequest::from_event(&json!({"call_id":"30000000-0000-4000-8000-000000000003","name":"invoke_subagent","arguments":{"role":"validator","task":"Inspect fixture","context":null}})).unwrap()),..Default::default()};
+        let mut worker = ActionWorker::default();
+        sync_approval_progress(&api, &parent, None, &mut worker);
+        wait_progress_calls(&api, 1, Duration::from_secs(1));
+        let request = progress_request();
+        let child = ChatState {
+            chat_id: Some("child-chat".into()),
+            output_id: Some("child-output".into()),
+            pending_action: Some(crate::domain::services::chat::PendingOutputAction {
+                receipt: crate::domain::models::tools::OutputActionReceipt {
+                    action_id: "child-action".into(),
+                    call_id: request.call_id.clone(),
+                    name: "run_command".into(),
+                    action_kind: "command".into(),
+                    action_digest: request.action_digest(),
+                    display: "Fixture".into(),
+                    expires_at: "2099-01-01T00:00:00Z".into(),
+                    status: "pending".into(),
+                },
+                request,
+                decision: ExecutionDecision::Ask { notice: None },
+                preimage: crate::domain::services::tools::ActionPreimage::Command {
+                    cwd: std::env::current_dir().unwrap(),
+                },
+                completed_result: None,
+            }),
+            ..Default::default()
+        };
+        sync_approval_progress(&api, &parent, Some(&child), &mut worker);
+        wait_progress_calls(&api, 2, Duration::from_secs(1));
+        assert_eq!(worker.owned_action_id.as_deref(), Some("child-action"));
+        let calls = api.calls.lock().unwrap();
+        assert_eq!(calls[0].1, "parent-chat");
+        assert_eq!(calls[1].1, "child-chat");
+        drop(calls);
+        parent.pending_delegation = None;
+        sync_approval_progress(&api, &parent, None, &mut worker);
+        assert!(worker.progress_thread.is_none());
+        assert_eq!(api.authority_calls.load(Ordering::SeqCst), 0);
     }
 
     struct ApprovalProgressFixture {
