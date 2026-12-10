@@ -109,6 +109,8 @@ pub struct ChatAttachment {
 #[derive(Deserialize)]
 pub struct ChatPage {
     #[serde(default)]
+    pub input_origins: std::collections::HashMap<String, String>,
+    #[serde(default)]
     pub input_attachments: std::collections::HashMap<String, Vec<ChatAttachment>>,
     pub chat: ChatSummary,
     pub inputs: Vec<ChatInput>,
