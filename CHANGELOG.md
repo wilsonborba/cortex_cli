@@ -1,3 +1,9 @@
+## 0.9.5
+
+- Add per-request `inspect-directory --json PATH` for bounded recursive metadata measurements: file/directory counts, regular-file byte sum, largest files and filename extensions. Resolve a symlink root once; open descendants relative to directory FDs without following symlinks. Permission errors and count/depth/time limits remain explicit. Byte sum is not allocated disk usage; file contents are never read.
+- Advertise the actual inspector executable in runtime facts so the provider may choose it through the existing exact-argv approval/claim/result path. No path or benchmark answer is hardcoded.
+- Label assembled-only context estimates as Base context and explain typed no-progress1069 errors. API2.13.4 is recommended for observation-driven continuation and the inspector selection guidance.
+
 ## 0.9.4
 
 - Applied file replacements return a real change summary and diff from the verified preimage, including added/removed full-line counts and explicit final-newline markers. Oversize diffs include an explicit bounded-preview omission notice without changing local completion status. The conversation preview and Ctrl+O display line numbers and +/- colors. Unapproved shell operators and globs remain literal argv.

@@ -13,6 +13,8 @@ API 2.13.2 or newer is required for local supervised approvals while phone Remot
 
 Tool output masking affects presentation only. Original argv, approval authority and submitted tool results remain intact. The terminal masks recognizable authorization/API-key/password fields; avoid printing credentials in commands or files.
 
+`cortex inspect-directory --json PATH` also runs directly without signing in. It measures fresh directory metadata, follows a symlink only for the requested root, and never follows descendant symlinks or reads file contents. It caps traversal at100,000entries,128levels and5seconds. The JSON reports inaccessible entries and incomplete coverage. Its regular-file byte sum counts hard links per entry and is distinct from allocated disk usage. In an agent turn, the provider selects the actual executable/path from runtime facts and the existing supervised command approval is required.
+
 ## Build and install
 
 Install Rust 1.91.1 or newer with Cargo, rustfmt and Clippy. From this repository:
