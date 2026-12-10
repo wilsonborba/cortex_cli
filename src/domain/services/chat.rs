@@ -250,6 +250,16 @@ pub trait ChatApi: Send + Sync {
     fn provider_model_catalog(&self) -> Result<Value, ChatFailure> {
         Err(ChatFailure::SourceUnavailable)
     }
+    fn assess_command(
+        &self,
+        _remote: &str,
+        _chat: &str,
+        _output: &str,
+        _action: &str,
+        _request: &crate::domain::models::command_safety::Request,
+    ) -> Result<crate::domain::models::command_safety::Assessment, ChatFailure> {
+        Err(ChatFailure::AgentProtocolUnavailable)
+    }
     fn preferred_model(&self) -> Option<String> {
         None
     }
@@ -336,6 +346,7 @@ pub struct PendingOutputAction {
     pub receipt: OutputActionReceipt,
     pub preimage: crate::domain::services::tools::ActionPreimage,
     pub completed_result: Option<String>,
+    pub assessment: Option<std::sync::Arc<crate::domain::services::command_safety::Gate>>,
     /// The guarded policy decision for this action. Auto run and the risk on
     /// the approval card both use it, so they cannot disagree (Cortex 1.7).
     pub decision: crate::domain::models::execution::ExecutionDecision,
@@ -497,6 +508,10 @@ pub fn running_output(page: &ChatPage) -> Result<Option<String>, ChatFailure> {
 
 #[derive(Default)]
 pub struct ChatState {
+    pub command_assessor: Option<std::sync::Arc<crate::dal::local::command_safety::Supervisor>>,
+    pub command_safety_first_party: bool,
+    pub human_messages: Vec<String>,
+    pub command_observations: Vec<crate::domain::models::command_safety::Observation>,
     pub chat_id: Option<String>,
     pub output_id: Option<String>,
     pub last_event: u64,
