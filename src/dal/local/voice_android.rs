@@ -37,10 +37,21 @@ impl std::fmt::Display for VoiceFailure {
     }
 }
 
+/// Shared display contract; this adapter never supplies synthetic levels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RecordingLevels {
+    pub peak: f32,
+    pub rms: f32,
+}
+
 #[derive(Debug)]
 pub struct Recorder;
 
 impl Recorder {
+    pub fn levels(&self) -> Option<RecordingLevels> {
+        None
+    }
+
     pub fn start() -> Result<Self, VoiceFailure> {
         Err(VoiceFailure::Unavailable)
     }
@@ -68,6 +79,7 @@ mod tests {
     #[test]
     fn voice_capability_is_explicitly_unavailable_on_android() {
         assert_eq!(Recorder::start().unwrap_err(), VoiceFailure::Unavailable);
+        assert_eq!(Recorder.levels(), None);
         assert_eq!(
             transcribe(&[], &Arc::new(AtomicBool::new(false))).unwrap_err(),
             VoiceFailure::Unavailable
