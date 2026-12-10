@@ -112,6 +112,63 @@ Pages occupied by compressor:                8000.
             )[0]
         )
 
+    def test_supported_existing_minor_is_reused_without_new_environment(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            cache = Path(temporary)
+            existing = cache / "runtimes/verified-312"
+            existing.mkdir(parents=True)
+            (existing / ".ready.json").write_text(
+                json.dumps({"runtime_identity": "verified-312"})
+            )
+            (cache / "runtime").symlink_to(existing, target_is_directory=True)
+            identity = lambda version=None: (
+                "verified-312" if version == (3, 12) else "requested-313"
+            )
+            with mock.patch("setup.runtime_identity", side_effect=identity), mock.patch(
+                "setup.supported_runtime_python", return_value=(3, 12)
+            ), mock.patch(
+                "setup.inspect_runtime", return_value={"torch": "2.9.1+cpu"}
+            ), mock.patch(
+                "setup.venv.EnvBuilder"
+            ) as builder:
+                setup.install_runtime(cache)
+                builder.assert_not_called()
+            self.assertEqual((cache / "runtime").resolve(), existing)
+            self.assertEqual(len(list((cache / "runtimes").iterdir())), 1)
+
+    def test_actual_runtime_probe_rejects_foreign_unsupported_or_free_threaded_python(
+        self,
+    ):
+        from subprocess import CompletedProcess
+
+        base = {
+            "implementation": "cpython",
+            "python": [3, 12],
+            "system": "Linux",
+            "machine": "x86_64",
+            "mac_version": "",
+            "libc": ["glibc", "2.41"],
+            "free_threaded": False,
+        }
+        with mock.patch("setup.platform.system", return_value="Linux"), mock.patch(
+            "setup.platform.machine", return_value="x86_64"
+        ):
+            for change, expected in [
+                ({}, (3, 12)),
+                ({"python": [3, 13]}, (3, 13)),
+                ({"python": [3, 11]}, None),
+                ({"python": [3, 14]}, None),
+                ({"implementation": "pypy"}, None),
+                ({"free_threaded": True}, None),
+                ({"system": "Darwin"}, None),
+                ({"machine": "aarch64"}, None),
+            ]:
+                result = CompletedProcess([], 0, json.dumps({**base, **change}))
+                with mock.patch("setup.subprocess.run", return_value=result):
+                    self.assertEqual(
+                        setup.supported_runtime_python(Path("/owned")), expected
+                    )
+
     def test_probe_rejects_wrong_runtime_versions(self):
         import worker
 
