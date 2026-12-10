@@ -1,3 +1,7 @@
+## 0.9.10
+
+- Keep the intentionally unavailable Android/Termux voice adapter compatible with the recording display interface. No microphone or synthetic meter is enabled there. Version0.9.9 failed its Android build gate and was not published.
+
 ## 0.9.9
 
 - Preserve every approved command argument literally, including tilde, glob, variable and pipe characters; resolve only the declared working directory. The compact resume picker navigates the full fetched list and restores the conversation surface after closing.
