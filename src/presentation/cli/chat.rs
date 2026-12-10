@@ -1603,6 +1603,33 @@ fn resume_menu(chats: &[crate::domain::models::chat::ChatSummary]) -> String {
     lines.join("\n")
 }
 
+fn resume_local_date(raw: &str) -> String {
+    use chrono::Datelike;
+    match chrono::DateTime::parse_from_rfc3339(raw) {
+        Ok(date) => {
+            let date = date.with_timezone(&chrono::Local);
+            date.format(if date.year() == chrono::Local::now().year() {
+                "%d %b %H:%M"
+            } else {
+                "%d %b %Y"
+            })
+            .to_string()
+        }
+        Err(_) => "Date unavailable".into(),
+    }
+}
+fn resume_title(text: &str, cells: usize) -> String {
+    use unicode_width::UnicodeWidthStr;
+    let text = clean(text).split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = if text.is_empty() { "Untitled" } else { &text };
+    if text.width() <= cells {
+        text.into()
+    } else if cells == 0 {
+        String::new()
+    } else {
+        format!("{}…", clipped(text, cells - 1))
+    }
+}
 fn resume_menu_lines(
     list: &[&crate::domain::models::chat::ChatSummary],
     selected: usize,
@@ -1610,39 +1637,71 @@ fn resume_menu_lines(
     width: u16,
     height: u16,
 ) -> Vec<String> {
-    let rows = usize::from(height.saturating_sub(4)).max(1);
-    let start = selected
-        .saturating_sub(rows)
+    use unicode_width::UnicodeWidthStr;
+    let cells = usize::from(width.saturating_sub(1));
+    let wide = width >= 64;
+    let rows = usize::from(height.saturating_sub(8)).clamp(1, 10);
+    let index = selected.saturating_sub(1);
+    let start = index
+        .saturating_sub(rows - 1)
         .min(list.len().saturating_sub(rows));
     let mut lines = vec![
-        format!(
-            "Saved conversations ({}) · ↑↓ Enter · Esc cancel",
-            list.len()
-        ),
+        format!("Saved conversations ({})", list.len()),
         format!("Search / number: {}", clean(query)),
         format!(
-            "  {} [0] New conversation",
+            "{} [0] New conversation",
             if selected == 0 { ">" } else { " " }
         ),
+        "─".repeat(cells),
     ];
+    let date_width = 17usize;
+    let date_column = cells.saturating_sub(date_width);
+    if wide {
+        lines.push(format!("{}Updated (local)", " ".repeat(date_column)));
+    }
     for (idx, chat) in list.iter().enumerate().skip(start).take(rows) {
         let row = idx + 1;
-        let mark = if selected == row { ">" } else { " " };
-        let title = clean(&chat.title)
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        let title = if title.is_empty() { "Untitled" } else { &title };
-        let date = clean(&chat.updated_at).replace('T', " ");
-        lines.push(format!(
-            "  {mark} [{row}] {title}  ({})",
-            date.trim_end_matches('Z')
-        ));
+        let prefix = format!("{} [{row}] ", if selected == row { ">" } else { " " });
+        let title_width = if wide {
+            date_column.saturating_sub(prefix.width() + 2)
+        } else {
+            cells.saturating_sub(prefix.width())
+        };
+        let title = resume_title(&chat.title, title_width);
+        let mut line = format!("{prefix}{title}");
+        if wide {
+            line.push_str(&" ".repeat(date_column.saturating_sub(line.width())));
+            line.push_str(&resume_local_date(&chat.updated_at));
+        }
+        lines.push(line);
     }
-    // Leave the terminal's final cell empty to avoid automatic line wrapping.
+    if !wide {
+        let detail = list
+            .get(selected.saturating_sub(1))
+            .filter(|_| selected > 0)
+            .map(|chat| format!("Updated {} local", resume_local_date(&chat.updated_at)))
+            .unwrap_or_else(|| "Start without changing saved chats".into());
+        lines.push(detail);
+    }
+    lines.push(if width >= 32 {
+        "↑↓ move · Enter open · Esc back".into()
+    } else {
+        "↑↓ move · Enter open".into()
+    });
+    lines.push(if width < 32 {
+        "Esc back · PgUp/PgDn".into()
+    } else {
+        format!(
+            "PgUp/PgDn · {}–{} of {}",
+            if list.is_empty() { 0 } else { start + 1 },
+            (start + rows).min(list.len()),
+            list.len()
+        )
+    });
     lines
         .into_iter()
-        .map(|line| clipped(&line, usize::from(width.saturating_sub(1))))
+        .map(|line| clipped(&line, cells))
+        .take(usize::from(height.saturating_sub(1)))
         .collect()
 }
 
@@ -1650,26 +1709,15 @@ fn draw_resume_menu(
     out: &mut impl Write,
     list: &[&crate::domain::models::chat::ChatSummary],
     picker: &ResumePicker,
-    drawn_lines: &mut usize,
+    frame: &mut terminal::ModalFrame,
 ) -> io::Result<()> {
     let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
-    if *drawn_lines > 0 {
-        crossterm::queue!(
-            out,
-            crossterm::cursor::MoveUp(
-                (*drawn_lines).min(usize::from(height.saturating_sub(1))) as u16
-            ),
-            crossterm::cursor::MoveToColumn(0),
-            crossterm::terminal::Clear(crossterm::terminal::ClearType::FromCursorDown)
-        )?;
-    }
-    let lines = resume_menu_lines(list, picker.selected, &picker.query, width, height);
-    for line in &lines {
-        write!(out, "\r{line}\r\n")?;
-    }
-    out.flush()?;
-    *drawn_lines = lines.len();
-    Ok(())
+    frame.paint(
+        out,
+        resume_menu_lines(list, picker.selected, &picker.query, width, height),
+        width,
+        height,
+    )
 }
 
 #[derive(Default)]
@@ -1827,16 +1875,9 @@ fn pick_resume_interactive(
             .map_err(io::Error::other);
     }
 
-    crossterm::execute!(
-        out,
-        crossterm::terminal::EnterAlternateScreen,
-        crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
-        crossterm::cursor::MoveTo(0, 0)
-    )?;
-    let result = (|| -> io::Result<Option<Option<String>>> {
+    terminal::modal(out, |out| -> io::Result<Option<Option<String>>> {
         let mut picker = ResumePicker::default();
-        let mut drawn = 0usize;
-        writeln!(out)?;
+        let mut drawn = terminal::ModalFrame::default();
         loop {
             let list = resume_matches(chats, &picker.query);
             draw_resume_menu(out, &list, &picker, &mut drawn)?;
@@ -1844,16 +1885,6 @@ fn pick_resume_interactive(
                 continue;
             };
             if let Some(selection) = picker.key(chats, key) {
-                let (_, height) = crossterm::terminal::size().unwrap_or((80, 24));
-                crossterm::queue!(
-                    out,
-                    crossterm::cursor::MoveUp(
-                        drawn.min(usize::from(height.saturating_sub(1))) as u16
-                    ),
-                    crossterm::cursor::MoveToColumn(0),
-                    crossterm::terminal::Clear(crossterm::terminal::ClearType::FromCursorDown)
-                )?;
-                out.flush()?;
                 return Ok(match selection {
                     ResumeSelection::Cancelled => None,
                     ResumeSelection::New => Some(None),
@@ -1861,9 +1892,7 @@ fn pick_resume_interactive(
                 });
             }
         }
-    })();
-    crossterm::execute!(out, crossterm::terminal::LeaveAlternateScreen)?;
-    result
+    })
 }
 
 fn show_resume_choices(
@@ -2772,13 +2801,25 @@ fn execute_slash(
     }
     let (message, result_status) =
         match command {
+            SlashCommand::Connect(shortcut) => {
+                let Some(api)=command_api else { surface.error(out,"Connect needs an authenticated Cortex session.")?;return Ok(SlashAction::Continue) };
+                surface.clear(out)?;
+                let (message,status)=match super::connect::run(out,api,shortcut) {
+                    Ok(super::connect::Outcome::Selected(id))=>{agent_options.model_id=Some(id.clone());(format!("Selected {id} for this chat. Account defaults are unchanged."),"completed")},
+                    Ok(super::connect::Outcome::DefaultSaved(id))=>(format!("Default for new chats saved: {id}. This chat is unchanged. Provider keys remain on this device; other devices must connect their own key."),"completed"),
+                    Ok(super::connect::Outcome::Disconnected)=>("OpenRouter key removed from this device. Existing model selections and account defaults remain; use /connect to choose a hosted model or reconnect.".into(),"completed"),
+                    Ok(super::connect::Outcome::Cancelled)=>("Connection setup closed. Any verified key explicitly saved remains in this device's keyring; model selection is unchanged.".into(),"cancelled"),
+                    Err(error)=>(format!("Connection setup could not finish: {error}. The previous key is retained if replacement verification failed. Retry /connect. No model was silently substituted."),"failed"),
+                };
+                (message,status)
+            },
             SlashCommand::Logs => return Ok(SlashAction::ShowLogs),
             SlashCommand::Help if remote_request => (
                 "Commands: /help, /settings, /stats, /model, /effort low|medium|high, /web on|off|fast|medium|deep, /memory on|off|local|global, /topic, /thinking on|off, /rc on".to_owned(),
                 "completed",
             ),
             SlashCommand::Help => (
-                "Commands: /help, /logs, /settings, /stats, /resume [number|ID|title], /model [id], /effort [low|medium|high], /web on|off|fast|medium|deep, /memory on|off|local|global, /topic [text|clear], /thinking on|off, /update, /auto-update [on|off], /rc on, /attach <file path>, /quit".to_owned(),
+                "Commands: /help, /connect, /logs, /settings, /stats, /resume [number|ID|title], /model [id], /effort [low|medium|high], /web on|off|fast|medium|deep, /memory on|off|local|global, /topic [text|clear], /thinking on|off, /update, /auto-update [on|off], /rc on, /attach <file path>, /quit".to_owned(),
                 "completed",
             ),
             SlashCommand::Attach(_) => ("Use /attach <file path> in the local terminal.".to_owned(), "unsupported"),
@@ -5340,6 +5381,7 @@ fn ask_telemetry_consent(version: &str) -> Option<bool> {
 }
 
 fn apply_account_preferences(defaults: &Value, options: &mut AgentOptions) {
+    options.model_id = defaults["model_id"].as_str().map(str::to_owned);
     if let Some(effort) = defaults["effort"].as_str() {
         options.effort = Some(effort.to_owned());
     }
@@ -5486,6 +5528,7 @@ fn interactive<G: ChatApi + 'static>(
     let mut hydrated_chat: Option<String> = None;
     let mut editor = Editor::default();
     let mut command_selection = slash::Selection::default();
+    let mut remote_connect_offer = false;
     let mut resume_choices = Vec::new();
     let mut thinking_visible = true;
     let mut context_uploaded = context.text.is_empty();
@@ -6398,6 +6441,20 @@ fn interactive<G: ChatApi + 'static>(
                                 return surface.text(out, "\n");
                             }
                             SlashAction::NewChat => {
+                                match api.account_settings() {
+                                    Ok(settings) => {
+                                        let mut fresh = AgentOptions::default();
+                                        apply_account_preferences(&settings["data"], &mut fresh);
+                                        if runtime.web {
+                                            fresh.needs_web = true;
+                                        }
+                                        agent_options = fresh;
+                                    }
+                                    Err(error) => {
+                                        surface.error(out,&format!("Could not load defaults; current conversation retained: {error}"))?;
+                                        continue;
+                                    }
+                                }
                                 reset_active_conversation(
                                     &mut chat,
                                     &mut state,
@@ -6641,6 +6698,15 @@ fn interactive<G: ChatApi + 'static>(
                     reports_key_releases,
                 );
                 let control = key.modifiers.contains(KeyModifiers::CONTROL);
+                if remote_connect_offer && editor.text != "/rc on" {
+                    remote_connect_offer = false;
+                }
+                if remote_connect_offer && key.code == KeyCode::Esc {
+                    editor.take();
+                    command_selection.dismiss();
+                    remote_connect_offer = false;
+                    continue;
+                }
                 if surface.stats_open() {
                     match key.code {
                         KeyCode::PageUp | KeyCode::Up => {
@@ -6951,6 +7017,7 @@ fn interactive<G: ChatApi + 'static>(
                                 {
                                     surface.text(out,"\nPhone control is off. Press Enter to connect with /rc on, or Esc to keep it off.\n")?;
                                     editor.insert("/rc on");
+                                    remote_connect_offer = true;
                                     command_selection.update(&editor.text);
                                     dirty = true;
                                     continue;
@@ -6998,6 +7065,23 @@ fn interactive<G: ChatApi + 'static>(
                                         return surface.text(out, "\n");
                                     }
                                     SlashAction::NewChat => {
+                                        match api.account_settings() {
+                                            Ok(settings) => {
+                                                let mut fresh = AgentOptions::default();
+                                                apply_account_preferences(
+                                                    &settings["data"],
+                                                    &mut fresh,
+                                                );
+                                                if runtime.web {
+                                                    fresh.needs_web = true;
+                                                }
+                                                agent_options = fresh;
+                                            }
+                                            Err(error) => {
+                                                surface.error(out,&format!("Could not load defaults; current conversation retained: {error}"))?;
+                                                continue;
+                                            }
+                                        }
                                         reset_active_conversation(
                                             &mut chat,
                                             &mut state,
@@ -7260,12 +7344,13 @@ fn account_defaults_text(d: &Value) -> String {
         "off"
     };
     format!(
-        "Defaults for new chats: effort {}; memory {}; web {}; thinking {}; CLI auto-update {}. Change one with /settings effort|memory|web|thinking <value>.",
+        "Defaults for new chats: effort {}; memory {}; web {}; thinking {}; CLI auto-update {}. Model: {}. Change model with /connect; change other defaults with /settings effort|memory|web|thinking <value>.",
         d["effort"].as_str().unwrap_or("low"),
         d["memory_scope"].as_str().unwrap_or("local"),
         web,
         on("thinking"),
         on("cli_auto_update"),
+        d["model_id"].as_str().unwrap_or("server default"),
     )
 }
 
@@ -7740,6 +7825,45 @@ mod tests {
             picker.key(&chats, key(KeyCode::Enter)),
             Some(ResumeSelection::New)
         );
+    }
+
+    #[test]
+    fn resume_picker_aligns_short_dates_and_ellipsizes_titles_before_date() {
+        use unicode_width::UnicodeWidthStr;
+        let chats = [
+            ChatSummary {
+                title:
+                    "A very long saved conversation title that exceeds the available title column"
+                        .into(),
+                updated_at: "2026-12-10T12:34:56.123Z".into(),
+                ..Default::default()
+            },
+            ChatSummary {
+                title: "Short".into(),
+                updated_at: "2026-12-09T11:20:44Z".into(),
+                ..Default::default()
+            },
+        ];
+        let list = chats.iter().collect::<Vec<_>>();
+        let wide = resume_menu_lines(&list, 1, "", 80, 24);
+        let rows = wide
+            .iter()
+            .filter(|line| line.contains("[1]") || line.contains("[2]"))
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].contains('…'));
+        let first = rows[0].find("10 Dec").unwrap();
+        let second = rows[1].find("09 Dec").unwrap();
+        assert_eq!(rows[0][..first].width(), rows[1][..second].width());
+        assert!(!rows[0].contains(":56"));
+        assert!(
+            wide.iter()
+                .any(|line| line == "↑↓ move · Enter open · Esc back")
+        );
+        let narrow = resume_menu_lines(&list, 1, "", 40, 16);
+        assert!(narrow.iter().any(|line| line.starts_with("Updated ")));
+        assert!(narrow.iter().any(|line| line.starts_with("> [1]")));
+        assert!(narrow.len() < 16);
     }
 
     #[test]
