@@ -3028,6 +3028,7 @@ fn execute_slash(
                 surface.text(out, "\nEnding this CLI session.\n")?;
                 return Ok(SlashAction::Quit);
             }
+            SlashCommand::Tasks(_) => ("Background task controls are available in the local interactive terminal.".into(), "unsupported"),
             SlashCommand::Resume(_) => unreachable!("resume handled before command dispatch"),
         };
     surface.text(out, &format!("\n{message}\n"))?;
@@ -5526,6 +5527,7 @@ fn interactive<G: ChatApi + 'static>(
         .map(|_| RemoteTurnContext::new(running.as_deref(), None));
     let mut saved_work: Option<SavedWorkPump> = None;
     let mut hydrated_chat: Option<String> = None;
+    let mut background_tasks = super::background::Tasks::default();
     let mut editor = Editor::default();
     let mut command_selection = slash::Selection::default();
     let mut remote_connect_offer = false;
@@ -5744,6 +5746,12 @@ fn interactive<G: ChatApi + 'static>(
                     dirty = true;
                 }
             }
+        for notice in background_tasks.poll() {
+            surface.text(
+                out,
+                &format!("\n{}\n", crate::core::terminal_text::tool_display(&notice)),
+            )?;
+            dirty = true;
         }
         let active_turn_id = active_remote_turn
             .as_ref()
@@ -6591,7 +6599,12 @@ fn interactive<G: ChatApi + 'static>(
             parent_pump = ParentEventPump::default();
             dirty = true;
         }
-        if dirty || receiver.is_some() || recording.is_some() || voice_job.is_some() {
+        if dirty
+            || receiver.is_some()
+            || recording.is_some()
+            || voice_job.is_some()
+            || background_tasks.active() > 0
+        {
             let pending_action = |state: &ChatState| {
                 state.pending_action.as_ref().is_some_and(|action| {
                     action.receipt.status == "pending" && action.receipt.matches(&action.request)
@@ -6617,6 +6630,7 @@ fn interactive<G: ChatApi + 'static>(
                 agent_options.effort.as_deref().unwrap_or("default effort"),
                 state.context_usage,
             );
+            let background_status = background_tasks.indicator();
             surface.paint_with_commands(
                 out,
                 &state,
@@ -6627,7 +6641,7 @@ fn interactive<G: ChatApi + 'static>(
                 } else {
                     None
                 },
-                voice_status.as_deref(),
+                voice_status.as_deref().or(background_status.as_deref()),
                 visible_suggestions,
                 command_selection.selected(visible_suggestions.len()),
                 slash::valid_token(&editor.text),
@@ -7019,6 +7033,22 @@ fn interactive<G: ChatApi + 'static>(
                                     editor.insert("/rc on");
                                     remote_connect_offer = true;
                                     command_selection.update(&editor.text);
+                                    dirty = true;
+                                    continue;
+                                }
+                                if matches!(&command, SlashCommand::Tasks(_)) {
+                                    let message = background_tasks.command(
+                                        api.clone(),
+                                        &text,
+                                        &agent_options,
+                                    );
+                                    surface.text(
+                                        out,
+                                        &format!(
+                                            "\n{}\n",
+                                            crate::core::terminal_text::tool_display(&message)
+                                        ),
+                                    )?;
                                     dirty = true;
                                     continue;
                                 }
