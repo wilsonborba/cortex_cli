@@ -1,3 +1,7 @@
+## 0.9.2
+
+- Restored transcripts keep verified Phone/Web input labels across all history pages. Local, legacy and unknown input origins use a neutral Input label (#28).
+
 # Changelog
 
 ## 0.9.1
