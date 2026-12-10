@@ -60,6 +60,10 @@ pub fn execute(action: SafetyCommand, out: &mut impl Write) -> io::Result<()> {
         SafetyCommand::Status => {
             writeln!(
                 out,
+                "Advisory models can miss task constraints. Review the exact operation; existing Ask/Deny permissions remain authoritative."
+            )?;
+            writeln!(
+                out,
                 "Paired model bundle: {}",
                 crate::dal::local::command_safety::bundle_fingerprint()
             )?;
