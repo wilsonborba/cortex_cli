@@ -3,6 +3,7 @@
 
 mod attachments;
 pub mod auth;
+mod background;
 pub mod brand;
 pub mod chat;
 pub mod choice;
