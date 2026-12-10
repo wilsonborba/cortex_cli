@@ -36,7 +36,15 @@ pub fn system_profile(cwd: &Path, home: Option<&Path>) -> Value {
 fn collect(cwd: &Path, home: Option<&Path>) -> Value {
     let mut facts = Vec::new();
     let mut fact = |name: &str, value: Option<String>| {
-        if let Some(value) = value.and_then(|value| clean(&value, MAX_VALUE_CHARS)) {
+        let value = value.and_then(|value| {
+            if name == "dir_inspector" {
+                (value.chars().count() <= MAX_VALUE_CHARS && !value.chars().any(char::is_control))
+                    .then_some(value)
+            } else {
+                clean(&value, MAX_VALUE_CHARS)
+            }
+        });
+        if let Some(value) = value {
             facts.push(json!({"name": name, "value": value}));
         }
     };
@@ -63,6 +71,13 @@ fn collect(cwd: &Path, home: Option<&Path>) -> Value {
     );
     fact("temp", Some(std::env::temp_dir().display().to_string()));
     fact("commands", commands());
+    let inspector = std::env::current_exe().ok();
+    #[cfg(test)]
+    let inspector = std::env::var_os("CORTEX_QA_CLI_INSPECTOR")
+        .map(std::path::PathBuf::from)
+        .or(inspector);
+    fact("dir_inspector", inspector.map(|path| format!("{} inspect-directory --json PATH: recursive counts, logical bytes, largest files and extensions; bounded, metadata only.", serde_json::to_string(&path.to_string_lossy()).unwrap_or_default())));
+
     // The API cuts a long note from its end, so the most useful listing
     // comes first: the working directory, then home, then `/`.
     let root = Path::new("/");

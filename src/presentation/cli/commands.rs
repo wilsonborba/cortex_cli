@@ -13,6 +13,7 @@ pub enum Command {
     Logout,
     Provider(ProviderCommand),
     RemoveVoiceModel,
+    InspectDirectory(String),
     Chat(ChatOptions),
 }
 
@@ -53,6 +54,17 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, ParseE
         .into_iter()
         .map(|s| s.into_string().map_err(|_| ParseError))
         .collect::<Result<_, _>>()?;
+    if values
+        .first()
+        .is_some_and(|value| value == "inspect-directory")
+    {
+        return match values.as_slice() {
+            [_, json, path] if json == "--json" && !path.is_empty() => {
+                Ok(Command::InspectDirectory(path.clone()))
+            }
+            _ => Err(ParseError),
+        };
+    }
     if values.first().is_some_and(|value| value == "provider") {
         return parse_provider(&values[1..]);
     }

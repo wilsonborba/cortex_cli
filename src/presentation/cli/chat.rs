@@ -11168,6 +11168,31 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "actual model and OS tools; requires loopback staging API with isolated test stores and a PTY"]
+    fn live_staging_agent_workflow() {
+        assert!(io::stdin().is_terminal());
+        assert_eq!(std::env::var("CORTEX_STAGING_QA").as_deref(), Ok("true"));
+        let api = Arc::new(CortexClient::local_staging_qa().unwrap());
+        interactive(
+            api.clone(),
+            None,
+            None,
+            None,
+            &mut io::stdout().lock(),
+            InteractiveRuntime {
+                mode: ExecutionMode::Supervised,
+                action_api: Some(api),
+                ..Default::default()
+            },
+            SelectedContext {
+                text: String::new(),
+                omissions: Vec::new(),
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
     #[ignore = "requires an interactive terminal; uses only in-memory fixture events"]
     fn terminal_review_fixture() {
         assert!(io::stdin().is_terminal());
