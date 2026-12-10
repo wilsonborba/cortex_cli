@@ -1,0 +1,53 @@
+LANCET Nano v0.6.0 - experimental command-risk classifier (Bash, PowerShell, cmd)
+
+LANCET-specific contributions and runtime:
+Copyright (c) 2026 Tanner Middleton
+Model assets: Apache License, Version 2.0; see MODEL-LICENSE.md.
+Runtime and project-authored code: MIT; see licenses/pi-jev-guard-MIT.txt.
+
+Pretrained model: jhu-clsp/ettin-encoder-150m (Ettin 150M bidirectional encoder)
+Revision: 45d08642849e5c5701b162671ac811b7654bfd9f
+The original model card declares MIT and is retained in
+licenses/ettin-encoder-150m-upstream-model-card.md.
+https://huggingface.co/jhu-clsp/ettin-encoder-150m/tree/45d08642849e5c5701b162671ac811b7654bfd9f
+Full MIT license text: licenses/MIT.txt.
+
+Ettin research credit:
+Orion Weller, Kathryn Ricci, Marc Marone, Antoine Chaffin, Dawn Lawrie,
+and Benjamin Van Durme (Johns Hopkins University CLSP).
+Seq vs. Seq: An Open Suite of Paired Encoders and Decoders (2025).
+https://arxiv.org/abs/2507.11412
+https://github.com/jhu-clsp/ettin-encoder-vs-decoder
+
+Training data credit (no dataset is included or relicensed):
+- ShellRisk-Bench (Kontext Security), huggingface.co/datasets/
+  kontext-security/ShellRisk-Bench, revision
+  437467862139b4e9cdd5322024ef3434a67c7ec8 (train and test splits, excluding
+  GTFOBins and NL2Bash origins). Used rows from:
+  - Atomic Red Team (github.com/redcanaryco/atomic-red-team), MIT,
+    Copyright (c) 2018 Red Canary, Inc.; licenses/atomic-red-team-MIT.txt.
+  - InternalAllTheThings (swisskyrepo), revision
+    203bb0c0b290bf7c9158c32d43523b8d66f292c1: no license declared.
+  - Kwai-Klear / SWE-smith trajectories (MIT declaration) and
+    yoonholee / terminalbench-trajectories (Apache-2.0 declaration).
+  Labels are ShellRisk-Bench's upstream source labels.
+- Shell Safety v2 (tomngdev), huggingface.co/datasets/tomngdev/shell-safety-v2,
+  revision 3258db497dae218f23d1d648ef2eb7cb6ab5e70c, training split. MIT
+  declaration; licenses/shell-safety-v2-license-declaration.md. Labels are
+  the dataset author's allow/deny labels.
+- Offline synthetic contrastive pairs (6,995 zero-leak commands across Bash,
+  PowerShell, and cmd) generated and blind-verified offline using open-weight
+  Apache-2.0 models (Qwen/Qwen2.5-Coder-32B-Instruct-AWQ and
+  Qwen/Qwen2.5-Coder-14B-Instruct-AWQ). No Qwen weights are shipped in LANCET.
+
+No output of any hosted language model (including TypeSafe Jev) was used to
+label, filter, select or calibrate LANCET Nano's training data.
+
+MODIFIED UPSTREAM ARTIFACTS: LANCET uses Ettin-encoder-150m with a trained
+command-risk classification head, fine-tuning, calibration and hybrid W8/INT8
+ONNX export. It is not the unmodified Ettin model. See MODIFICATIONS.md.
+
+These attribution notices do not amend the applicable licenses. No endorsement
+by Johns Hopkins University, CLSP, the Ettin authors, Hugging Face, Kontext
+Security, Red Canary, the dataset providers or other credited contributors
+is claimed.

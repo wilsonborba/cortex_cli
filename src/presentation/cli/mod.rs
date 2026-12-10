@@ -16,3 +16,5 @@ pub mod slash;
 pub mod terminal;
 mod update;
 pub mod outputs {}
+
+pub mod safety;
