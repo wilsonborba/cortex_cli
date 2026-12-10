@@ -4069,10 +4069,13 @@ fn defer_for_new_target_instructions(
     if !state.workspace_context_required {
         return Ok(false);
     }
-    let root = state
+    let canonical_root = state
         .workspace_root
         .as_deref()
-        .ok_or(ChatFailure::InvalidInput)?;
+        .ok_or(ChatFailure::InvalidInput)?
+        .canonicalize()
+        .map_err(|_| ChatFailure::InvalidInput)?;
+    let root = canonical_root.as_path();
     let execution_root = cwd.canonicalize().map_err(|_| ChatFailure::InvalidInput)?;
     if !execution_root.starts_with(root) {
         return Err(ChatFailure::InvalidInput);
@@ -8862,6 +8865,47 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn scoped_rules_accept_the_same_physical_workspace_through_a_root_alias() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!(
+            "cortex-scoped-root-alias-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let real = base.join("real");
+        let alias = base.join("alias");
+        std::fs::create_dir_all(real.join("src")).unwrap();
+        std::fs::create_dir_all(real.join(".git")).unwrap();
+        symlink(&real, &alias).unwrap();
+        std::fs::write(
+            real.join("src/AGENTS.md"),
+            "Read the local fixture before editing.",
+        )
+        .unwrap();
+        std::fs::write(real.join("src/file.txt"), "fixture").unwrap();
+        let api = PolicyFixture::default();
+        let request=crate::domain::models::tools::ToolRequest::from_event(&json!({"call_id":"30000000-0000-4000-8000-000000000003","name":"view_file","arguments":{"path":"src/file.txt"}})).unwrap();
+        let mut state = ChatState {
+            chat_id: Some("10000000-0000-4000-8000-000000000001".into()),
+            output_id: Some("20000000-0000-4000-8000-000000000002".into()),
+            workspace_root: Some(alias.clone()),
+            workspace_instructions: crate::domain::services::workspace::load_for(&alias, &alias)
+                .unwrap(),
+            workspace_context_required: true,
+            workspace_context_known: true,
+            ..Default::default()
+        };
+        assert!(defer_for_new_target_instructions(&api, &mut state, &request, &alias).unwrap());
+        assert_eq!(api.uploaded_contexts.lock().unwrap().len(), 1);
+        assert!(api.results.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
     #[test]
     fn newly_scoped_target_rules_are_uploaded_and_deferred_without_tool_output() {
         let root = std::env::temp_dir().join(format!(
@@ -9896,6 +9940,7 @@ mod tests {
         struct RecoveryApi {
             cancelled: Arc<AtomicBool>,
             cursors: std::sync::Mutex<Vec<u64>>,
+            reconnected: mpsc::Sender<()>,
         }
         const REMOTE: &str = "40000000-0000-4000-8000-000000000004";
         const PARENT_CHAT: &str = "10000000-0000-4000-8000-000000000001";
@@ -9934,6 +9979,9 @@ mod tests {
                 after: u64,
             ) -> Result<Box<dyn Read + Send>, ChatFailure> {
                 self.cursors.lock().unwrap().push(after);
+                if after == 1 {
+                    let _ = self.reconnected.send(());
+                }
                 let frames = if after == 0 {
                     let payload = json!({
                         "seq":1,
@@ -9994,9 +10042,11 @@ mod tests {
             }
         }
 
+        let (reconnected_tx, reconnected_rx) = mpsc::channel();
         let api = Arc::new(RecoveryApi {
             cancelled: Arc::new(AtomicBool::new(false)),
             cursors: std::sync::Mutex::new(Vec::new()),
+            reconnected: reconnected_tx,
         });
         let mut tracker = begin_bound_child_tracker(
             api.clone(),
@@ -10011,6 +10061,12 @@ mod tests {
             Ok(BoundChildMessage::Lifecycle(StreamEvent { ref name, .. })) if name == "queued"
         ));
 
+        // Observe the EOF reconnect before cancelling. Cancellation is also allowed to
+        // finish from the detail endpoint, so cancelling at the first queued event
+        // races that legitimate terminal path instead of testing reconnect recovery.
+        reconnected_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("child lifecycle must reconnect from its accepted cursor");
         // The parent cancellation is requested while child lifecycle is still nonterminal.
         api.cancel(PARENT_CHAT, PARENT_OUTPUT).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
