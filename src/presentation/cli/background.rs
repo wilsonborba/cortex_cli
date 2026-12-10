@@ -75,10 +75,10 @@ impl Task {
     }
     fn row(&self) -> String {
         format!(
-            "Task {} · {} · {}s · {}",
+            "Task {} · {} · {} · {}",
             self.id,
             self.status.label(),
-            self.elapsed(),
+            crate::core::duration::seconds(self.elapsed()),
             self.stage
         )
     }
@@ -154,9 +154,11 @@ impl Tasks {
             .collect::<Vec<_>>();
         (!active.is_empty()).then(|| {
             format!(
-                "{} background · longest {}s · /task",
+                "{} background · longest {} · /task",
                 active.len(),
-                active.iter().map(|t| t.elapsed()).max().unwrap_or(0)
+                crate::core::duration::seconds(
+                    active.iter().map(|t| t.elapsed()).max().unwrap_or(0)
+                )
             )
         })
     }
@@ -571,6 +573,26 @@ mod tests {
         }
         panic!("task condition timed out");
     }
+    #[test]
+    fn task_rows_and_indicator_use_shared_minute_and_hour_durations() {
+        let api = Arc::new(Api::default());
+        let mut tasks = Tasks::default();
+        tasks
+            .start(api.clone(), "duration fixture", &Default::default())
+            .unwrap();
+        pump(&mut tasks, |t| t.tasks[0].output.is_some());
+        let base = Instant::now();
+        let task = &mut tasks.tasks[0];
+        task.started = base.checked_sub(Duration::from_secs(61)).unwrap();
+        task.finished = Some(base);
+        assert!(task.row().contains("1m 1s"));
+        task.started = base.checked_sub(Duration::from_secs(3661)).unwrap();
+        assert!(task.row().contains("1h 1m 1s"));
+        task.finished = None;
+        assert!(tasks.indicator().unwrap().contains("longest 1h 1m"));
+        assert!(!tasks.indicator().unwrap().contains("3661s"));
+    }
+
     #[test]
     fn independent_concurrent_tasks_report_real_completion_cancel_and_public_answers() {
         let api = Arc::new(Api::default());
