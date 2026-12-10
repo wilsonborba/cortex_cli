@@ -189,13 +189,14 @@ before the next prompt.
 
 Press Enter to send the prompt. Pasted line breaks stay in the prompt and do not
 send it. Compact mode shows the current step while working. When it finishes, the prompt and answer stay in the transcript. Ctrl+O opens or closes the session work history. Use PageUp and PageDown to browse, or type `/logs` to include connection diagnostics. The footer shows the conversation, launch directory and remote connection status. Input source labels appear above the prompt. Saved messages without source metadata use the label Input.
+Files appear under the input that attached them. A remote session shows filenames, media types, and byte counts when Cortex returns them. Older servers and files with unavailable metadata show the file ID. Ctrl+O includes the authenticated Cortex download address. Sign in with an account that has access to the file.
 Type `/` to browse implemented commands; use Up/Down to choose, Tab to
-complete, and Esc to close suggestions. `/help` lists commands. `/status`
-shows next-prompt settings, and `/stats` opens a short overview with bordered tables and colored bars. Use `/stats session`, `/stats usage`, `/stats runs`, or `/stats timing` for details. Page through the view with PgUp/PgDn and close it with Esc. `/resume` lists saved CLI conversations and
+complete, and Esc to close suggestions. `/help` lists commands. `/settings`
+shows the current chat settings and account defaults for new chats, and `/stats` opens a short overview with bordered tables and colored bars. Use `/stats session`, `/stats usage`, `/stats runs`, or `/stats timing` for details. Page through the view with PgUp/PgDn and close it with Esc. `/resume` lists saved CLI conversations and
 `/resume <number|ID|title>` selects one without starting a model turn. `/model`
 lists the current Cortex model catalog and `/model <id>` selects an available
 profile for the next prompt. `/web on|off|fast|medium|deep`, `/memory on|off`,
-and `/thinking on|off` set canonical next-input options; `/effort low|medium|high` sets reasoning effort, `/memory local|global|off` controls recall scope, `/settings` displays account defaults, `/update` installs the latest CLI release immediately, `/auto-update on|off` toggles automatic updates on startup, and `/topic <text>` sets
+and `/thinking on|off` set canonical next-input options; `/effort low|medium|high` sets reasoning effort, `/memory local|global|off` controls recall scope, `/update` installs the latest CLI release immediately, `/auto-update on|off` toggles automatic updates on startup, and `/topic <text>` sets
 the memory topic and `/topic clear` clears it. Bare `/web`, `/memory`, and
 `/thinking` show their settings. `/rc on` enables phone control for the current
 signed-in session, and `/quit` ends the CLI. Ctrl+T only shows or hides thinking
