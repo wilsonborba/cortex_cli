@@ -96,6 +96,32 @@ jobs:
           MACOS_SIGNING_P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}
         run: scripts/sign-macos.sh target/release/cortex
 
+      - name: Verify signed macOS credential survival across upgrade
+        if: runner.os == 'macOS'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TARGET: ${{ matrix.target }}
+        run: |
+          previous="$RUNNER_TEMP/cortex-keychain-previous"
+          mkdir -p "$previous"
+          gh release download v0.9.12 --repo wilsonborba/cortex_cli \
+            --pattern "cortex-v0.9.12-${RELEASE_TARGET}.tar.gz" \
+            --pattern SHA256SUMS --dir "$previous"
+          (cd "$previous" && grep "cortex-v0.9.12-${RELEASE_TARGET}.tar.gz$" SHA256SUMS | shasum -a 256 -c -)
+          tar -xzf "$previous/cortex-v0.9.12-${RELEASE_TARGET}.tar.gz" -C "$previous"
+          python3 scripts/macos-keychain-upgrade.py \
+            --previous "$previous/cortex" --current target/release/cortex \
+            --report "$RUNNER_TEMP/macos-keychain-upgrade.json"
+
+      - name: Upload macOS credential survival receipt
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-keychain-upgrade-${{ matrix.target }}
+          path: ${{ runner.temp }}/macos-keychain-upgrade.json
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Check release binary version
         env:
           EXPECTED_VERSION: ${{ needs.resolve-version.outputs.version }}
