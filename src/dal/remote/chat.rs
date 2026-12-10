@@ -17,6 +17,31 @@ use crate::domain::{
     services::chat::{AgentOptions, ChatApi, ContextRequiredReceipt, ToolProgressReceipt},
 };
 
+fn openrouter_headers(
+    request: RequestBuilder,
+    model: &str,
+    key: &str,
+) -> Result<RequestBuilder, ChatFailure> {
+    if model.is_empty()
+        || model.len() > 200
+        || !model
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"/._:+-".contains(&byte))
+    {
+        return Err(ChatFailure::InvalidInput);
+    }
+    if key.is_empty() || key.len() > 512 || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(ChatFailure::ProviderKeyUnavailable);
+    }
+    let mut header = reqwest::header::HeaderValue::from_str(key)
+        .map_err(|_| ChatFailure::ProviderKeyUnavailable)?;
+    header.set_sensitive(true);
+    Ok(request
+        .header("x-cortex-provider", "openrouter")
+        .header("x-cortex-provider-model", model)
+        .header("x-cortex-provider-key", header))
+}
+
 #[derive(Default)]
 struct AgentRequest {
     workspace_context_file_id: Option<String>,
@@ -28,6 +53,7 @@ pub struct CortexClient {
     client: Client,
     base: String,
     session: Arc<Session>,
+    default_model: Option<String>,
 }
 
 impl CortexClient {
@@ -80,7 +106,21 @@ impl CortexClient {
             client,
             base: base.trim_end_matches('/').to_owned(),
             session,
+            default_model: None,
         })
+    }
+
+    pub fn with_openrouter_model(mut self, model: &str) -> Result<Self, ChatFailure> {
+        if model.is_empty()
+            || model.len() > 200
+            || !model
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"/._:+-".contains(&byte))
+        {
+            return Err(ChatFailure::InvalidInput);
+        }
+        self.default_model = Some(format!("openrouter:{model}"));
+        Ok(self)
     }
 
     fn authenticated(&self, request: RequestBuilder, mutation: bool) -> RequestBuilder {
@@ -438,9 +478,6 @@ impl CortexClient {
             if agent.options.thinking {
                 input["thinking"] = json!(true);
             }
-            if let Some(model_id) = agent.options.model_id.as_deref() {
-                input["model_id"] = json!(model_id);
-            }
             if let Some(effort) = agent.options.effort.as_deref() {
                 input["effort"] = json!(effort);
             }
@@ -468,6 +505,24 @@ impl CortexClient {
         if tools && let Some(runtime) = client_runtime() {
             input["client_runtime"] = runtime;
         }
+        let selected_model = agent
+            .as_ref()
+            .and_then(|agent| agent.options.model_id.as_deref())
+            .or(self.default_model.as_deref());
+        let external_model = selected_model.and_then(|model| model.strip_prefix("openrouter:"));
+        if external_model.is_some() {
+            let catalog = <Self as ChatApi>::provider_model_catalog(self)?;
+            if !catalog["data"]["models"].as_array().is_some_and(|models| {
+                models
+                    .iter()
+                    .any(|entry| entry["id"].as_str() == selected_model)
+            }) {
+                return Err(ChatFailure::InvalidInput);
+            }
+        }
+        if let Some(model) = selected_model.filter(|_| external_model.is_none()) {
+            input["model_id"] = json!(model);
+        }
         let (path, body) = match chat {
             Some(id) if valid_id(id) => (format!("/chats/{id}/inputs?chat_origin=cli"), input),
             Some(_) => return Err(ChatFailure::InvalidInput),
@@ -487,11 +542,30 @@ impl CortexClient {
         } else {
             request
         };
+        let request = if let Some(model) = external_model {
+            let key = crate::dal::local::provider_key::read(
+                crate::domain::models::provider::Provider::OpenRouter,
+            )
+            .map_err(|_| ChatFailure::ProviderKeyUnavailable)?
+            .ok_or(ChatFailure::ProviderKeyUnavailable)?;
+            openrouter_headers(request, model, key.as_str())?
+        } else {
+            request
+        };
         let response = self
             .authenticated(request, true)
             .send()
             .map_err(|_| ChatFailure::Connection)?;
         let response = Self::checked(response)?;
+        if external_model.is_some()
+            && response
+                .headers()
+                .get("x-cortex-provider-accepted")
+                .and_then(|value| value.to_str().ok())
+                != Some("openrouter")
+        {
+            return Err(ChatFailure::ProviderProtocolUnavailable);
+        }
         if tools
             && response
                 .headers()
@@ -1062,6 +1136,18 @@ impl ChatApi for CortexClient {
     fn model_catalog(&self) -> Result<Value, ChatFailure> {
         CortexClient::model_catalog(self)
     }
+    fn provider_model_catalog(&self) -> Result<Value, ChatFailure> {
+        let value = self.get("/models?provider=openrouter")?;
+        if value["data"]["provider"].as_str() != Some("openrouter")
+            || !value["data"]["models"].is_array()
+        {
+            return Err(ChatFailure::ProviderProtocolUnavailable);
+        }
+        Ok(value)
+    }
+    fn preferred_model(&self) -> Option<String> {
+        self.default_model.clone()
+    }
 
     fn telemetry_data(&self, route: &str) -> Result<Value, ChatFailure> {
         CortexClient::telemetry_data(self, route)
@@ -1558,6 +1644,57 @@ mod tests {
             .unwrap();
         assert_eq!(err, ChatFailure::ChatDeleted);
         let _ = worker.join().unwrap();
+    }
+
+    #[test]
+    fn an_older_backend_cannot_silently_turn_openrouter_into_a_local_model_request() {
+        let (client, worker) = server(
+            200,
+            "application/json",
+            json!({"data":{"models":[{"id":"cortex-t0"}],"default_model_id":"cortex-t0"}})
+                .to_string(),
+        );
+        let client = client.with_openrouter_model("fixture/model").unwrap();
+        assert!(matches!(
+            client.send(None, "synthetic question"),
+            Err(ChatFailure::ProviderProtocolUnavailable)
+        ));
+        let request = worker.join().unwrap();
+        assert!(request.starts_with("GET /apps/cortex/v1/models?provider=openrouter "));
+        assert!(!request.to_lowercase().contains("x-cortex-provider-key"));
+        assert!(!request.contains("synthetic question"));
+    }
+
+    #[test]
+    fn openrouter_key_is_forwarded_truthfully_but_redacted_from_request_debug() {
+        let client = Client::new();
+        let request = openrouter_headers(
+            client
+                .post("https://api.asodya.com/apps/cortex/v1/chats")
+                .json(&json!({"text":"synthetic question"})),
+            "fixture/model",
+            "synthetic-key-NO-LOG",
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        assert_eq!(
+            request.headers()["x-cortex-provider-key"],
+            "synthetic-key-NO-LOG"
+        );
+        assert_eq!(
+            request.headers()["x-cortex-provider-model"],
+            "fixture/model"
+        );
+        assert!(!format!("{request:?}").contains("synthetic-key-NO-LOG"));
+        assert!(
+            openrouter_headers(
+                client.post("https://api.asodya.com/apps/cortex/v1/chats"),
+                "fixture/model",
+                "bad\nkey"
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -1,3 +1,9 @@
+## 0.9.6
+
+- Select OpenRouter models in normal Cortex conversations with `/model openrouter` and `/model openrouter:<provider/model>`, or `--provider openrouter --model <provider/model>`. Reuse authenticated sessions, history, supported attachments and supervised tools; read the separate provider key from the OS keyring only for selected external requests.
+- Require the backend's provider catalog and explicit acceptance before using the provider route. Show advertised model capabilities/limits and provider-reported session cost, distinguishing unreported or partial cost from zero.
+- Explain output-limit and context-limit outcomes explicitly. A truncated provider tool request never executes; partial public answers and measured usage remain available.
+
 ## 0.9.5
 
 - Add per-request `inspect-directory --json PATH` for bounded recursive metadata measurements: file/directory counts, regular-file byte sum, largest files and filename extensions. Resolve a symlink root once; open descendants relative to directory FDs without following symlinks. Permission errors and count/depth/time limits remain explicit. Byte sum is not allocated disk usage; file contents are never read.
