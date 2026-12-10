@@ -49,7 +49,7 @@ fn latest(timeout: Duration) -> io::Result<String> {
         .ok_or_else(failure)
 }
 
-fn cortex_config_root() -> Option<PathBuf> {
+pub(super) fn cortex_config_root() -> Option<PathBuf> {
     env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
