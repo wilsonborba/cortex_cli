@@ -1,3 +1,8 @@
+## 0.9.8
+
+- Show reduced context by default once per accepted event, distinguishing directly included turns, lossy summaries and omitted/partial coverage. Keep declared scalar details in /logs without copying unexpected text fields.
+- Preserve saved failure/cancellation status when restoring history, including explicit output-limit 1076 alongside the retained partial answer.
+
 ## 0.9.7
 
 - Restore saved chat effort, memory, thinking and web overrides when reopening or switching conversations. Apply account defaults only to inherited fields, and preserve an explicit startup web flag. If defaults cannot be loaded during a conversation switch, retain the current conversation instead of carrying its settings into another one.
