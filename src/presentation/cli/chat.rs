@@ -8515,6 +8515,7 @@ mod tests {
                 preimage: crate::domain::services::tools::ActionPreimage::Command {
                     cwd: std::env::current_dir().unwrap(),
                 },
+                assessment: None,
                 completed_result: None,
             }),
             ..Default::default()
