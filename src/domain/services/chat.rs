@@ -279,6 +279,16 @@ pub trait ChatApi: Send + Sync {
     fn open_user_events(&self) -> Result<Box<dyn Read + Send>, ChatFailure> {
         Err(ChatFailure::SourceUnavailable)
     }
+    /// Permanent public observations only; reading never attaches an executor.
+    fn public_work(
+        &self,
+        _chat: &str,
+        _output: &str,
+        _after: i64,
+        _after_actions: i64,
+    ) -> Result<crate::domain::models::public_work::WorkPage, ChatFailure> {
+        Err(ChatFailure::SourceUnavailable)
+    }
     /// Bounded view-only retained metadata. Never an action/reconnect dispatcher.
     fn retained_work(&self, _chat: &str, _output: &str) -> Result<Vec<StreamEvent>, ChatFailure> {
         Err(ChatFailure::SourceUnavailable)

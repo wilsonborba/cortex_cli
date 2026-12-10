@@ -2538,6 +2538,39 @@ impl Surface {
         );
     }
 
+    /// Older pages are inserted before existing rows. Shift stable row IDs so
+    /// the currently visible anchor continues to identify the same text.
+    pub fn prepend_work(&mut self, text: &[String]) {
+        let rows = text
+            .iter()
+            .flat_map(|line| clean(line).lines().map(str::to_owned).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        let count = rows.len() as u64;
+        if count == 0 {
+            return;
+        }
+        let anchor = self
+            .detail_anchor
+            .or_else(|| self.work.lines.back().map(|(_, _, id)| (*id, usize::MAX)));
+        for (_, _, id) in &mut self.work.lines {
+            *id += count;
+        }
+        for (index, row) in rows.into_iter().enumerate().rev() {
+            self.work.bytes += row.len();
+            self.work.lines.push_front((row, false, index as u64 + 1));
+        }
+        self.work.sequence += count;
+        self.detail_anchor = anchor.map(|(id, part)| (id + count, part));
+        // Existing scrolling keeps its bounded text buffer. A later read can
+        // retrieve old server pages again rather than dispatching any action.
+        while self.work.lines.len() > 16384 || self.work.bytes > 4 * 1024 * 1024 {
+            if let Some((row, _, _)) = self.work.lines.pop_back() {
+                self.work.bytes -= row.len();
+                self.work.truncated = true;
+            }
+        }
+    }
+
     pub fn latest_work(&mut self, diagnostics: bool) {
         self.diagnostics = diagnostics;
         self.detail_anchor = None;
@@ -3069,7 +3102,7 @@ impl Surface {
                 if self.diagnostics {
                     "    Session logs · PgUp/PgDn · Ctrl+O close"
                 } else {
-                    "    Work history · PgUp/PgDn · Ctrl+O close"
+                    "    Work · PgUp/PgDn · Ctrl+L earlier · Ctrl+O close"
                 },
                 self.columns.saturating_sub(1),
             ));
@@ -3540,6 +3573,46 @@ pub fn logo_with_metadata(
 #[cfg(test)]
 mod editor_tests {
     use super::*;
+
+    #[test]
+    fn prepend_earlier_work_preserves_existing_scrolled_page_and_can_return() {
+        let mut surface = Surface::new(60, 16, false);
+        surface.detail_capacity = 5;
+        for index in 0..30 {
+            surface.work(&format!("Existing row {index}"));
+        }
+        surface.scroll_details(2);
+        let visible = surface
+            .work
+            .anchored_page(surface.detail_anchor, 5, 59, false);
+        surface.prepend_work(
+            &(0..10)
+                .map(|i| format!("Older row {i}"))
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            surface
+                .work
+                .anchored_page(surface.detail_anchor, 5, 59, false),
+            visible
+        );
+        let stable = surface.detail_anchor;
+        surface.scroll_details(20);
+        assert!(
+            surface
+                .work
+                .anchored_page(surface.detail_anchor, 5, 59, false)
+                .join("\n")
+                .contains("Older row")
+        );
+        surface.detail_anchor = stable;
+        assert_eq!(
+            surface
+                .work
+                .anchored_page(surface.detail_anchor, 5, 59, false),
+            visible
+        );
+    }
 
     #[test]
     fn stats_tables_align_unicode_and_bars_fit_plain_short_terminals() {
