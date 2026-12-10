@@ -1003,10 +1003,18 @@ fn active_status(state: &ChatState, elapsed: Option<Duration>, expanded: bool) -
     }
     if let Some(action) = state.pending_action.as_ref() {
         let (verb, target) = action_task_description(&action.request);
-        let status = match action.receipt.status.as_str() {
-            "pending" => "Waiting for approval",
-            "claimed" | "running" => "Running",
-            other => other,
+        let status = if action
+            .assessment
+            .as_ref()
+            .is_some_and(|gate| gate.pending())
+        {
+            "Assessing command; nothing dispatched"
+        } else {
+            match action.receipt.status.as_str() {
+                "pending" => "Waiting for approval",
+                "claimed" | "running" => "Running",
+                other => other,
+            }
         };
         let elapsed = elapsed
             .map(|duration| format!(" · {}", crate::core::duration::elapsed(duration)))
@@ -4610,7 +4618,7 @@ mod editor_tests {
             assessment: None,
             decision: crate::domain::models::execution::ExecutionDecision::Ask { notice: None },
         };
-        let state = ChatState {
+        let mut state = ChatState {
             pending_action: Some(action),
             stage: "gather".into(),
             ..Default::default()
@@ -4620,6 +4628,12 @@ mod editor_tests {
         assert!(pending.contains("Waiting for approval · Run"));
         assert!(pending.contains("python3"));
         assert!(!pending.contains("Working"));
+
+        let (gate, _sender) = crate::domain::services::command_safety::Gate::controlled_fixture();
+        state.pending_action.as_mut().unwrap().assessment = Some(gate);
+        let assessing = activity_lines(&state, false, Some(Duration::from_secs(2)), 24).join("\n");
+        assert!(assessing.contains("Assessing command; nothing dispatched"));
+        assert!(!assessing.contains("Waiting for approval"));
 
         let failed = crate::domain::services::chat::OperationTranscriptEntry {
             kind: "Read".into(),

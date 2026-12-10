@@ -4448,6 +4448,17 @@ fn auto_run_pending_action(
     Ok(())
 }
 
+fn awaiting_action_approval(state: &ChatState) -> bool {
+    state.pending_action.as_ref().is_some_and(|action| {
+        action.receipt.status == "pending"
+            && action.receipt.matches(&action.request)
+            && action
+                .assessment
+                .as_ref()
+                .is_none_or(|gate| !gate.pending())
+    }) || state.pending_delegation.is_some()
+}
+
 fn refresh_command_assessment(
     api: &dyn ChatApi,
     state: &mut ChatState,
@@ -4455,6 +4466,7 @@ fn refresh_command_assessment(
     worker: &mut ActionWorker,
     surface: &mut Surface,
     out: &mut impl Write,
+    child: bool,
 ) -> io::Result<bool> {
     let Some(result) = state
         .pending_action
@@ -4478,7 +4490,7 @@ fn refresh_command_assessment(
         .as_ref()
         .filter(|_| worker.thread.is_none() && worker.result.is_none())
     {
-        surface.approval(out, action, true)?;
+        surface.approval(out, action, child)?;
     }
     Ok(true)
 }
@@ -5903,6 +5915,7 @@ fn interactive<G: ChatApi + 'static>(
             &mut action_worker,
             &mut surface,
             out,
+            false,
         )?;
         if let Some(child) = child_state.as_mut() {
             dirty |= refresh_command_assessment(
@@ -5912,6 +5925,7 @@ fn interactive<G: ChatApi + 'static>(
                 &mut action_worker,
                 &mut surface,
                 out,
+                true,
             )?;
         }
 
@@ -6832,16 +6846,12 @@ fn interactive<G: ChatApi + 'static>(
             dirty = true;
         }
         if dirty || receiver.is_some() || recording.is_some() || voice_job.is_some() {
-            let pending_action = |state: &ChatState| {
-                state.pending_action.as_ref().is_some_and(|action| {
-                    action.receipt.status == "pending" && action.receipt.matches(&action.request)
-                }) || state.pending_delegation.is_some()
-            };
             if let Some(pending) = state.pending_decision.as_ref() {
                 surface.set_awaiting_decision(pending);
             } else {
                 surface.set_awaiting_approval(
-                    pending_action(&state) || child_state.as_ref().is_some_and(pending_action),
+                    awaiting_action_approval(&state)
+                        || child_state.as_ref().is_some_and(awaiting_action_approval),
                 );
             }
             command_selection.update(&editor.text);
@@ -9227,6 +9237,10 @@ mod tests {
         .unwrap();
         let (gate, sender) = crate::domain::services::command_safety::Gate::controlled_fixture();
         state.pending_action.as_mut().unwrap().assessment = Some(gate);
+        assert!(
+            !awaiting_action_approval(&state),
+            "choice controls must stay hidden while assessment is pending"
+        );
         let mut worker = ActionWorker::default();
         auto_run_pending_action(&api, &mut state, Some(SESSION), &mut worker).unwrap();
         assert_eq!(
@@ -9246,8 +9260,62 @@ mod tests {
             state.pending_action.as_ref().unwrap().decision,
             ExecutionDecision::Ask { .. }
         ));
+        assert!(
+            awaiting_action_approval(&state),
+            "manual choices become available only after assessment completes"
+        );
         assert!(worker.thread.is_none() && worker.result.is_none());
         assert!(api.results.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn completed_assessment_preserves_parent_or_child_label_and_manual_choices() {
+        const SESSION: &str = "40000000-0000-4000-8000-000000000004";
+        for child in [false, true] {
+            let api = PolicyFixture::default();
+            let mut state = policy_state(
+                "run_command",
+                json!({"cwd":".","argv":["printf","assessment-fixture"]}),
+            );
+            submit_tool_call(
+                &api,
+                &mut state,
+                Some(SESSION),
+                true,
+                ExecutionMode::Supervised,
+                false,
+            )
+            .unwrap();
+            let (gate, sender) =
+                crate::domain::services::command_safety::Gate::controlled_fixture();
+            state.pending_action.as_mut().unwrap().assessment = Some(gate);
+            sender
+                .send(crate::domain::services::command_safety::Result {
+                    assessment: None,
+                    summary: "Manual command review: unavailable".into(),
+                })
+                .unwrap_or_else(|_| panic!("fixture disconnected"));
+            let mut surface = Surface::new(80, 24, false);
+            let mut out = Vec::new();
+            let mut worker = ActionWorker::default();
+            assert!(
+                refresh_command_assessment(
+                    &api,
+                    &mut state,
+                    Some(SESSION),
+                    &mut worker,
+                    &mut surface,
+                    &mut out,
+                    child
+                )
+                .unwrap()
+            );
+            let text = String::from_utf8(out).unwrap();
+            assert_eq!(text.contains("Child · Run this command?"), child);
+            assert!(text.contains("Run this command?"));
+            assert!(awaiting_action_approval(&state));
+            assert!(worker.thread.is_none() && api.results.lock().unwrap().is_empty());
+        }
     }
 
     #[test]
