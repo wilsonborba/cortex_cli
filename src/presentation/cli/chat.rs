@@ -4069,10 +4069,13 @@ fn defer_for_new_target_instructions(
     if !state.workspace_context_required {
         return Ok(false);
     }
-    let root = state
+    let canonical_root = state
         .workspace_root
         .as_deref()
-        .ok_or(ChatFailure::InvalidInput)?;
+        .ok_or(ChatFailure::InvalidInput)?
+        .canonicalize()
+        .map_err(|_| ChatFailure::InvalidInput)?;
+    let root = canonical_root.as_path();
     let execution_root = cwd.canonicalize().map_err(|_| ChatFailure::InvalidInput)?;
     if !execution_root.starts_with(root) {
         return Err(ChatFailure::InvalidInput);
@@ -8860,6 +8863,47 @@ mod tests {
             chat_id:Some("10000000-0000-4000-8000-000000000001".into()),output_id:Some("20000000-0000-4000-8000-000000000002".into()),
             tool_request:Some(crate::domain::models::tools::ToolRequest::from_event(&json!({"call_id":"30000000-0000-4000-8000-000000000003","name":name,"arguments":arguments})).unwrap()),..Default::default()
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_rules_accept_the_same_physical_workspace_through_a_root_alias() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!(
+            "cortex-scoped-root-alias-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let real = base.join("real");
+        let alias = base.join("alias");
+        std::fs::create_dir_all(real.join("src")).unwrap();
+        std::fs::create_dir_all(real.join(".git")).unwrap();
+        symlink(&real, &alias).unwrap();
+        std::fs::write(
+            real.join("src/AGENTS.md"),
+            "Read the local fixture before editing.",
+        )
+        .unwrap();
+        std::fs::write(real.join("src/file.txt"), "fixture").unwrap();
+        let api = PolicyFixture::default();
+        let request=crate::domain::models::tools::ToolRequest::from_event(&json!({"call_id":"30000000-0000-4000-8000-000000000003","name":"view_file","arguments":{"path":"src/file.txt"}})).unwrap();
+        let mut state = ChatState {
+            chat_id: Some("10000000-0000-4000-8000-000000000001".into()),
+            output_id: Some("20000000-0000-4000-8000-000000000002".into()),
+            workspace_root: Some(alias.clone()),
+            workspace_instructions: crate::domain::services::workspace::load_for(&alias, &alias)
+                .unwrap(),
+            workspace_context_required: true,
+            workspace_context_known: true,
+            ..Default::default()
+        };
+        assert!(defer_for_new_target_instructions(&api, &mut state, &request, &alias).unwrap());
+        assert_eq!(api.uploaded_contexts.lock().unwrap().len(), 1);
+        assert!(api.results.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
