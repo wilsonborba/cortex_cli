@@ -18,6 +18,7 @@ impl ChatApi for Fixture {
     }
     fn history(&self, id: &str) -> Result<ChatPage, ChatFailure> {
         Ok(ChatPage {
+            input_origins: Default::default(),
             input_attachments: Default::default(),
             chat: ChatSummary {
                 session_id: id.into(),
