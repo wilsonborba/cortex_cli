@@ -133,7 +133,7 @@ Pages occupied by compressor:                8000.
             ) as builder:
                 setup.install_runtime(cache)
                 builder.assert_not_called()
-            self.assertEqual((cache / "runtime").resolve(), existing)
+            self.assertTrue((cache / "runtime").samefile(existing))
             self.assertEqual(len(list((cache / "runtimes").iterdir())), 1)
 
     def test_actual_runtime_probe_rejects_foreign_unsupported_or_free_threaded_python(
