@@ -12,9 +12,18 @@ pub enum Command {
     Login,
     Logout,
     Provider(ProviderCommand),
+    Safety(SafetyCommand),
     RemoveVoiceModel,
     InspectDirectory(String),
     Chat(ChatOptions),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SafetyCommand {
+    Status,
+    Setup,
+    LocalOnly,
+    FirstParty,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -61,6 +70,20 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, ParseE
         return match values.as_slice() {
             [_, json, path] if json == "--json" && !path.is_empty() => {
                 Ok(Command::InspectDirectory(path.clone()))
+            }
+            _ => Err(ParseError),
+        };
+    }
+    if values.first().is_some_and(|value| value == "safety") {
+        return match values.as_slice() {
+            [_] => Ok(Command::Safety(SafetyCommand::Status)),
+            [_, option] if option == "status" => Ok(Command::Safety(SafetyCommand::Status)),
+            [_, option] if option == "setup" => Ok(Command::Safety(SafetyCommand::Setup)),
+            [_, policy, value] if policy == "policy" && value == "local-only" => {
+                Ok(Command::Safety(SafetyCommand::LocalOnly))
+            }
+            [_, policy, value] if policy == "policy" && value == "first-party" => {
+                Ok(Command::Safety(SafetyCommand::FirstParty))
             }
             _ => Err(ParseError),
         };

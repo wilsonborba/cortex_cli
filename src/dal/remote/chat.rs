@@ -1005,6 +1005,36 @@ impl ChatApi for CortexClient {
         Ok(Box::new(response))
     }
 
+    fn assess_command(
+        &self,
+        remote: &str,
+        chat: &str,
+        output: &str,
+        action: &str,
+        request: &crate::domain::models::command_safety::Request,
+    ) -> Result<crate::domain::models::command_safety::Assessment, ChatFailure> {
+        if [remote, chat, output, action]
+            .iter()
+            .any(|id| !valid_id(id))
+        {
+            return Err(ChatFailure::InvalidInput);
+        }
+        let mut payload = serde_json::to_value(request).map_err(|_| ChatFailure::InvalidInput)?;
+        payload["task"]["human_messages"] = json!([]);
+        let response = self.authenticated(self.client.post(format!(
+            "{}/remote/sessions/{remote}/outputs/{chat}/{output}/actions/{action}/assessment?human_message_count={}", self.base, request.task.human_messages.len()
+        )).timeout(Duration::from_secs(38)).json(&payload), true).send().map_err(|_|ChatFailure::Connection)?;
+        let response = Self::checked(response)?;
+        if response.content_length().is_some_and(|n| n > 65536) {
+            return Err(ChatFailure::InvalidResponse);
+        }
+        let value: Value = serde_json::from_reader(response.take(65537))
+            .map_err(|_| ChatFailure::InvalidResponse)?;
+        let assessment = serde_json::from_value(value["data"].clone())
+            .map_err(|_| ChatFailure::InvalidResponse)?;
+        Ok(assessment)
+    }
+
     fn create_output_action(
         &self,
         remote_session: &str,

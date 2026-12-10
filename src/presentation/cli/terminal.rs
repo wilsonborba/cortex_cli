@@ -2542,6 +2542,20 @@ impl Surface {
         action: &crate::domain::services::chat::PendingOutputAction,
         child: bool,
     ) -> io::Result<()> {
+        if action
+            .assessment
+            .as_ref()
+            .is_some_and(|gate| gate.pending())
+        {
+            self.set_awaiting_approval(false);
+            let first_party = action
+                .assessment
+                .as_ref()
+                .is_some_and(|gate| gate.first_party_allowed);
+            self.work(if first_party { "Assessing command · local first; authenticated Cortex fallback if unavailable · nothing dispatched · Ctrl+C cancels" } else { "Assessing command · local-only; no fallback request · nothing dispatched · Ctrl+C cancels" });
+            return Ok(());
+        }
+
         use crate::domain::models::tools::ToolName;
 
         if !action.receipt.matches(&action.request) || action.receipt.status != "pending" {
@@ -4178,6 +4192,7 @@ mod editor_tests {
                 cwd: std::path::PathBuf::from("/tmp"),
             },
             completed_result: None,
+            assessment: None,
             decision: crate::domain::models::execution::ExecutionDecision::Ask {
                 notice: Some(crate::domain::models::execution::ExecutionNotice::OutsideProject),
             },
@@ -4226,6 +4241,7 @@ mod editor_tests {
                 digest: "digest".into(),
             },
             completed_result: None,
+            assessment: None,
             decision: crate::domain::models::execution::ExecutionDecision::Ask { notice: None },
         };
         let mut surface = Surface::new(80, 24, false);
@@ -4591,6 +4607,7 @@ mod editor_tests {
                 cwd: std::path::PathBuf::from("workspace"),
             },
             completed_result: None,
+            assessment: None,
             decision: crate::domain::models::execution::ExecutionDecision::Ask { notice: None },
         };
         let state = ChatState {

@@ -78,6 +78,7 @@ pub enum ExecutionNotice {
     SensitivePath,
     PackageOrNetworkCommand,
     UntrustedTaint,
+    CompoundAssessment,
 }
 
 impl ExecutionNotice {
@@ -97,6 +98,9 @@ impl ExecutionNotice {
             Self::SensitivePath => "This operation targets a sensitive credential or system path.",
             Self::PackageOrNetworkCommand => {
                 "This command installs packages or accesses the network."
+            }
+            Self::CompoundAssessment => {
+                "Command models require review, disagree, or could not assess this exact operation. Existing permissions still apply."
             }
             Self::UntrustedTaint => {
                 "Untrusted external content was read in this session; explicit approval is required."
@@ -132,7 +136,8 @@ impl ExecutionNotice {
             | Self::SensitivePath
             | Self::PackageOrNetworkCommand
             | Self::UntrustedTaint => RiskLevel::High,
-            Self::OutsideProject
+            Self::CompoundAssessment
+            | Self::OutsideProject
             | Self::UnconfinedCommand
             | Self::DelegatedWork
             | Self::FullAccessOperation => RiskLevel::Medium,
