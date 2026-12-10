@@ -99,7 +99,17 @@ pub struct ChatRunTokens {
 }
 
 #[derive(Deserialize)]
+pub struct ChatAttachment {
+    pub file_id: String,
+    pub name: Option<String>,
+    pub content_type: Option<String>,
+    pub size_bytes: Option<u64>,
+}
+
+#[derive(Deserialize)]
 pub struct ChatPage {
+    #[serde(default)]
+    pub input_attachments: std::collections::HashMap<String, Vec<ChatAttachment>>,
     pub chat: ChatSummary,
     pub inputs: Vec<ChatInput>,
     pub outputs: Vec<ChatOutput>,
