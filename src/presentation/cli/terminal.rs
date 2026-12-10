@@ -1894,7 +1894,7 @@ impl Surface {
 
     pub fn set_runtime_metadata(&mut self, model: &str, effort: &str, context: Option<(u64, u64)>) {
         let context = context
-            .map(|(used, limit)| format!(" · Context ~{used}/{limit}"))
+            .map(|(used, limit)| format!(" · Base context ~{used}/{limit}"))
             .unwrap_or_default();
         self.runtime_metadata = Some(format!(
             "{} · {}{} · {}",
