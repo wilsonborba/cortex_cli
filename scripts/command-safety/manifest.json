@@ -1,0 +1,98 @@
+{
+  "schema_version": 1,
+  "adapter_version": 1,
+  "models": {
+    "lancet": {
+      "model_id": "fingerthief/lancet-nano",
+      "revision": "abcaec3ace31c33f45a142ac9ed982a76888f9da",
+      "files": [
+        {
+          "name": "encoder-int8.onnx",
+          "remote_path": "bundle/model/encoder-int8.onnx",
+          "size": 153033933,
+          "sha256": "71925e633be0e615a0957f337d5edd6069c149b728a9a8b2e5b735bad2925156"
+        },
+        {
+          "name": "head.npz",
+          "remote_path": "bundle/model/head.npz",
+          "size": 1578506,
+          "sha256": "8fc5ceca01e15497ac591cfa5eefaa18e9932540d6e9ff8ff77261a0edfe3f4f"
+        },
+        {
+          "name": "tokenizer.json",
+          "remote_path": "bundle/model/tokenizer.json",
+          "size": 3583327,
+          "sha256": "c7a995f78d60cc3c253902f4b5becfe2f9d0b44f78e6e2f81a343a0cb71789e6"
+        },
+        {
+          "name": "tokenizer_config.json",
+          "remote_path": "bundle/model/tokenizer_config.json",
+          "size": 379,
+          "sha256": "239885aa9c2ae7d31caf67e9a284f8741cb87846847a4ef74627efa3b6f33eb3"
+        },
+        {
+          "name": "model.json",
+          "remote_path": "bundle/model/model.json",
+          "size": 1810,
+          "sha256": "4e3ef4c870f049fccd5fd2a255cbeebbf6c6bb73db8f1f2599101b926b5196cf"
+        },
+        {
+          "name": "export.json",
+          "remote_path": "bundle/model/export.json",
+          "size": 1423,
+          "sha256": "29b123ea97e8116f1f6dbbd659466d02992981b9885ce46cc8a0188c035134f9"
+        }
+      ]
+    },
+    "shellkeeper": {
+      "model_id": "hizkifw/shellkeeper-0.6b",
+      "revision": "f18972425907cfaedf9ad6eae8d2606c905b0030",
+      "files": [
+        {
+          "name": "config.json",
+          "remote_path": "config.json",
+          "size": 1480,
+          "sha256": "f3d0d6e2927e9155b88b9969877038febfdde0ff25f250d3d083f228ae691f48"
+        },
+        {
+          "name": "tokenizer_config.json",
+          "remote_path": "tokenizer_config.json",
+          "size": 726,
+          "sha256": "b0b05688d53eec97348d23f9a203772fa28f12bdc8a0f6f5401f41568ec6ca31"
+        },
+        {
+          "name": "generation_config.json",
+          "remote_path": "generation_config.json",
+          "size": 143,
+          "sha256": "3b3485024109171f0d5c8fc951357072acc721baec5bc1d987d229f313734640"
+        },
+        {
+          "name": "model.safetensors",
+          "remote_path": "model.safetensors",
+          "size": 1192135096,
+          "sha256": "9193828812a504a0f5982a7512c641f3ef98040da56be8982b72ae13a8320276"
+        },
+        {
+          "name": "tokenizer.json",
+          "remote_path": "tokenizer.json",
+          "size": 11422650,
+          "sha256": "be75606093db2094d7cd20f3c2f385c212750648bd6ea4fb2bf507a6a4c55506"
+        }
+      ]
+    }
+  },
+  "vendored_runtime": {
+    "file": "lancet_runtime.py",
+    "sha256": "3cfa9507a1d42c7ab54394b754b8d2e8f303ae6d7ccf66affa2ffba953311563"
+  },
+  "runtime": {
+    "torch_cpu": "2.9.1",
+    "requirements": [
+      "numpy==2.5.3",
+      "tokenizers==0.23.2",
+      "onnxruntime==1.32.0",
+      "transformers==5.18.0",
+      "safetensors==0.8.0"
+    ]
+  }
+}
