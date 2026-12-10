@@ -5746,6 +5746,7 @@ fn interactive<G: ChatApi + 'static>(
                     dirty = true;
                 }
             }
+        }
         for notice in background_tasks.poll() {
             surface.text(
                 out,
