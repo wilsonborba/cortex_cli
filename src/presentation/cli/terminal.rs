@@ -571,7 +571,7 @@ fn semantic_color(
     theme.map(color).unwrap_or(fallback)
 }
 
-fn visible_literal(text: &str) -> String {
+pub(super) fn visible_literal(text: &str) -> String {
     let mut visible = String::new();
     for character in text.chars() {
         match character {
@@ -2826,22 +2826,22 @@ mod editor_tests {
         let theme = terminal_theme();
         let mut valid = Vec::new();
         colored
-            .paint_composer_line(&mut valid, "› /status now", theme, Some("/status"))
+            .paint_composer_line(&mut valid, "› /settings now", theme, Some("/settings"))
             .unwrap();
         let mut unknown = Vec::new();
         colored
-            .paint_composer_line(&mut unknown, "› /statusx", theme, Some("/status"))
+            .paint_composer_line(&mut unknown, "› /settingsx", theme, Some("/settings"))
             .unwrap();
         assert_ne!(valid, unknown);
 
         let plain = Surface::new(42, 8, false);
         let mut no_color = Vec::new();
         plain
-            .paint_composer_line(&mut no_color, "› /status now", theme, Some("/status"))
+            .paint_composer_line(&mut no_color, "› /settings now", theme, Some("/settings"))
             .unwrap();
         let plain_output = String::from_utf8_lossy(&no_color);
         assert!(!plain_output.contains("38;"));
-        assert!(plain_output.contains("/status now"));
+        assert!(plain_output.contains("/settings now"));
     }
 
     #[test]
