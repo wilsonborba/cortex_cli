@@ -8,6 +8,7 @@ use std::fmt;
 pub enum ChatFailure {
     Connection,
     HttpStatus(u16),
+    ProgressRetry { status: u16, retry_after_ms: u64 },
     Unauthorized,
     InvalidResponse,
     IncompleteStream,
@@ -31,6 +32,7 @@ impl fmt::Display for ChatFailure {
             Self::ProviderKeyUnavailable => f.write_str("OpenRouter key could not be read. Unlock the OS keyring or use /connect openrouter on this device. The selected model was not changed."),
             Self::ExecutionOutcomeUncertain => f.write_str("A previous or unconfirmed executor may own this operation. This CLI will not run it again or report that it did not run. Waiting for its result; Ctrl+C can stop the output."),
             Self::AgentProtocolUnavailable => f.write_str("This Cortex backend does not support the required agent protocol. No local tools will run; update the backend before retrying."),
+            Self::ProgressRetry{status,retry_after_ms} => write!(f,"Tool progress temporarily unavailable (HTTP {status}); retry after {} within the existing lease.",crate::core::duration::milliseconds(*retry_after_ms)),
             Self::HttpStatus(status) => write!(f,"Cortex returned HTTP {status}. The service may be restarting; existing actions will not be repeated."),
             Self::Connection => f.write_str("Cannot contact Cortex. Check your connection."),
             Self::Unauthorized => {
