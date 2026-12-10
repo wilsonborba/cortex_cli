@@ -378,6 +378,7 @@ pub fn owned_history_all(api: &impl ChatApi, id: &str) -> Result<ChatPage, ChatF
     let chat = first.chat;
     let mut inputs = first.inputs;
     let mut outputs = first.outputs;
+    let mut input_attachments = first.input_attachments;
     let mut seen_inputs = inputs
         .iter()
         .map(|input| input.input_id.clone())
@@ -403,6 +404,9 @@ pub fn owned_history_all(api: &impl ChatApi, id: &str) -> Result<ChatPage, ChatF
         }
         let page_len = page.inputs.len();
         let next_cursor = page.inputs.last().map(|input| input.input_id.clone());
+        for (input_id, files) in page.input_attachments {
+            input_attachments.entry(input_id).or_insert(files);
+        }
         for input in page.inputs {
             if seen_inputs.insert(input.input_id.clone()) {
                 inputs.push(input);
@@ -442,6 +446,7 @@ pub fn owned_history_all(api: &impl ChatApi, id: &str) -> Result<ChatPage, ChatF
             .unwrap_or(usize::MAX)
     });
     let page = ChatPage {
+        input_attachments,
         chat,
         inputs,
         outputs,
