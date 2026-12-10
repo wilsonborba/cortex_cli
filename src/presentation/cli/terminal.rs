@@ -44,6 +44,44 @@ pub enum StatsDisplayLine {
     },
 }
 
+pub fn recording_meter(
+    elapsed: Duration,
+    levels: Option<crate::dal::local::voice::RecordingLevels>,
+    compact: bool,
+    hold_mode: bool,
+) -> String {
+    let (filled, state) = match levels {
+        None => (0, "No input"),
+        Some(level) if level.rms < 0.003 => (0, "Quiet/silent"),
+        Some(level) => {
+            let db = 20.0 * level.rms.max(0.000001).log10();
+            (
+                (((db + 60.0) / 60.0 * 8.0).ceil() as usize).clamp(1, 8),
+                if level.peak >= 0.98 { "Loud" } else { "Input" },
+            )
+        }
+    };
+    let bars = if compact { 3 } else { 8 };
+    let fill = filled * bars / 8;
+    let bar = format!("[{}{}]", "#".repeat(fill), "-".repeat(bars - fill));
+    if compact {
+        format!(
+            "Recording · Esc · {} {bar} {state}",
+            crate::core::duration::elapsed(elapsed)
+        )
+    } else {
+        format!(
+            "Recording {} {bar} {state} · {} · Esc cancels",
+            crate::core::duration::elapsed(elapsed),
+            if hold_mode {
+                "release Space to transcribe"
+            } else {
+                "pause after Space to transcribe"
+            }
+        )
+    }
+}
+
 pub struct RawTerminal {
     keyboard_enhancement: bool,
     reset_color: bool,
@@ -818,6 +856,9 @@ fn action_task_description(
             ("Search".into(), format!("{query:?} in {paths}"))
         }
         ToolName::RunCommand => {
+            if let Some(root) = inspection_root(request) {
+                return ("Inspect directory metadata".into(), visible_literal(root));
+            }
             let cwd = visible_literal(request.arguments["cwd"].as_str().unwrap_or("."));
             let argv = request.arguments["argv"]
                 .as_array()
@@ -844,6 +885,28 @@ fn action_task_description(
     }
 }
 
+pub fn saved_tool_proposal(request: &crate::domain::models::tools::ToolRequest) -> Vec<String> {
+    let (verb, target) = action_task_description(request);
+    let mut lines = vec![format!("Saved proposal · {verb} {target}")];
+    if request.name == crate::domain::models::tools::ToolName::RunCommand {
+        let argv = request.arguments["argv"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if let Some(command) = command_preview(&argv) {
+            lines.push(format!("Exact command: {command}"));
+        }
+        lines.push(format!(
+            "Working directory: {}",
+            visible_literal(request.arguments["cwd"].as_str().unwrap_or("."))
+        ));
+    }
+    lines
+        .into_iter()
+        .map(|line| crate::core::terminal_text::tool_display(&line))
+        .collect()
+}
+
 fn active_status(state: &ChatState, elapsed: Option<Duration>, expanded: bool) -> Vec<String> {
     if elapsed.is_none() || state.complete {
         return Vec::new();
@@ -856,7 +919,7 @@ fn active_status(state: &ChatState, elapsed: Option<Duration>, expanded: bool) -
             other => other,
         };
         let elapsed = elapsed
-            .map(|duration| format!(" · {:.1}s", duration.as_secs_f64()))
+            .map(|duration| format!(" · {}", crate::core::duration::elapsed(duration)))
             .unwrap_or_default();
         vec![format!("  • {status} · {verb} {target}{elapsed}")]
     } else if state.complete {
@@ -881,11 +944,11 @@ fn active_status(state: &ChatState, elapsed: Option<Duration>, expanded: bool) -
                 _ => "Contacting Cortex",
             }
         };
-        let mut line = format!("  • {task} · {:.1}s", time.as_secs_f64());
+        let mut line = format!("  • {task} · {}", crate::core::duration::elapsed(time));
         if expanded && let Some(expected) = state.expected_ms.filter(|n| *n > 0) {
             line.push_str(&format!(
-                "  recent average {:.1}s",
-                expected as f64 / 1000.0
+                "  recent average {}",
+                crate::core::duration::milliseconds(expected)
             ));
         }
         vec![line]
@@ -898,7 +961,8 @@ fn active_status(state: &ChatState, elapsed: Option<Duration>, expanded: bool) -
 /// them to terminal scrollback. Keep memory bounded for long-running sessions.
 #[derive(Default)]
 struct WorkLog {
-    lines: std::collections::VecDeque<(String, bool)>,
+    lines: std::collections::VecDeque<(String, bool, u64)>,
+    sequence: u64,
     bytes: usize,
     truncated: bool,
 }
@@ -912,7 +976,8 @@ impl WorkLog {
         for row in clean(text).lines() {
             let line = row.to_owned();
             self.bytes += line.len();
-            self.lines.push_back((line, diagnostic));
+            self.sequence = self.sequence.saturating_add(1);
+            self.lines.push_back((line, diagnostic, self.sequence));
             while self.lines.len() > 16384 || self.bytes > 4 * 1024 * 1024 {
                 if let Some(removed) = self.lines.pop_front() {
                     self.bytes -= removed.0.len();
@@ -923,6 +988,9 @@ impl WorkLog {
     }
 
     fn result(&mut self, entry: &crate::domain::services::chat::OperationTranscriptEntry) {
+        if directory_measurement(entry).is_some() {
+            self.add(&format!("Exact command: {}", entry.target), true);
+        }
         self.push(&operation_header(entry));
         self.push(&format!("    └ {}", operation_outcome(entry)));
         for line in operation_output_lines(entry) {
@@ -945,10 +1013,78 @@ impl WorkLog {
     fn activity(&mut self, text: &str) {
         self.add(&activity_summary(text), activity_is_diagnostic(text));
         if let Some(details) = context_coverage_details(text) {
-            self.add(&format!("Context details: {details}"), true);
+            if let Some(values) = details.as_object() {
+                for (key, value) in values {
+                    self.add(
+                        &format!("Context · {}: {}", key.replace('_', " "), value),
+                        true,
+                    );
+                }
+            }
         }
     }
 
+    fn rows(&self, width: usize, diagnostics: bool) -> Vec<(u64, usize, String)> {
+        self.lines
+            .iter()
+            .filter(|(_, diagnostic, _)| diagnostics || !*diagnostic)
+            .flat_map(|(line, _, id)| {
+                wrapped_indented(line, width)
+                    .into_iter()
+                    .enumerate()
+                    .map(move |(part, row)| (*id, part, row))
+            })
+            .collect()
+    }
+    fn anchored_page(
+        &self,
+        anchor: Option<(u64, usize)>,
+        capacity: usize,
+        width: usize,
+        diagnostics: bool,
+    ) -> Vec<String> {
+        let rows = self.rows(width, diagnostics);
+        let end = Self::anchor_end(&rows, anchor);
+        rows[end.saturating_sub(capacity)..end]
+            .iter()
+            .map(|(_, _, row)| row.clone())
+            .collect()
+    }
+    fn anchor_end(rows: &[(u64, usize, String)], anchor: Option<(u64, usize)>) -> usize {
+        match anchor {
+            None => rows.len(),
+            Some((id, part)) => rows
+                .iter()
+                .rposition(|(line, row, _)| *line < id || (*line == id && *row <= part))
+                .map_or(0, |index| index + 1),
+        }
+    }
+    fn move_anchor(
+        &self,
+        anchor: Option<(u64, usize)>,
+        pages: isize,
+        capacity: usize,
+        width: usize,
+        diagnostics: bool,
+    ) -> Option<(u64, usize)> {
+        let rows = self.rows(width, diagnostics);
+        if rows.is_empty() {
+            return None;
+        }
+        let end = Self::anchor_end(&rows, anchor);
+        let distance = pages.unsigned_abs().saturating_mul(capacity.max(1));
+        let target = if pages > 0 {
+            end.saturating_sub(distance).max(capacity.min(rows.len()))
+        } else {
+            end.saturating_add(distance).min(rows.len())
+        };
+        if target >= rows.len() {
+            None
+        } else {
+            rows.get(target.saturating_sub(1))
+                .map(|(id, part, _)| (*id, *part))
+        }
+    }
     fn page(&self, offset: usize, capacity: usize, width: usize, diagnostics: bool) -> Vec<String> {
         if capacity == 0 {
             return vec![];
@@ -960,8 +1096,8 @@ impl WorkLog {
             .lines
             .iter()
             .rev()
-            .filter(|(_, diagnostic)| diagnostics || !diagnostic)
-            .map(|(line, _)| line.as_str())
+            .filter(|(_, diagnostic, _)| diagnostics || !diagnostic)
+            .map(|(line, _, _)| line.as_str())
             .chain(older)
             .flat_map(|line| wrapped_indented(line, width).into_iter().rev());
         // If resizing leaves the offset beyond the oldest line, keep the first page visible.
@@ -1158,9 +1294,107 @@ fn operation_verb(entry: &crate::domain::services::chat::OperationTranscriptEntr
     }
 }
 
+fn directory_measurement(
+    entry: &crate::domain::services::chat::OperationTranscriptEntry,
+) -> Option<serde_json::Value> {
+    if entry.kind != "Command" || !entry.output.starts_with("exit code: 0\n") {
+        return None;
+    }
+    let (_, rest) = entry.output.split_once("stdout:\n")?;
+    let raw = rest.split_once("\nstderr:\n").map_or(rest, |x| x.0);
+    let data: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
+    (data["requested_path"].is_string()
+        && data["regular_files"].is_u64()
+        && data["regular_file_bytes"].is_u64()
+        && data["complete"].is_boolean()
+        && data["byte_semantics"].is_string())
+    .then_some(data)
+}
+fn measurement_lines(data: &serde_json::Value) -> Vec<String> {
+    let mut rows = vec![
+        format!(
+            "Directory: {}",
+            data["requested_path"].as_str().unwrap_or("")
+        ),
+        format!(
+            "{} regular files · {} bytes of file content",
+            data["regular_files"], data["regular_file_bytes"]
+        ),
+        format!(
+            "Coverage: {} · {} unreadable or changed entries",
+            if data["complete"] == true {
+                "complete"
+            } else {
+                "incomplete"
+            },
+            data["unreadable_or_changed_entries"].as_u64().unwrap_or(0)
+        ),
+        format!(
+            "{} subdirectories · {} symlinks (descendants not followed)",
+            data["directories_excluding_root"].as_u64().unwrap_or(0),
+            data["symlinks"].as_u64().unwrap_or(0)
+        ),
+        "Bytes are logical file lengths, not allocated disk usage.".into(),
+    ];
+    if data["root_symlink_resolved"] == true {
+        rows.push(format!(
+            "Root symlink resolved to {}",
+            data["resolved_path"].as_str().unwrap_or("")
+        ));
+    }
+    for item in data["largest_files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(5)
+    {
+        rows.push(format!(
+            "Large file: {} · {} bytes",
+            item["path"].as_str().unwrap_or(""),
+            item["bytes"].as_u64().unwrap_or(0)
+        ));
+    }
+    for error in data["error_examples"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .take(5)
+    {
+        rows.push(format!("Coverage limit: {error}"));
+    }
+    for limit in data["coverage_limits"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .take(5)
+    {
+        rows.push(format!("Coverage limit: {limit}"));
+    }
+    rows.into_iter()
+        .map(|row| crate::core::terminal_text::tool_display(&row))
+        .collect()
+}
+fn inspection_root(request: &crate::domain::models::tools::ToolRequest) -> Option<&str> {
+    let argv = request.arguments["argv"].as_array()?;
+    (argv.len() == 4
+        && argv[1] == "inspect-directory"
+        && argv[2] == "--json"
+        && std::path::Path::new(argv[0].as_str()?)
+            .file_name()?
+            .to_str()
+            == Some("cortex"))
+    .then(|| argv[3].as_str())
+    .flatten()
+}
+
 fn operation_output_lines(
     entry: &crate::domain::services::chat::OperationTranscriptEntry,
 ) -> Vec<String> {
+    if let Some(data) = directory_measurement(entry) {
+        return measurement_lines(&data);
+    }
     let mut removed_line = 0usize;
     let mut added_line = 0usize;
     entry
@@ -1198,8 +1432,18 @@ fn operation_output_lines(
 }
 
 fn operation_header(entry: &crate::domain::services::chat::OperationTranscriptEntry) -> String {
+    if let Some(data) = directory_measurement(entry) {
+        return format!(
+            "  • Inspected directory {} · {}",
+            visible_literal(data["requested_path"].as_str().unwrap_or("")),
+            crate::core::duration::milliseconds(entry.elapsed_ms)
+        );
+    }
     let elapsed = if entry.elapsed_ms > 0 {
-        format!(" · {:.1}s", entry.elapsed_ms as f64 / 1000.0)
+        format!(
+            " · {}",
+            crate::core::duration::milliseconds(entry.elapsed_ms)
+        )
     } else {
         String::new()
     };
@@ -1264,7 +1508,11 @@ fn render_activity_line(
             if let Some(color) = fg(|theme| theme.chrome, Color::Reset) {
                 queue!(out, SetForegroundColor(color))?;
             }
-            write!(out, " · {:.1}s", entry.elapsed_ms as f64 / 1000.0)?;
+            write!(
+                out,
+                " · {}",
+                crate::core::duration::milliseconds(entry.elapsed_ms)
+            )?;
             if colour {
                 queue!(out, ResetColor)?;
             }
@@ -1621,7 +1869,10 @@ pub struct Surface {
     has_transcript_block: bool,
     message_band: bool,
     colour: bool,
-    detail_offset: usize,
+    detail_anchor: Option<(u64, usize)>,
+    last_panel_signature: Option<String>,
+    last_voice_layout: Option<String>,
+    last_voice_row: Option<usize>,
     detail_capacity: usize,
     stats_view: Option<Vec<StatsDisplayLine>>,
     stats_offset: usize,
@@ -1631,6 +1882,7 @@ pub struct Surface {
     directory: String,
     runtime_metadata: Option<String>,
     link: Option<bool>,
+    executor_degraded: bool,
     awaiting_approval: bool,
     approval_choice: super::choice::ChoicePrompt,
     /// The tool call of the decision the choice list shows (Cortex 1.8).
@@ -1652,7 +1904,10 @@ impl Surface {
             has_transcript_block: false,
             message_band: false,
             colour,
-            detail_offset: 0,
+            detail_anchor: None,
+            last_panel_signature: None,
+            last_voice_layout: None,
+            last_voice_row: None,
             detail_capacity: 1,
             stats_view: None,
             stats_offset: 0,
@@ -1664,6 +1919,7 @@ impl Surface {
                 .unwrap_or_default(),
             runtime_metadata: None,
             link: None,
+            executor_degraded: false,
             awaiting_approval: false,
             approval_choice: super::choice::ChoicePrompt::approval(),
             decision_call: None,
@@ -1675,7 +1931,6 @@ impl Surface {
     /// Forget view-only details from the previous conversation while leaving
     /// already printed scrollback intact.
     pub fn reset_conversation_state(&mut self) {
-        self.detail_offset = 0;
         self.awaiting_approval = false;
         self.approval_choice = super::choice::ChoicePrompt::approval();
         self.decision_call = None;
@@ -1767,6 +2022,9 @@ impl Surface {
     }
 
     pub fn clear(&mut self, out: &mut impl Write) -> io::Result<()> {
+        self.last_panel_signature = None;
+        self.last_voice_layout = None;
+        self.last_voice_row = None;
         if self.panel_rows > 0 {
             let below = self
                 .panel_rows
@@ -1973,8 +2231,10 @@ impl Surface {
             }
             "done" => {
                 if let Some(ms) = state.total_ms {
-                    self.work
-                        .push(&format!("  • Complete · {:.1}s", ms as f64 / 1000.0));
+                    self.work.push(&format!(
+                        "  • Complete · {}",
+                        crate::core::duration::milliseconds(ms)
+                    ));
                 }
             }
             _ => {}
@@ -1994,6 +2254,9 @@ impl Surface {
         self.title = clipped(title.trim(), 120);
     }
 
+    pub fn set_executor_degraded(&mut self, degraded: bool) {
+        self.executor_degraded = degraded;
+    }
     pub fn set_link(&mut self, link: Option<bool>) {
         self.link = link;
     }
@@ -2026,7 +2289,13 @@ impl Surface {
             (Some(false), false) => "● Remote disconnected",
             (None, false) => "○ Remote off",
         };
-        let status = clipped(status, width);
+        let status = if self.executor_degraded {
+            format!("Local actions paused · {status}")
+        } else {
+            status.to_owned()
+        };
+
+        let status = clipped(&status, width);
         let left_width = width.saturating_sub(status.width() + 1);
         let title = if let Some(metadata) = self.runtime_metadata.as_deref() {
             metadata
@@ -2162,32 +2431,18 @@ impl Surface {
     }
 
     pub fn scroll_details(&mut self, pages: isize) {
-        let distance = self
-            .detail_capacity
-            .max(1)
-            .saturating_mul(pages.unsigned_abs());
-        if pages > 0 {
-            // Clamp at the actual first page, including wrapped rows.
-            let total = self
-                .work
-                .lines
-                .iter()
-                .filter(|(_, diagnostic)| self.diagnostics || !diagnostic)
-                .map(|(line, _)| wrapped_indented(line, self.columns.saturating_sub(1)).len())
-                .sum::<usize>()
-                + usize::from(self.work.truncated);
-            self.detail_offset = self
-                .detail_offset
-                .saturating_add(distance)
-                .min(total.saturating_sub(self.detail_capacity));
-        } else {
-            self.detail_offset = self.detail_offset.saturating_sub(distance);
-        }
+        self.detail_anchor = self.work.move_anchor(
+            self.detail_anchor,
+            pages,
+            self.detail_capacity,
+            self.columns.saturating_sub(1),
+            self.diagnostics,
+        );
     }
 
     pub fn latest_work(&mut self, diagnostics: bool) {
         self.diagnostics = diagnostics;
-        self.detail_offset = 0;
+        self.detail_anchor = None;
     }
 
     /// Show the exact validated action proposal; this method has no authority effects.
@@ -2209,6 +2464,9 @@ impl Surface {
         }
         self.message_indent.clear();
         let question = match action.request.name {
+            ToolName::RunCommand if inspection_root(&action.request).is_some() => {
+                "Inspect this directory's metadata?"
+            }
             ToolName::RunCommand => "Run this command?",
             ToolName::ReplaceFileContent => "Apply this file change?",
             _ => "Allow this action?",
@@ -2243,6 +2501,10 @@ impl Surface {
                     .cloned()
                     .unwrap_or_default();
                 self.approval_line(out, 4, &format!("Directory: {}", visible_literal(cwd)))?;
+                if let Some(root) = inspection_root(&action.request) {
+                    self.approval_line(out, 4, &format!("Inspect: {}", visible_literal(root)))?;
+                    self.approval_line(out,4,"Reads filesystem metadata for counts and sizes; no file contents. Coverage can be incomplete.")?;
+                }
                 if let Some(command) = command_preview(&argv) {
                     self.approval_line(out, 6, &format!("$ {command}"))?;
                 } else {
@@ -2610,13 +2872,48 @@ impl Surface {
         command_token: Option<&str>,
         _thinking_visible: bool,
     ) -> io::Result<()> {
+        let mut frame = Vec::new();
+        self.paint_commands_frame(
+            &mut frame,
+            state,
+            expanded,
+            elapsed,
+            editor,
+            voice_status,
+            suggestions,
+            selected_suggestion,
+            command_token,
+            _thinking_visible,
+        )?;
+        if !frame.is_empty() {
+            out.write_all(b"\x1b[?2026h")?;
+            out.write_all(&frame)?;
+            out.write_all(b"\x1b[?2026l")?;
+            out.flush()?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_commands_frame(
+        &mut self,
+        out: &mut impl Write,
+        state: &ChatState,
+        expanded: bool,
+        elapsed: Option<Duration>,
+        editor: Option<&Editor>,
+        voice_status: Option<&str>,
+        suggestions: &[&CommandSuggestion],
+        selected_suggestion: usize,
+        command_token: Option<&str>,
+        _thinking_visible: bool,
+    ) -> io::Result<()> {
         if self.stats_open() && editor.is_some() && elapsed.is_none() {
             return self.paint_stats(out);
         }
         if state.complete || editor.is_some() {
             self.flush_responses(out)?;
         }
-        self.clear(out)?;
         let theme = if self.colour { terminal_theme() } else { None };
         let mut lines = active_status(state, elapsed, expanded);
         if !expanded {
@@ -2680,6 +2977,7 @@ impl Surface {
         let mut cursor: Option<(u16, u16)> = None;
         let mut composer_band: Option<std::ops::Range<usize>> = None;
         let mut composer_draft: Option<std::ops::Range<usize>> = None;
+        let voice_logical_row = voice_status.map(|_| lines.len());
         if let Some(status) = voice_status {
             lines.push(clipped(
                 &format!("  {status}"),
@@ -2818,8 +3116,8 @@ impl Surface {
             } else {
                 &self.work
             };
-            history_rows = log.page(
-                self.detail_offset,
+            history_rows = log.anchored_page(
+                self.detail_anchor,
                 self.detail_capacity,
                 self.columns.saturating_sub(1),
                 self.diagnostics,
@@ -2827,11 +3125,77 @@ impl Surface {
             if history_rows.is_empty() && self.detail_capacity > 0 {
                 history_rows.push("  No work recorded yet.".into());
             }
-            for row in &history_rows {
-                write!(out, "\r\n")?;
-                render_activity_line(out, row, state, theme, self.colour)?;
-                physical_widths.push(row.width());
+        }
+        let signature = format!(
+            "{:?}",
+            (
+                self.columns,
+                self.height,
+                expanded,
+                self.diagnostics,
+                &history_rows,
+                keep.iter()
+                    .map(|index| &physical[*index])
+                    .collect::<Vec<_>>(),
+                cursor,
+                self.link,
+                &self.line
+            )
+        );
+        if self.last_panel_signature.as_ref() == Some(&signature) {
+            return Ok(());
+        }
+        let voice_row = voice_logical_row
+            .and_then(|row| keep.iter().position(|index| physical[*index].2 == row))
+            .map(|index| history_rows.len() + index);
+        let mut shown = history_rows.clone();
+        shown.extend(keep.iter().map(|index| physical[*index].0.clone()));
+        let voice_layout = voice_row.map(|row| {
+            let mut base = shown.clone();
+            base[row] = "<live recording meter>".into();
+            format!(
+                "{:?}",
+                (
+                    self.columns,
+                    self.height,
+                    &base,
+                    cursor,
+                    self.link,
+                    &self.line
+                )
+            )
+        });
+        if voice_row.is_some()
+            && voice_row == self.last_voice_row
+            && voice_layout == self.last_voice_layout
+            && self.panel_rows > 0
+        {
+            let row = voice_row.unwrap();
+            let old = self.panel_cursor_row as usize;
+            if row < old {
+                queue!(out, MoveUp((old - row) as u16))?;
+            } else if row > old {
+                queue!(out, crossterm::cursor::MoveDown((row - old) as u16))?;
             }
+            queue!(out, MoveToColumn(0), Clear(ClearType::CurrentLine))?;
+            render_activity_line(out, &shown[row], state, theme, self.colour)?;
+            if row < old {
+                queue!(out, crossterm::cursor::MoveDown((old - row) as u16))?;
+            } else if row > old {
+                queue!(out, MoveUp((row - old) as u16))?;
+            }
+            queue!(out, MoveToColumn(self.panel_cursor_column))?;
+            if let Some(width) = self.panel_line_widths.get_mut(row) {
+                *width = shown[row].width();
+            }
+            self.last_panel_signature = Some(signature);
+            return out.flush();
+        }
+        self.clear(out)?;
+        for row in &history_rows {
+            write!(out, "\r\n")?;
+            render_activity_line(out, row, state, theme, self.colour)?;
+            physical_widths.push(row.width());
         }
         for index in &keep {
             let (chunk, banded, _) = &physical[*index];
@@ -2839,10 +3203,14 @@ impl Surface {
             if logical == status_row {
                 write!(out, "\r\n{footer_left}")?;
                 if self.colour {
-                    let color = match self.link {
-                        Some(true) => Color::Green,
-                        Some(false) => Color::Red,
-                        None => Color::DarkGrey,
+                    let color = if self.executor_degraded {
+                        Color::Yellow
+                    } else {
+                        match self.link {
+                            Some(true) => Color::Green,
+                            Some(false) => Color::Red,
+                            None => Color::DarkGrey,
+                        }
                     };
                     queue!(out, SetForegroundColor(color))?;
                 }
@@ -2895,6 +3263,9 @@ impl Surface {
             self.panel_cursor_column = physical_widths.last().copied().unwrap_or(0) as u16;
         }
         self.panel_line_widths = physical_widths;
+        self.last_panel_signature = Some(signature);
+        self.last_voice_layout = voice_layout;
+        self.last_voice_row = voice_row;
         out.flush()
     }
 
@@ -3017,6 +3388,12 @@ impl Surface {
         self.panel_cursor_column = 0;
         self.panel_line_widths.clear();
 
+        self.last_panel_signature = None;
+        self.last_voice_layout = None;
+        self.last_voice_row = None;
+        if let Some((_, part)) = self.detail_anchor.as_mut() {
+            *part = usize::MAX;
+        }
         self.columns = new_columns;
         self.height = usize::from(height).max(5);
         Ok(())
@@ -3465,11 +3842,11 @@ mod editor_tests {
             ..Default::default()
         };
         let collapsed = activity_lines(&state, false, Some(Duration::from_secs(2)), 24).join("\n");
-        assert!(!collapsed.contains("• Read example.txt · 1.2s"));
+        assert!(!collapsed.contains("• Read example.txt · 1s"));
         assert!(!collapsed.contains("└ 2 lines"));
         assert!(!collapsed.contains("2: second line"));
         let expanded = activity_lines(&state, true, Some(Duration::from_secs(2)), 24).join("\n");
-        assert!(expanded.contains("• Read example.txt · 1.2s"));
+        assert!(expanded.contains("• Read example.txt · 1s"));
         assert!(expanded.contains("└ 2 lines"));
         assert!(expanded.contains("1: first line"));
         assert!(expanded.contains("2: second line"));
@@ -4173,8 +4550,8 @@ mod context_coverage_tests {
         assert!(visible.contains("source text bytes 300/900"));
         assert!(!visible.contains("see context details"));
         let diagnostic = work.page(0, 100, 2000, true).join("\n");
-        assert!(diagnostic.contains("\"history_older_omitted\":5"));
-        assert!(diagnostic.contains("\"reserved_output_tokens\":1024"));
+        assert!(diagnostic.contains("history older omitted: 5"));
+        assert!(diagnostic.contains("reserved output tokens: 1024"));
         assert!(!diagnostic.contains("synthetic-secret"));
     }
 
@@ -4191,7 +4568,7 @@ mod context_coverage_tests {
         work.activity("Context fits the model budget (context.budget) {\"model_context_tokens\":32768,\"estimated_input_tokens\":4567}");
         assert!(work.page(0, 100, 200, false).is_empty());
         let details = work.page(0, 100, 200, true).join("\n");
-        assert!(details.contains("\"model_context_tokens\":32768"));
+        assert!(details.contains("model context tokens: 32768"));
         assert!(!details.contains("history_total"));
     }
 }
@@ -4219,9 +4596,119 @@ mod compaction_activity_tests {
         let mut work = WorkLog::default();
         work.activity(&full);
         let diagnostics = work.page(0, 100, 2000, true).join("\n");
-        assert!(diagnostics.contains("\"history_summarized\":21"));
+        assert!(diagnostics.contains("history summarized: 21"));
         assert!(!activity_is_diagnostic(
             "Summarizing earlier conversation (history.compacting)"
         ));
+    }
+}
+
+#[cfg(test)]
+mod stable_work_view_tests {
+    use super::*;
+    #[test]
+    fn repeated_identical_work_frames_write_nothing_and_older_page_remains_anchored() {
+        let mut surface = Surface::new(80, 20, false);
+        let state = ChatState::default();
+        let editor = Editor::default();
+        for n in 0..50 {
+            surface.work(&format!("work-{n}"));
+        }
+        let mut out = vec![];
+        surface
+            .paint(&mut out, &state, true, None, Some(&editor), None)
+            .unwrap();
+        let first = out.len();
+        surface
+            .paint(&mut out, &state, true, None, Some(&editor), None)
+            .unwrap();
+        assert_eq!(out.len(), first);
+        surface.scroll_details(1);
+        let anchor = surface.detail_anchor;
+        let before = surface
+            .work
+            .anchored_page(anchor, surface.detail_capacity, 79, false);
+        surface.work("NEW-EVENT-MUST-NOT-SHIFT-OLDER-PAGE");
+        let after = surface
+            .work
+            .anchored_page(anchor, surface.detail_capacity, 79, false);
+        assert_eq!(before, after);
+        assert!(!after.join("\n").contains("NEW-EVENT"));
+        surface.resize(&mut out, 42, 16).unwrap();
+        surface
+            .paint(&mut out, &state, true, None, Some(&editor), None)
+            .unwrap();
+        assert_eq!(surface.detail_anchor.map(|a| a.0), anchor.map(|a| a.0));
+    }
+    #[test]
+    fn recording_meter_uses_only_real_levels_and_accessible_quiet_state() {
+        let quiet = recording_meter(
+            Duration::from_secs(61),
+            Some(crate::dal::local::voice::RecordingLevels {
+                peak: 0.0,
+                rms: 0.0,
+            }),
+            true,
+            true,
+        );
+        assert!(quiet.contains("1m 1s"));
+        assert!(quiet.contains("Quiet/silent"));
+        assert!(quiet.contains("[---]"));
+        let signal = recording_meter(
+            Duration::from_secs(3661),
+            Some(crate::dal::local::voice::RecordingLevels {
+                peak: 0.5,
+                rms: 0.25,
+            }),
+            false,
+            true,
+        );
+        assert!(signal.contains("1h 1m 1s"));
+        assert!(signal.contains('#'));
+        assert!(signal.contains("Esc cancels"));
+    }
+}
+
+#[cfg(test)]
+mod recording_row_update_tests {
+    use super::*;
+    #[test]
+    fn live_meter_patch_preserves_expanded_history_and_composer_cursor() {
+        let mut surface = Surface::new(100, 24, false);
+        surface.work("UNCHANGED-HISTORY-ANCHOR");
+        let state = ChatState::default();
+        let editor = Editor::default();
+        let mut out = vec![];
+        surface
+            .paint(
+                &mut out,
+                &state,
+                true,
+                None,
+                Some(&editor),
+                Some("Recording · Esc · 1s [---] Quiet/silent"),
+            )
+            .unwrap();
+        let start = out.len();
+        let cursor = (surface.panel_cursor_row, surface.panel_cursor_column);
+        surface
+            .paint(
+                &mut out,
+                &state,
+                true,
+                None,
+                Some(&editor),
+                Some("Recording · Esc · 1s [###] Input"),
+            )
+            .unwrap();
+        let update = String::from_utf8_lossy(&out[start..]);
+        assert!(update.contains("[###] Input"));
+        assert!(!update.contains("UNCHANGED-HISTORY-ANCHOR"));
+        assert!(!update.contains("Message Cortex"));
+        assert!(!update.contains("\x1b[J"));
+        assert_eq!(
+            (surface.panel_cursor_row, surface.panel_cursor_column),
+            cursor
+        );
     }
 }

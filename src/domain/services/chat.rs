@@ -266,6 +266,10 @@ pub trait ChatApi: Send + Sync {
     fn open_user_events(&self) -> Result<Box<dyn Read + Send>, ChatFailure> {
         Err(ChatFailure::SourceUnavailable)
     }
+    /// Bounded view-only retained metadata. Never an action/reconnect dispatcher.
+    fn retained_work(&self, _chat: &str, _output: &str) -> Result<Vec<StreamEvent>, ChatFailure> {
+        Err(ChatFailure::SourceUnavailable)
+    }
     fn reconnect(
         &self,
         chat: &str,

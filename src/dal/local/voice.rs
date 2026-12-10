@@ -70,7 +70,29 @@ impl CaptureProducer for CpalProducer {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub struct RecordingLevels {
+    pub peak: f32,
+    pub rms: f32,
+}
+fn pcm_levels(samples: &[f32]) -> Option<RecordingLevels> {
+    let mut peak = 0.0_f32;
+    let mut square = 0.0_f64;
+    let mut count = 0_u64;
+    for value in samples.iter().copied().filter(|value| value.is_finite()) {
+        let value = value.clamp(-1.0, 1.0);
+        peak = peak.max(value.abs());
+        square += f64::from(value) * f64::from(value);
+        count += 1;
+    }
+    (count > 0).then(|| RecordingLevels {
+        peak,
+        rms: (square / count as f64).sqrt() as f32,
+    })
+}
+
 pub struct Recorder {
+    last_levels: std::cell::Cell<Option<RecordingLevels>>,
     producer: Box<dyn CaptureProducer>,
     samples: Arc<Mutex<Vec<f32>>>,
     failed: Arc<AtomicBool>,
@@ -79,6 +101,22 @@ pub struct Recorder {
 }
 
 impl Recorder {
+    /// Inspect only the latest100ms of captured PCM without copying or logging it.
+    pub fn levels(&self) -> Option<RecordingLevels> {
+        if self.failed.load(Ordering::Relaxed) {
+            return None;
+        }
+        let samples = match self.samples.try_lock() {
+            Ok(samples) => samples,
+            Err(_) => return self.last_levels.get(),
+        };
+        let recent = (self.source_rate as usize).saturating_mul(self.channels) / 10;
+        let levels = pcm_levels(&samples[samples.len().saturating_sub(recent.max(1))..]);
+        if levels.is_some() {
+            self.last_levels.set(levels);
+        }
+        levels.or(self.last_levels.get())
+    }
     pub fn start() -> Result<Self, VoiceFailure> {
         let host = cpal::default_host();
         let device = host
@@ -151,6 +189,7 @@ impl Recorder {
             return Err(VoiceFailure::Microphone);
         }
         Ok(Self {
+            last_levels: std::cell::Cell::new(None),
             producer: Box::new(CpalProducer(Some(stream))),
             samples,
             failed,
@@ -602,6 +641,7 @@ mod tests {
         });
         *worker.lock().unwrap() = Some(callback);
         let recorder = Recorder {
+            last_levels: std::cell::Cell::new(None),
             producer: Box::new(ControlledProducer {
                 stop_requested: Arc::clone(&stop_requested),
                 stopped: Arc::clone(&callback_stopped),
@@ -913,5 +953,107 @@ mod tests {
         assert!(!path.join(BASE_NAME).exists());
         assert!(!path.join(format!("{SMALL_NAME}.test.part")).exists());
         fs::remove_dir(path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod recording_level_tests {
+    use super::*;
+    #[test]
+    fn measured_pcm_levels_distinguish_silence_signal_and_invalid_input() {
+        assert_eq!(pcm_levels(&[0.0; 20]).unwrap().rms, 0.0);
+        let levels = pcm_levels(&[-0.5, 0.5, f32::NAN]).unwrap();
+        assert_eq!(levels.peak, 0.5);
+        assert_eq!(levels.rms, 0.5);
+        assert!(pcm_levels(&[]).is_none());
+        assert!(pcm_levels(&[f32::NAN]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod private_cpal_acceptance {
+    use super::*;
+    struct Stopped;
+    impl CaptureProducer for Stopped {
+        fn stop(&mut self) -> Result<(), VoiceFailure> {
+            Ok(())
+        }
+    }
+    #[test]
+    fn meter_keeps_measured_level_during_lock_contention_and_decays_on_new_silence() {
+        let samples = Arc::new(Mutex::new(vec![0.5; 1600]));
+        let recorder = Recorder {
+            last_levels: std::cell::Cell::new(None),
+            producer: Box::new(Stopped),
+            samples: samples.clone(),
+            failed: Arc::new(AtomicBool::new(false)),
+            source_rate: 16000,
+            channels: 1,
+        };
+        let first = recorder.levels().unwrap();
+        assert_eq!(first.rms, 0.5);
+        let mut guard = samples.lock().unwrap();
+        assert!(recorder.levels() == Some(first));
+        guard.extend(vec![0.0; 1600]);
+        drop(guard);
+        assert_eq!(recorder.levels().unwrap().rms, 0.0);
+        drop(recorder);
+        assert!(samples.lock().unwrap().iter().all(|value| *value == 0.0));
+    }
+    #[test]
+    #[ignore = "requires explicitly isolated virtual CPAL source, synthetic playback and approved existing Whisper model"]
+    fn live_virtual_cpal_meter_stop_cancel_and_transcription() {
+        let ready = std::env::var("CORTEX_VOICE_QA_READY").unwrap();
+        let report = std::env::var("CORTEX_VOICE_QA_REPORT").unwrap();
+        let recorder = Recorder::start().expect("private CPAL source");
+        let observed = recorder.samples.clone();
+        fs::write(ready, b"ready").unwrap();
+        let start = Instant::now();
+        let mut quiet_before = false;
+        let mut signal = false;
+        let mut quiet_after = false;
+        let mut peak = 0.0_f32;
+        let mut rms = 0.0_f32;
+        while start.elapsed() < Duration::from_secs(7) {
+            if let Some(level) = recorder.levels() {
+                peak = peak.max(level.peak);
+                rms = rms.max(level.rms);
+                if !signal && level.rms < 0.003 {
+                    quiet_before = true;
+                }
+                if level.peak > 0.05 && level.rms > 0.01 {
+                    signal = true;
+                }
+                if signal && start.elapsed() > Duration::from_secs(4) && level.rms < 0.003 {
+                    quiet_after = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            quiet_before && signal && quiet_after,
+            "virtual PCM must show silence, signal and decay"
+        );
+        drop(recorder);
+        let count = observed.lock().unwrap().len();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(observed.lock().unwrap().len(), count);
+        assert!(observed.lock().unwrap().iter().all(|value| *value == 0.0));
+        let next = Recorder::start().unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let mut samples = next.stop().unwrap();
+        let second_count = samples.len();
+        let result = transcribe_with_model(
+            &samples,
+            Path::new(&std::env::var("CORTEX_VOICE_QA_MODEL").unwrap()),
+            &Arc::new(AtomicBool::new(false)),
+        );
+        let transcription = match result {
+            Ok(_) => "completed",
+            Err(VoiceFailure::NoSpeech) => "no speech",
+            Err(error) => panic!("transcription failed: {error}"),
+        };
+        clear_audio_samples(&mut samples);
+        fs::write(report,serde_json::to_vec_pretty(&serde_json::json!({"capture":"ordinary CPAL with isolated virtual source; synthetic tone only","quiet_before":quiet_before,"real_pcm_signal_detected":signal,"quiet_after":quiet_after,"peak":peak,"rms":rms,"cancel_stopped_capture_and_zeroized":true,"stop_produced_16khz_samples":second_count,"actual_whisper_submission":transcription,"raw_audio_logged":false,"native_mac_hardware_tested":false})).unwrap()).unwrap();
     }
 }
