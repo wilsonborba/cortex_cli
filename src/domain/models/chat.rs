@@ -112,6 +112,8 @@ pub struct ChatOutput {
 #[derive(Clone, Deserialize)]
 pub struct ChatRunMetadata {
     #[serde(default)]
+    pub error_number: Option<u16>,
+    #[serde(default)]
     pub provider_cost: Option<ChatProviderCost>,
     pub total_ms: u64,
     #[serde(default)]

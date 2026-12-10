@@ -1919,6 +1919,19 @@ fn render_history(page: &ChatPage, surface: &mut Surface, out: &mut impl Write) 
         {
             surface.begin_assistant_turn(out)?;
             surface.assistant_text(out, &format!("{}\n", clean(&output.text)))?;
+            if output.status == "failed" {
+                let error = output.run.as_ref().and_then(|run| run.error_number);
+                surface.error(
+                    out,
+                    &format!("Saved response failed: {}", ChatFailure::Rejected(error)),
+                )?;
+            } else if output.status == "cancelled" {
+                surface.text(
+                    out,
+                    "\nSaved response cancelled; displayed text is partial.\n",
+                )?;
+                surface.work("Saved response cancelled; displayed text is partial.");
+            }
         }
     }
     Ok(())
@@ -4262,6 +4275,14 @@ fn apply_chat_event(
     let applied = state.apply(event)?;
     if applied {
         surface.record_event(state, &event.name);
+        if event.name == "step"
+            && event.data["step"] == "context.reduced"
+            && let Some(activity) = state.activity.last()
+        {
+            surface
+                .context_notice(out, activity)
+                .map_err(|_| ChatFailure::Connection)?;
+        }
     }
     if applied
         && state.pending_action.is_none()
@@ -7097,6 +7118,41 @@ mod tests {
         assert!(text.find("Phone").unwrap() < text.find("phone text").unwrap());
         assert!(text.find("Web").unwrap() < text.find("web text").unwrap());
         assert!(text.find("Input").unwrap() < text.find("legacy text").unwrap());
+    }
+
+    #[test]
+    fn restored_failed_and_cancelled_answers_keep_their_incomplete_status() {
+        for (status, error, expected) in [
+            ("failed", Some(1076), "provider reached its output limit"),
+            ("cancelled", None, "Saved response cancelled"),
+        ] {
+            let page:ChatPage=serde_json::from_value(json!({"chat":{"session_id":"s","app_id":"cortex","title":"Partial","updated_at":"t"},"inputs":[{"input_id":"i","text":"Fixture question"}],"outputs":[{"output_id":"o","input_id":"i","status":status,"text":"Partial fixture answer","run":{"total_ms":1,"error_number":error}}]})).unwrap();
+            let mut out = Vec::new();
+            render_history(&page, &mut Surface::new(100, 24, false), &mut out).unwrap();
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.contains("Partial fixture answer"));
+            assert!(text.contains(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn context_reduction_is_visible_by_default_once_per_accepted_event() {
+        let event = StreamEvent {
+            id: Some(1),
+            name: "step".into(),
+            message: "Some earlier context did not fit".into(),
+            data: json!({"step":"context.reduced","params":{"history_total_known":true,"history_total":25,"history_fetched":4,"history_included":4,"history_summarized":21,"history_summary_available":21,"unexpected_text":"synthetic-secret-must-not-display"}}),
+        };
+        let mut state = ChatState::default();
+        let mut surface = Surface::new(120, 24, false);
+        let mut out = Vec::new();
+        assert!(apply_chat_event(&mut state, &event, None, &mut surface, &mut out).unwrap());
+        let text = String::from_utf8(out.clone()).unwrap();
+        assert!(text.contains("21 turns summarized (lossy)"));
+        assert!(!text.contains("synthetic-secret"));
+        let before = out.len();
+        assert!(!apply_chat_event(&mut state, &event, None, &mut surface, &mut out).unwrap());
+        assert_eq!(out.len(), before);
     }
 
     #[test]
@@ -11074,6 +11130,7 @@ mod tests {
                     status: "completed".into(),
                     text: "Synthetic historical answer".into(),
                     run: Some(crate::domain::models::chat::ChatRunMetadata {
+                        error_number: None,
                         provider_cost: None,
                         total_ms: 1240,
                         tokens: Some(crate::domain::models::chat::ChatRunTokens {
@@ -11403,10 +11460,14 @@ mod tests {
             }
         }
         let api = Arc::new(client);
+        let selected_chat = std::env::var("CORTEX_QA_CHAT").ok();
+        let history = selected_chat
+            .as_deref()
+            .map(|chat| api.history(chat).unwrap());
         interactive(
             api.clone(),
-            None,
-            None,
+            selected_chat,
+            history,
             None,
             &mut io::stdout().lock(),
             InteractiveRuntime {
