@@ -2036,7 +2036,11 @@ fn show_resume_choices(
         Ok(chats) => {
             *choices = chats.clone();
             surface.flush_for_menu(out)?;
-            match pick_resume_interactive(&chats, out)? {
+            let selected = pick_resume_interactive(&chats, out)?;
+            if let Ok((width, height)) = crossterm::terminal::size() {
+                surface.sync_size(out, width, height)?;
+            }
+            match selected {
                 Some(Some(id)) => {
                     choices.clear();
                     Ok(SlashAction::Resume(id))
@@ -6070,6 +6074,10 @@ fn interactive<G: ChatApi + 'static>(
         );
     }
     loop {
+        if let Ok((width, new_height)) = crossterm::terminal::size() {
+            dirty |= surface.sync_size(out, width, new_height)?;
+            height = new_height;
+        }
         while let Ok(deleted_id) = user_events_rx.try_recv() {
             if chat
                 .as_deref()
@@ -7136,8 +7144,9 @@ fn interactive<G: ChatApi + 'static>(
         dirty = true;
         match event::read()? {
             Event::Resize(w, h) => {
-                surface.resize(out, w, h)?;
-                height = h;
+                let (width, new_height) = crossterm::terminal::size().unwrap_or((w, h));
+                surface.sync_size(out, width, new_height)?;
+                height = new_height;
             }
             Event::Paste(text) if receiver.is_none() => {
                 surface.close_stats();

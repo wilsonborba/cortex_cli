@@ -145,14 +145,16 @@ jobs:
       - name: Cache pinned voice QA model
         uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/cortex-voice-qa-cache/cortex/voice/ggml-small-q5_1.bin
-          key: whisper-small-q5_1-ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb
+          path: |
+            ${{ runner.temp }}/cortex-voice-qa-cache/cortex/voice/ggml-small-q5_1.bin
+            ~/Library/Caches/Cortex/voice/ggml-small-q5_1.bin
+          key: ${{ runner.os }}-whisper-small-q5_1-ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb
           enableCrossOsArchive: true
 
       - name: Execute packaged speech worker on synthetic PCM
         run: >-
           python3 scripts/smoke-voice-worker.py --binary target/release/cortex
-          --cache-dir "$RUNNER_TEMP/cortex-voice-qa-cache" --download-model
+          --download-model
           --report "$RUNNER_TEMP/portable-voice-worker.json"
 
       - name: Upload production speech worker receipts

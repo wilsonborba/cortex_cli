@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import struct
 import subprocess
+import sys
 import time
 import urllib.request
 import wave
@@ -30,13 +31,20 @@ def digest(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', required=True, type=Path)
-    parser.add_argument('--cache-dir', required=True, type=Path)
+    parser.add_argument('--cache-dir', type=Path, help='Linux XDG cache root; macOS uses its existing native cache')
     parser.add_argument('--fixture', type=Path,
                         default=Path(__file__).resolve().parents[1] / 'tests/fixtures/voice/synthetic-routing.wav')
     parser.add_argument('--download-model', action='store_true')
     parser.add_argument('--report', required=True, type=Path)
     args = parser.parse_args()
-    model = args.cache_dir.resolve() / 'cortex/voice' / MODEL
+    cache_root = (args.cache_dir or Path(os.environ['RUNNER_TEMP']) / 'cortex-voice-qa-cache'
+                  if args.cache_dir or os.environ.get('RUNNER_TEMP') else Path.home() / '.cache').resolve()
+    if sys.platform == 'darwin':
+        if args.cache_dir is not None:
+            raise RuntimeError('macOS voice uses its native cache; omit the Linux cache override')
+        model = Path.home() / 'Library/Caches/Cortex/voice' / MODEL
+    else:
+        model = cache_root / 'cortex/voice' / MODEL
     model.parent.mkdir(parents=True, exist_ok=True)
     ready = model.is_file() and model.stat().st_size == MODEL_BYTES and digest(model) == DIGEST
     if not ready:
@@ -67,7 +75,9 @@ def main():
     values = struct.unpack('<' + str(len(raw) // 2) + 'h', raw)
     pcm = struct.pack('<' + str(len(values)) + 'f', *(value / 32768 for value in values))
     payload = b'CTXPCM01' + struct.pack('<Q', len(values)) + pcm
-    env = dict(os.environ, XDG_CACHE_HOME=str(args.cache_dir.resolve()))
+    env = dict(os.environ)
+    if sys.platform != 'darwin':
+        env['XDG_CACHE_HOME'] = str(cache_root)
     started = time.monotonic()
     result = subprocess.run([str(args.binary.resolve()), '__voice-worker', MODEL],
                             input=payload, capture_output=True, env=env, timeout=240)
