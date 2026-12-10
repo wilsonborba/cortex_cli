@@ -213,9 +213,48 @@ impl Gate {
         (!self.reported.swap(true, Ordering::AcqRel)).then_some(result)
     }
 }
+fn contains_credential_argument(argv: &[String]) -> bool {
+    argv.iter().any(|argument| {
+        let lower = argument.to_ascii_lowercase();
+        let flag = lower.split('=').next().unwrap_or("");
+        [
+            "--password",
+            "--passwd",
+            "--passphrase",
+            "--secret",
+            "--token",
+            "--api-key",
+            "--apikey",
+            "--api_key",
+            "--access-token",
+            "--access_token",
+            "--auth-token",
+            "--authorization",
+        ]
+        .contains(&flag)
+            || [
+                "aws_secret_access_key=",
+                "client_secret=",
+                "private_key=",
+                "secret_key=",
+            ]
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+            || reqwest::Url::parse(argument).is_ok_and(|url| url.password().is_some())
+    })
+}
+
 fn fallback(api: Option<&dyn ChatApi>, binding: &Binding, request: &Request) -> Option<Result> {
     // An exact operation containing known credential material cannot be redacted
     // and still truthfully called the same command. Keep it local/manual instead.
+    if contains_credential_argument(&request.command.argv)
+        || request
+            .history
+            .iter()
+            .any(|item| contains_credential_argument(&item.argv))
+    {
+        return None;
+    }
     let data = serde_json::to_string(request).ok()?;
     if crate::core::terminal_text::tool_display(&data) != data {
         return None;
@@ -240,4 +279,24 @@ fn fallback(api: Option<&dyn ChatApi>, binding: &Binding, request: &Request) -> 
         summary: assessment.summary(),
         assessment: Some(assessment),
     })
+}
+
+#[cfg(test)]
+mod fallback_privacy_tests {
+    use super::*;
+    #[test]
+    fn credential_flags_and_url_passwords_stay_local_without_changing_approved_argv() {
+        for argv in [
+            vec!["client", "--password", "synthetic-private-value"],
+            vec!["client", "--access-token=synthetic-private-value"],
+            vec!["client", "AWS_SECRET_ACCESS_KEY=synthetic-private-value"],
+            vec!["client", "https://synthetic:private@example.invalid/file"],
+        ] {
+            let exact = argv.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+            let before = exact.clone();
+            assert!(contains_credential_argument(&exact));
+            assert_eq!(exact, before);
+        }
+        assert!(!contains_credential_argument(&["pwd".into()]));
+    }
 }
