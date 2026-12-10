@@ -49,7 +49,7 @@ pub fn request(
         _ => None,
     };
     let shell = shell_family.map(|family| Shell {
-        family,
+        family: family.into(),
         executable: argv[0].clone(),
         script_flag: argv.get(1).cloned().unwrap_or_default(),
         script: argv.get(2).cloned().unwrap_or_default(),
@@ -57,7 +57,7 @@ pub fn request(
     let command = Command {
         argv,
         cwd: cwd.to_str()?.to_owned(),
-        execution_kind: if shell.is_some() { "shell" } else { "argv" },
+        execution_kind: if shell.is_some() { "shell" } else { "argv" }.into(),
         shell,
     };
     let mut history = history.iter().rev().take(12).cloned().collect::<Vec<_>>();
@@ -109,6 +109,7 @@ pub struct Gate {
     receiver: Mutex<mpsc::Receiver<Result>>,
     result: Mutex<Option<Result>>,
     pub reported: AtomicBool,
+    pub first_party_allowed: bool,
 }
 impl std::fmt::Debug for Gate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -124,6 +125,7 @@ impl Gate {
                 receiver: Mutex::new(receiver),
                 result: Mutex::new(None),
                 reported: AtomicBool::new(false),
+                first_party_allowed: false,
             }),
             sender,
         )
@@ -171,7 +173,7 @@ impl Gate {
                         })
                     }
                     LocalResult::Unavailable => Result::manual(
-                        "local models are unavailable; local-only policy sent no command data off this device",
+                        "local models are unavailable; local-only assessment policy made no fallback request",
                     ),
                     LocalResult::Busy => Result::manual(
                         "local assessment is busy or cooling down; no request was queued or sent elsewhere",
@@ -187,6 +189,7 @@ impl Gate {
             receiver: Mutex::new(rx),
             result: Mutex::new(None),
             reported: AtomicBool::new(false),
+            first_party_allowed: first_party,
         })
     }
     pub fn poll(&self) -> Option<Result> {
@@ -226,7 +229,11 @@ fn fallback(api: Option<&dyn ChatApi>, binding: &Binding, request: &Request) -> 
             request,
         )
         .ok()?;
-    if !assessment.valid_for(request, "first_party") {
+    if !assessment.valid_for(
+        request,
+        "first_party",
+        &crate::dal::local::command_safety::bundle_fingerprint(),
+    ) {
         return None;
     }
     Some(Result {

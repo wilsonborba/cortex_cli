@@ -17,6 +17,7 @@ pub mod services {
     pub mod auth;
     pub mod chat;
     pub mod command_safety;
+    pub mod command_safety_policy;
     pub mod directory_inspection;
     pub mod execution;
     pub mod remote_control;
