@@ -1275,8 +1275,10 @@ mod private_cpal_acceptance {
             Path::new(&std::env::var("CORTEX_VOICE_QA_BINARY").unwrap()),
         );
         let transcription = match result {
-            Ok(_) => "completed",
-            Err(VoiceFailure::NoSpeech) => "no speech",
+            Ok(text) => {
+                assert!(!text.trim().is_empty());
+                text
+            }
             Err(error) => panic!("transcription failed: {error}"),
         };
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1295,11 +1297,11 @@ mod private_cpal_acceptance {
         timer.join().unwrap();
         assert_eq!(cancelled, Err(VoiceFailure::Cancelled));
         assert!(
-            cancel_started.elapsed() < Duration::from_secs(8),
+            cancel_started.elapsed() < Duration::from_secs(2),
             "cancellation must finish promptly"
         );
         clear_audio_samples(&mut samples);
-        fs::write(report,serde_json::to_vec_pretty(&serde_json::json!({"capture":"ordinary CPAL with isolated virtual source; synthetic speech only","quiet_before":quiet_before,"real_pcm_signal_detected":signal,"quiet_after":quiet_after,"peak":peak,"rms":rms,"cancel_stopped_capture_and_zeroized":true,"stop_produced_16khz_samples":second_count,"actual_whisper_submission":transcription,"same_pcm_timed_cancellation":true,"owned_asr_process_reaped":true,"raw_audio_logged":false,"native_mac_hardware_tested":false})).unwrap()).unwrap();
+        fs::write(report,serde_json::to_vec_pretty(&serde_json::json!({"capture":"ordinary CPAL with isolated virtual source; synthetic speech only","quiet_before":quiet_before,"real_pcm_signal_detected":signal,"quiet_after":quiet_after,"peak":peak,"rms":rms,"cancel_stopped_capture_and_zeroized":true,"stop_produced_16khz_samples":second_count,"actual_whisper_submission":"completed_nonblank","transcribed_synthetic_text":transcription,"same_pcm_timed_cancellation":true,"cancel_total_ms_including_one_second_trigger":cancel_started.elapsed().as_millis(),"owned_asr_process_reaped":true,"raw_audio_logged":false,"native_mac_hardware_tested":false})).unwrap()).unwrap();
     }
 }
 
@@ -1361,13 +1363,10 @@ mod process_boundary_tests {
         ));
         fs::create_dir(&root).unwrap();
         let worker = root.join("worker");
-        let pid_path = root.join("pid");
+        let pid_path = root.join("worker.pid");
         fs::write(
             &worker,
-            format!(
-                "#!/bin/sh\nprintf '%s' \"$$\" > '{}'\nexec sleep 10\n",
-                pid_path.display()
-            ),
+            "#!/bin/sh\nprintf '%s' \"$$\" > \"$0.pid\"\nexec sleep 10\n",
         )
         .unwrap();
         fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1391,6 +1390,17 @@ mod process_boundary_tests {
             nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
             Err(nix::errno::Errno::ESRCH)
         );
+        cancel.store(false, Ordering::Relaxed);
+        for script in [
+            "#!/bin/sh\nexec 0<&-\nprintf '%s' '{\"schema_version\":1,\"status\":\"done\",\"text\":\"partial text must not be delivered\"}'\n",
+            "#!/bin/sh\nexec 1>&-\nexit 0\n",
+        ] {
+            fs::write(&worker, script).unwrap();
+            assert_eq!(
+                transcribe_in_process(&vec![0.1; 16000 * 5], model, &cancel, &worker),
+                Err(VoiceFailure::Transcription)
+            );
+        }
         fs::remove_dir_all(root).unwrap();
     }
 }

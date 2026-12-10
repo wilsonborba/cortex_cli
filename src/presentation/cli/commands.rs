@@ -259,6 +259,21 @@ mod execution_policy_tests {
     }
 
     #[test]
+    fn private_voice_worker_accepts_only_pinned_names_and_no_extra_arguments() {
+        assert!(matches!(
+            parsed(&["__voice-worker", "ggml-small-q5_1.bin"]),
+            Ok(Command::VoiceWorker(_))
+        ));
+        for args in [
+            vec!["__voice-worker"],
+            vec!["__voice-worker", "/tmp/arbitrary-model"],
+            vec!["__voice-worker", "ggml-small-q5_1.bin", "extra"],
+        ] {
+            assert!(parsed(&args).is_err());
+        }
+    }
+
+    #[test]
     fn execution_authority_is_an_explicit_exclusive_launch_choice() {
         for (args, expected) in [
             (vec![], ExecutionMode::Supervised),
