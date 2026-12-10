@@ -9940,6 +9940,7 @@ mod tests {
         struct RecoveryApi {
             cancelled: Arc<AtomicBool>,
             cursors: std::sync::Mutex<Vec<u64>>,
+            reconnected: mpsc::Sender<()>,
         }
         const REMOTE: &str = "40000000-0000-4000-8000-000000000004";
         const PARENT_CHAT: &str = "10000000-0000-4000-8000-000000000001";
@@ -9978,6 +9979,9 @@ mod tests {
                 after: u64,
             ) -> Result<Box<dyn Read + Send>, ChatFailure> {
                 self.cursors.lock().unwrap().push(after);
+                if after == 1 {
+                    let _ = self.reconnected.send(());
+                }
                 let frames = if after == 0 {
                     let payload = json!({
                         "seq":1,
@@ -10038,9 +10042,11 @@ mod tests {
             }
         }
 
+        let (reconnected_tx, reconnected_rx) = mpsc::channel();
         let api = Arc::new(RecoveryApi {
             cancelled: Arc::new(AtomicBool::new(false)),
             cursors: std::sync::Mutex::new(Vec::new()),
+            reconnected: reconnected_tx,
         });
         let mut tracker = begin_bound_child_tracker(
             api.clone(),
@@ -10055,6 +10061,12 @@ mod tests {
             Ok(BoundChildMessage::Lifecycle(StreamEvent { ref name, .. })) if name == "queued"
         ));
 
+        // Observe the EOF reconnect before cancelling. Cancellation is also allowed to
+        // finish from the detail endpoint, so cancelling at the first queued event
+        // races that legitimate terminal path instead of testing reconnect recovery.
+        reconnected_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("child lifecycle must reconnect from its accepted cursor");
         // The parent cancellation is requested while child lifecycle is still nonterminal.
         api.cancel(PARENT_CHAT, PARENT_OUTPUT).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
