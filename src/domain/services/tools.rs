@@ -699,6 +699,10 @@ pub fn execute_readonly(request: &ToolRequest) -> Result<Option<String>, ToolErr
 }
 
 fn execute_readonly_at(request: &ToolRequest, root: &Path) -> Result<Option<String>, ToolError> {
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|_| ToolError::InvalidWorkspace)?;
+    let root = canonical_root.as_path();
     let result = match request.name {
         ToolName::ViewFile => {
             let args: ViewFileArgs = serde_json::from_value(request.arguments.clone())
@@ -760,6 +764,10 @@ fn resolve_command_cwd(root: &Path, raw: &str) -> Result<PathBuf, ToolError> {
 }
 
 fn resolve(root: &Path, path: &str) -> Result<PathBuf, ToolError> {
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|_| ToolError::InvalidWorkspace)?;
+    let root = canonical_root.as_path();
     let relative = Path::new(path);
     if relative
         .components()
@@ -1177,6 +1185,69 @@ mod tests {
             assert_eq!(result.lines().count(), 1);
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_root_alias_preserves_real_containment_for_reads_edits_and_grep() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!(
+            "cortex-root-alias-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let real = base.join("real");
+        let alias = base.join("alias");
+        fs::create_dir_all(&real).unwrap();
+        symlink(&real, &alias).unwrap();
+        fs::write(real.join("file.txt"), "before\n").unwrap();
+        fs::write(base.join("outside.txt"), "outside\n").unwrap();
+        symlink(base.join("outside.txt"), real.join("escape.txt")).unwrap();
+        let make = |name: &str, path: serde_json::Value| {
+            ToolRequest::from_event(&json!({"call_id":"30000000-0000-4000-8000-000000000003","name":name,"arguments":path})).unwrap()
+        };
+        for path in [
+            "file.txt".to_owned(),
+            alias.join("file.txt").to_string_lossy().into_owned(),
+        ] {
+            let read = make("view_file", json!({"path":path}));
+            assert!(
+                execute_readonly_at(&read, &alias)
+                    .unwrap()
+                    .unwrap()
+                    .contains("before")
+            );
+        }
+        let grep = make(
+            "grep_search",
+            json!({"query":"before","paths":["file.txt"]}),
+        );
+        assert!(
+            execute_readonly_at(&grep, &alias)
+                .unwrap()
+                .unwrap()
+                .contains("before")
+        );
+        let edit = make(
+            "replace_file_content",
+            json!({"path":"file.txt","find":"before","replace":"after"}),
+        );
+        let preimage = prepare_action_at(&edit, &alias).unwrap();
+        execute_approved_action_at(&edit, &preimage, &AtomicBool::new(false), &alias).unwrap();
+        assert_eq!(
+            fs::read_to_string(real.join("file.txt")).unwrap(),
+            "after\n"
+        );
+        for path in ["escape.txt", "../outside.txt"] {
+            assert_eq!(
+                execute_readonly_at(&make("view_file", json!({"path":path})), &alias),
+                Err(ToolError::InvalidPath)
+            );
+        }
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
