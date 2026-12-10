@@ -1,3 +1,8 @@
+## 0.9.7
+
+- Restore saved chat effort, memory, thinking and web overrides when reopening or switching conversations. Apply account defaults only to inherited fields, and preserve an explicit startup web flag. If defaults cannot be loaded during a conversation switch, retain the current conversation instead of carrying its settings into another one.
+- Show exact included/available history and source counts when context is reduced. Retain declared scalar coverage details in /logs, including history outside the fetched cache, while excluding unexpected text fields. This reports omission; it does not claim history compaction.
+
 ## 0.9.6
 
 - Select OpenRouter models in normal Cortex conversations with `/model openrouter` and `/model openrouter:<provider/model>`, or `--provider openrouter --model <provider/model>`. Reuse authenticated sessions, history, supported attachments and supervised tools; read the separate provider key from the OS keyring only for selected external requests.
