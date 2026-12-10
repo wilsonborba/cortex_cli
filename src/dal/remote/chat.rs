@@ -154,7 +154,9 @@ impl CortexClient {
         if status == 404 && number.is_none() {
             return Err(ChatFailure::ChatDeleted);
         }
-        Err(ChatFailure::Rejected(number))
+        Err(number.map_or(ChatFailure::HttpStatus(status), |number| {
+            ChatFailure::Rejected(Some(number))
+        }))
     }
 
     fn json(response: Response) -> Result<Value, ChatFailure> {
@@ -1212,6 +1214,97 @@ impl ChatApi for CortexClient {
         Ok(Box::new(response))
     }
 
+    fn retained_work(
+        &self,
+        chat: &str,
+        output: &str,
+    ) -> Result<Vec<crate::domain::models::chat::StreamEvent>, ChatFailure> {
+        if !valid_id(chat) || !valid_id(output) {
+            return Err(ChatFailure::InvalidInput);
+        }
+        let response = self
+            .authenticated(
+                self.client
+                    .get(format!(
+                        "{}/chats/{chat}/outputs/{output}/events?after=0",
+                        self.base
+                    ))
+                    .header("x-cortex-tools", "mapped-v2")
+                    .header("Accept", "text/event-stream")
+                    .timeout(Duration::from_secs(4)),
+                false,
+            )
+            .send()
+            .map_err(|_| ChatFailure::Connection)?;
+        let mut response = Self::checked(response)?;
+        let mut decoder = crate::dal::remote::sse::SseDecoder::default();
+        let mut bytes = 0;
+        let mut buffer = [0; 8192];
+        let mut events = vec![];
+        let mut high_water = None;
+        loop {
+            let count = response
+                .read(&mut buffer)
+                .map_err(|_| ChatFailure::Connection)?;
+            if count == 0 {
+                if events.is_empty() {
+                    return Err(ChatFailure::IncompleteStream);
+                }
+                break;
+            }
+            bytes += count;
+            if bytes > 512 * 1024 {
+                break;
+            }
+            for event in decoder.feed(&buffer[..count])? {
+                if event.name == "replay_boundary" {
+                    if high_water.is_some()
+                        || event.data["protocol_version"] != 1
+                        || event.data["session_id"] != chat
+                        || event.data["output_id"] != output
+                    {
+                        return Err(ChatFailure::InvalidResponse);
+                    }
+                    high_water = event.data["replay_through"].as_u64();
+                    if high_water == Some(0) {
+                        return Ok(events);
+                    }
+                    continue;
+                }
+                let at_boundary = event.id.zip(high_water).is_some_and(|(id, end)| id >= end);
+                let terminal = matches!(event.name.as_str(), "done" | "error");
+                if matches!(
+                    event.name.as_str(),
+                    "stage"
+                        | "step"
+                        | "tool_call"
+                        | "tool_result_accepted"
+                        | "tool_context_accepted"
+                        | "done"
+                        | "error"
+                ) {
+                    if events.len() >= 256 {
+                        break;
+                    }
+                    events.push(event);
+                }
+                if at_boundary || terminal {
+                    return Ok(events);
+                }
+            }
+            if events.len() >= 256 {
+                break;
+            }
+        }
+        events.push(crate::domain::models::chat::StreamEvent {
+            id: None,
+            name: "work_history_limited".into(),
+            message: "Retained work preview is incomplete.".into(),
+            data: json!({}),
+        });
+        Ok(events)
+    }
+
     fn reconnect(
         &self,
         chat: &str,
@@ -1643,6 +1736,31 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(err, ChatFailure::ChatDeleted);
+        let _ = worker.join().unwrap();
+    }
+
+    #[test]
+    fn retained_work_is_get_only_metadata_and_excludes_thinking_or_answer_tokens() {
+        let body = format!(
+            "event: thinking\ndata: {{\"message\":\"fixture\",\"data\":{{\"text\":\"PRIVATE\"}}}}\n\nevent: tool_call\ndata: {{\"message\":\"fixture\",\"data\":{{\"call_id\":\"30000000-0000-4000-8000-000000000003\",\"name\":\"run_command\",\"arguments\":{{\"cwd\":\".\",\"argv\":[\"touch\",\"NOT_EXECUTED_BY_REPLAY\"]}}}}}}\n\nevent: done\ndata: {{\"message\":\"fixture\",\"data\":{{\"session_id\":\"{CHAT}\",\"output_id\":\"{OUTPUT}\",\"total_ms\":1}}}}\n\n"
+        );
+        let (client, worker) = server(200, "text/event-stream", body);
+        let events = client.retained_work(CHAT, OUTPUT).unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(
+            events
+                .iter()
+                .all(|event| event.name != "thinking" && event.name != "token")
+        );
+        let request = worker.join().unwrap();
+        assert!(request.starts_with(&format!(
+            "GET /apps/cortex/v1/chats/{CHAT}/outputs/{OUTPUT}/events?after=0 "
+        )));
+        let (client, worker) = server(502, "text/html", "<html>private diagnostic</html>".into());
+        assert!(matches!(
+            client.heartbeat_session(CHAT),
+            Err(ChatFailure::HttpStatus(502))
+        ));
         let _ = worker.join().unwrap();
     }
 
