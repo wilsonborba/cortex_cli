@@ -1574,31 +1574,29 @@ fn resume_menu(chats: &[crate::domain::models::chat::ChatSummary]) -> String {
     lines.join("\n")
 }
 
-fn draw_resume_menu(
-    out: &mut impl Write,
+fn resume_menu_lines(
     list: &[&crate::domain::models::chat::ChatSummary],
     selected: usize,
-    drawn_lines: &mut usize,
-) -> io::Result<()> {
-    if *drawn_lines > 0 {
-        crossterm::queue!(
-            out,
-            crossterm::cursor::MoveUp(*drawn_lines as u16),
-            crossterm::cursor::MoveToColumn(0),
-            crossterm::terminal::Clear(crossterm::terminal::ClearType::FromCursorDown)
-        )?;
-    }
-    let mut count = 0usize;
-    write!(
-        out,
-        "\rSaved conversations ({} shown) - Up/Down, Enter select, Esc cancel:\r\n",
-        list.len()
-    )?;
-    count += 1;
-    let mark0 = if selected == 0 { ">" } else { " " };
-    write!(out, "\r  {mark0} [0] New conversation (start fresh)\r\n")?;
-    count += 1;
-    for (idx, chat) in list.iter().enumerate() {
+    query: &str,
+    width: u16,
+    height: u16,
+) -> Vec<String> {
+    let rows = usize::from(height.saturating_sub(4)).max(1);
+    let start = selected
+        .saturating_sub(rows)
+        .min(list.len().saturating_sub(rows));
+    let mut lines = vec![
+        format!(
+            "Saved conversations ({}) · ↑↓ Enter · Esc cancel",
+            list.len()
+        ),
+        format!("Search / number: {}", clean(query)),
+        format!(
+            "  {} [0] New conversation",
+            if selected == 0 { ">" } else { " " }
+        ),
+    ];
+    for (idx, chat) in list.iter().enumerate().skip(start).take(rows) {
         let row = idx + 1;
         let mark = if selected == row { ">" } else { " " };
         let title = clean(&chat.title)
@@ -1607,16 +1605,153 @@ fn draw_resume_menu(
             .join(" ");
         let title = if title.is_empty() { "Untitled" } else { &title };
         let date = clean(&chat.updated_at).replace('T', " ");
-        write!(
-            out,
-            "\r  {mark} [{row}] {title}  ({})\r\n",
+        lines.push(format!(
+            "  {mark} [{row}] {title}  ({})",
             date.trim_end_matches('Z')
+        ));
+    }
+    // Leave the terminal's final cell empty to avoid automatic line wrapping.
+    lines
+        .into_iter()
+        .map(|line| clipped(&line, usize::from(width.saturating_sub(1))))
+        .collect()
+}
+
+fn draw_resume_menu(
+    out: &mut impl Write,
+    list: &[&crate::domain::models::chat::ChatSummary],
+    picker: &ResumePicker,
+    drawn_lines: &mut usize,
+) -> io::Result<()> {
+    let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
+    if *drawn_lines > 0 {
+        crossterm::queue!(
+            out,
+            crossterm::cursor::MoveUp(
+                (*drawn_lines).min(usize::from(height.saturating_sub(1))) as u16
+            ),
+            crossterm::cursor::MoveToColumn(0),
+            crossterm::terminal::Clear(crossterm::terminal::ClearType::FromCursorDown)
         )?;
-        count += 1;
+    }
+    let lines = resume_menu_lines(list, picker.selected, &picker.query, width, height);
+    for line in &lines {
+        write!(out, "\r{line}\r\n")?;
     }
     out.flush()?;
-    *drawn_lines = count;
+    *drawn_lines = lines.len();
     Ok(())
+}
+
+#[derive(Default)]
+struct ResumePicker {
+    query: String,
+    selected: usize,
+    navigated: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ResumeSelection {
+    Cancelled,
+    New,
+    Chat(String),
+}
+
+impl ResumePicker {
+    fn key(
+        &mut self,
+        chats: &[crate::domain::models::chat::ChatSummary],
+        key: crossterm::event::KeyEvent,
+    ) -> Option<ResumeSelection> {
+        if key.kind == KeyEventKind::Release {
+            return None;
+        }
+        let list = resume_matches(chats, &self.query);
+        let total = list.len() + 1;
+        match key.code {
+            KeyCode::Up => {
+                self.selected = self.selected.checked_sub(1).unwrap_or(total - 1);
+                self.navigated = true;
+            }
+            KeyCode::Down => {
+                self.selected = (self.selected + 1) % total;
+                self.navigated = true;
+            }
+            KeyCode::Enter => {
+                // Invalid searches cannot implicitly choose New. Arrow selection is explicit.
+                if !self.navigated
+                    && self.selected == 0
+                    && !self.query.is_empty()
+                    && self.query != "0"
+                {
+                    return None;
+                }
+                return Some(if self.selected == 0 {
+                    ResumeSelection::New
+                } else {
+                    ResumeSelection::Chat(list.get(self.selected - 1)?.session_id.clone())
+                });
+            }
+            KeyCode::Esc => return Some(ResumeSelection::Cancelled),
+            KeyCode::Backspace => {
+                self.query.pop();
+                self.selected = resume_query_selection(chats, &self.query);
+                self.navigated = false;
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && !c.is_control() =>
+            {
+                if self.query.len() < 256 {
+                    self.query.push(c);
+                    self.selected = resume_query_selection(chats, &self.query);
+                    self.navigated = false;
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+fn resume_matches<'a>(
+    chats: &'a [crate::domain::models::chat::ChatSummary],
+    query: &str,
+) -> Vec<&'a crate::domain::models::chat::ChatSummary> {
+    let query = query.trim().to_lowercase();
+    let numeric = query.bytes().all(|byte| byte.is_ascii_digit());
+    chats
+        .iter()
+        .filter(|chat| {
+            numeric
+                || chat.title.to_lowercase().contains(&query)
+                || chat.session_id.to_lowercase().contains(&query)
+        })
+        .take(12)
+        .collect()
+}
+
+fn resume_number(query: &str, count: usize) -> Option<usize> {
+    query
+        .parse::<usize>()
+        .ok()
+        .filter(|number| *number <= count)
+}
+
+fn resume_query_selection(
+    chats: &[crate::domain::models::chat::ChatSummary],
+    query: &str,
+) -> usize {
+    let list = resume_matches(chats, query);
+    if query.is_empty() {
+        0
+    } else if query.bytes().all(|byte| byte.is_ascii_digit()) {
+        resume_number(query, list.len()).unwrap_or(0)
+    } else {
+        usize::from(!list.is_empty())
+    }
 }
 
 fn pick_resume_interactive(
@@ -1645,47 +1780,22 @@ fn pick_resume_interactive(
             .map_err(io::Error::other);
     }
 
-    let mut selected = 0usize;
-    let total = list.len() + 1;
+    let mut picker = ResumePicker::default();
     let mut drawn = 0usize;
     writeln!(out)?;
-    draw_resume_menu(out, &list, selected, &mut drawn)?;
     loop {
+        let list = resume_matches(chats, &picker.query);
+        draw_resume_menu(out, &list, &picker, &mut drawn)?;
         let Event::Key(key) = crossterm::event::read()? else {
             continue;
         };
-        if key.kind == KeyEventKind::Release {
-            continue;
-        }
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                selected = selected.checked_sub(1).unwrap_or(total - 1);
-                draw_resume_menu(out, &list, selected, &mut drawn)?;
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                selected = (selected + 1) % total;
-                draw_resume_menu(out, &list, selected, &mut drawn)?;
-            }
-            KeyCode::Enter => {
-                writeln!(out)?;
-                return if selected == 0 {
-                    Ok(Some(None))
-                } else {
-                    Ok(Some(Some(list[selected - 1].session_id.clone())))
-                };
-            }
-            KeyCode::Esc | KeyCode::Char('q') => {
-                writeln!(out, "\r\nResume canceled.\r")?;
-                return Ok(None);
-            }
-            KeyCode::Char(c) if c.is_ascii_digit() => {
-                let n = c.to_digit(10).unwrap_or(0) as usize;
-                if n < total {
-                    selected = n;
-                    draw_resume_menu(out, &list, selected, &mut drawn)?;
-                }
-            }
-            _ => {}
+        if let Some(selection) = picker.key(chats, key) {
+            writeln!(out)?;
+            return Ok(match selection {
+                ResumeSelection::Cancelled => None,
+                ResumeSelection::New => Some(None),
+                ResumeSelection::Chat(id) => Some(Some(id)),
+            });
         }
     }
 }
@@ -7102,6 +7212,104 @@ mod tests {
         surface.stats(&mut out, &lines).unwrap();
         let _ = crossterm::event::read().unwrap();
         drop(guard);
+    }
+
+    #[test]
+    fn resume_picker_accepts_two_digit_selection_and_searches_beyond_first_page() {
+        let chats = (1..=30)
+            .map(|index| ChatSummary {
+                session_id: format!("10000000-0000-4000-8000-{index:012}"),
+                app_id: "cortex".into(),
+                chat_origin: "cli".into(),
+                title: format!("Project {index}"),
+                updated_at: "2026-12-10T00:00:00Z".into(),
+                model_id: None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(resume_query_selection(&chats, "1"), 1);
+        assert_eq!(resume_query_selection(&chats, "12"), 12);
+        assert_eq!(resume_number("13", 12), None);
+        assert_eq!(resume_number("0", 12), Some(0));
+        let found = resume_matches(&chats, "PROJECT 30");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].session_id, chats[29].session_id);
+        assert_eq!(resume_query_selection(&chats, "PROJECT 30"), 1);
+        assert!(resume_matches(&chats, "unmatched").is_empty());
+        assert_eq!(resume_query_selection(&chats, ""), 0);
+    }
+
+    #[test]
+    fn resume_picker_enter_follows_the_highlight_after_typing_and_arrow_navigation() {
+        let chats = (1..=12)
+            .map(|index| ChatSummary {
+                session_id: format!("10000000-0000-4000-8000-{index:012}"),
+                app_id: "cortex".into(),
+                chat_origin: "cli".into(),
+                title: format!("Project {index}"),
+                updated_at: "2026-12-10T00:00:00Z".into(),
+                model_id: None,
+            })
+            .collect::<Vec<_>>();
+        let key = |code| crossterm::event::KeyEvent::new(code, KeyModifiers::NONE);
+        let mut picker = ResumePicker::default();
+        for code in [KeyCode::Char('1'), KeyCode::Char('0'), KeyCode::Down] {
+            assert_eq!(picker.key(&chats, key(code)), None);
+        }
+        assert_eq!(picker.selected, 11);
+        assert_eq!(
+            picker.key(&chats, key(KeyCode::Enter)),
+            Some(ResumeSelection::Chat(chats[10].session_id.clone()))
+        );
+        let mut picker = ResumePicker::default();
+        for c in "12".chars() {
+            picker.key(&chats, key(KeyCode::Char(c)));
+        }
+        assert_eq!(
+            picker.key(&chats, key(KeyCode::Enter)),
+            Some(ResumeSelection::Chat(chats[11].session_id.clone()))
+        );
+        let mut picker = ResumePicker::default();
+        for c in "missing".chars() {
+            picker.key(&chats, key(KeyCode::Char(c)));
+        }
+        assert_eq!(picker.key(&chats, key(KeyCode::Enter)), None);
+        picker.key(&chats, key(KeyCode::Down));
+        assert_eq!(
+            picker.key(&chats, key(KeyCode::Enter)),
+            Some(ResumeSelection::New)
+        );
+    }
+
+    #[test]
+    fn resume_picker_fits_narrow_terminal_and_scrolls_selected_row_into_view() {
+        use unicode_width::UnicodeWidthStr;
+        let chats = (1..=12)
+            .map(|index| ChatSummary {
+                session_id: format!("10000000-0000-4000-8000-{index:012}"),
+                app_id: "cortex".into(),
+                chat_origin: "cli".into(),
+                title:
+                    "Long title with Unicode 日本語 and a lot of extra text that wraps on phones"
+                        .into(),
+                updated_at: "2026-12-10T00:00:00Z".into(),
+                model_id: None,
+            })
+            .collect::<Vec<_>>();
+        let list = chats.iter().collect::<Vec<_>>();
+        for selected in 0..=12 {
+            let lines = resume_menu_lines(&list, selected, "long title", 32, 10);
+            assert!(lines.len() <= 9);
+            assert!(
+                lines
+                    .iter()
+                    .all(|line| UnicodeWidthStr::width(line.as_str()) < 32)
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains(&format!("> [{selected}]")))
+            );
+        }
     }
 
     #[test]
