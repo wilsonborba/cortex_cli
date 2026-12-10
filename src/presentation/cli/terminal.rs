@@ -3532,6 +3532,22 @@ impl Surface {
         }
         Ok(())
     }
+    /// A modal can consume Resize events before the main loop sees them.
+    /// Reconcile actual terminal geometry without redrawing unchanged frames.
+    pub fn sync_size(
+        &mut self,
+        out: &mut impl Write,
+        columns: u16,
+        height: u16,
+    ) -> io::Result<bool> {
+        if self.columns == usize::from(columns).max(8) && self.height == usize::from(height).max(5)
+        {
+            return Ok(false);
+        }
+        self.resize(out, columns, height)?;
+        Ok(true)
+    }
+
     pub fn resize(&mut self, out: &mut impl Write, columns: u16, height: u16) -> io::Result<()> {
         let new_columns = usize::from(columns).max(8);
         if !self.panel_line_widths.is_empty() {
@@ -4682,6 +4698,29 @@ mod editor_tests {
         let expanded = activity_lines(&state, true, None, 24).join("\n");
         assert!(!expanded.contains("provider.reasoning"));
         assert!(expanded.contains("Notice 1201 · Context was shortened"));
+    }
+
+    #[test]
+    fn modal_return_reconciles_consumed_resize_once_without_wide_composer_rows() {
+        let mut surface = Surface::new(92, 35, false);
+        let mut out = Vec::new();
+        assert!(surface.sync_size(&mut out, 40, 16).unwrap());
+        assert_eq!((surface.columns, surface.height), (40, 16));
+        let marker = out.len();
+        assert!(!surface.sync_size(&mut out, 40, 16).unwrap());
+        assert_eq!(out.len(), marker, "unchanged size must not clear/repaint");
+        let editor = Editor::default();
+        surface
+            .paint(
+                &mut out,
+                &ChatState::default(),
+                false,
+                None,
+                Some(&editor),
+                None,
+            )
+            .unwrap();
+        assert!(surface.panel_line_widths.iter().all(|width| *width <= 40));
     }
 
     #[test]
