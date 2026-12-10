@@ -7,6 +7,7 @@ use std::fmt;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChatFailure {
     Connection,
+    HttpStatus(u16),
     Unauthorized,
     InvalidResponse,
     IncompleteStream,
@@ -30,6 +31,7 @@ impl fmt::Display for ChatFailure {
             Self::ProviderKeyUnavailable => f.write_str("OpenRouter key could not be read. Unlock the OS keyring, or configure a key with cortex provider set openrouter."),
             Self::ExecutionOutcomeUncertain => f.write_str("A previous or unconfirmed executor may own this operation. This CLI will not run it again or report that it did not run. Waiting for its result; Ctrl+C can stop the output."),
             Self::AgentProtocolUnavailable => f.write_str("This Cortex backend does not support the required agent protocol. No local tools will run; update the backend before retrying."),
+            Self::HttpStatus(status) => write!(f,"Cortex returned HTTP {status}. The service may be restarting; existing actions will not be repeated."),
             Self::Connection => f.write_str("Cannot contact Cortex. Check your connection."),
             Self::Unauthorized => {
                 f.write_str("Asodya refused this request. Sign in or check your account access.")
@@ -112,12 +114,21 @@ pub struct ChatOutput {
 #[derive(Clone, Deserialize)]
 pub struct ChatRunMetadata {
     #[serde(default)]
+    pub stages: Vec<ChatRunStage>,
+    #[serde(default)]
     pub error_number: Option<u16>,
     #[serde(default)]
     pub provider_cost: Option<ChatProviderCost>,
     pub total_ms: u64,
     #[serde(default)]
     pub tokens: Option<ChatRunTokens>,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct ChatRunStage {
+    pub name: String,
+    pub status: String,
+    pub time_ms: u64,
 }
 
 #[derive(Clone, Deserialize)]

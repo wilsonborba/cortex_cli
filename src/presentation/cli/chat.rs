@@ -682,6 +682,8 @@ struct LocalActionSession {
     next_heartbeat: Instant,
     heartbeat_job: Option<SessionHeartbeat>,
     heartbeat_failed: bool,
+    heartbeat_reported_failed: bool,
+    heartbeat_error: Option<ChatFailure>,
 }
 
 #[derive(Default)]
@@ -702,6 +704,8 @@ impl LocalActionSession {
             next_heartbeat: Instant::now(),
             heartbeat_job: None,
             heartbeat_failed: false,
+            heartbeat_reported_failed: false,
+            heartbeat_error: None,
         }
     }
     fn ensure(&mut self) -> Result<&str, ChatFailure> {
@@ -716,11 +720,18 @@ impl LocalActionSession {
         }
         self.heartbeat()?;
         if self.heartbeat_failed {
-            return Err(ChatFailure::Connection);
+            return Err(self.heartbeat_error.unwrap_or(ChatFailure::Connection));
         }
         self.session_id
             .as_deref()
             .ok_or(ChatFailure::InvalidResponse)
+    }
+    fn take_connection_change(&mut self) -> Option<bool> {
+        if self.heartbeat_failed == self.heartbeat_reported_failed {
+            return None;
+        }
+        self.heartbeat_reported_failed = self.heartbeat_failed;
+        Some(!self.heartbeat_failed)
     }
     fn heartbeat(&mut self) -> Result<(), ChatFailure> {
         if let Some((receiver, _)) = self.heartbeat_job.as_ref() {
@@ -734,6 +745,7 @@ impl LocalActionSession {
                     let _ = worker.join();
                 }
                 self.heartbeat_failed = result.is_err();
+                self.heartbeat_error = result.err();
                 self.next_heartbeat = Instant::now() + Duration::from_secs(15);
                 return result;
             }
@@ -756,6 +768,24 @@ impl LocalActionSession {
         }
         Ok(())
     }
+}
+
+fn refresh_local_execution_indicator(
+    session: &mut LocalActionSession,
+    surface: &mut Surface,
+) -> bool {
+    surface.set_executor_degraded(session.heartbeat_failed);
+    let Some(connected) = session.take_connection_change() else {
+        return false;
+    };
+    if connected {
+        surface.diagnostic("Local execution connection restored.");
+    } else if let Some(error) = session.heartbeat_error {
+        surface.diagnostic(&format!(
+            "Local execution connection interrupted: {error}. Existing actions are not repeated."
+        ));
+    }
+    true
 }
 
 impl Drop for LocalActionSession {
@@ -1505,7 +1535,6 @@ fn resume_target(
     if let Ok(index) = selector.parse::<usize>() {
         return index
             .checked_sub(1)
-            .filter(|index| *index < 12)
             .and_then(|index| choices.get(index))
             .map(|c| c.session_id.clone())
             .ok_or("Choose a number from the displayed list.");
@@ -1669,6 +1698,25 @@ impl ResumePicker {
         let list = resume_matches(chats, &self.query);
         let total = list.len() + 1;
         match key.code {
+            KeyCode::Home => {
+                self.selected = 0;
+                self.navigated = true;
+            }
+            KeyCode::End => {
+                self.selected = total.saturating_sub(1);
+                self.navigated = true;
+            }
+            KeyCode::PageUp => {
+                self.selected = self.selected.saturating_sub(10);
+                self.navigated = true;
+            }
+            KeyCode::PageDown => {
+                self.selected = self
+                    .selected
+                    .saturating_add(10)
+                    .min(total.saturating_sub(1));
+                self.navigated = true;
+            }
             KeyCode::Up => {
                 self.selected = self.selected.checked_sub(1).unwrap_or(total - 1);
                 self.navigated = true;
@@ -1729,7 +1777,6 @@ fn resume_matches<'a>(
                 || chat.title.to_lowercase().contains(&query)
                 || chat.session_id.to_lowercase().contains(&query)
         })
-        .take(12)
         .collect()
 }
 
@@ -1780,31 +1827,43 @@ fn pick_resume_interactive(
             .map_err(io::Error::other);
     }
 
-    let mut picker = ResumePicker::default();
-    let mut drawn = 0usize;
-    writeln!(out)?;
-    loop {
-        let list = resume_matches(chats, &picker.query);
-        draw_resume_menu(out, &list, &picker, &mut drawn)?;
-        let Event::Key(key) = crossterm::event::read()? else {
-            continue;
-        };
-        if let Some(selection) = picker.key(chats, key) {
-            let (_, height) = crossterm::terminal::size().unwrap_or((80, 24));
-            crossterm::queue!(
-                out,
-                crossterm::cursor::MoveUp(drawn.min(usize::from(height.saturating_sub(1))) as u16),
-                crossterm::cursor::MoveToColumn(0),
-                crossterm::terminal::Clear(crossterm::terminal::ClearType::FromCursorDown)
-            )?;
-            out.flush()?;
-            return Ok(match selection {
-                ResumeSelection::Cancelled => None,
-                ResumeSelection::New => Some(None),
-                ResumeSelection::Chat(id) => Some(Some(id)),
-            });
+    crossterm::execute!(
+        out,
+        crossterm::terminal::EnterAlternateScreen,
+        crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
+        crossterm::cursor::MoveTo(0, 0)
+    )?;
+    let result = (|| -> io::Result<Option<Option<String>>> {
+        let mut picker = ResumePicker::default();
+        let mut drawn = 0usize;
+        writeln!(out)?;
+        loop {
+            let list = resume_matches(chats, &picker.query);
+            draw_resume_menu(out, &list, &picker, &mut drawn)?;
+            let Event::Key(key) = crossterm::event::read()? else {
+                continue;
+            };
+            if let Some(selection) = picker.key(chats, key) {
+                let (_, height) = crossterm::terminal::size().unwrap_or((80, 24));
+                crossterm::queue!(
+                    out,
+                    crossterm::cursor::MoveUp(
+                        drawn.min(usize::from(height.saturating_sub(1))) as u16
+                    ),
+                    crossterm::cursor::MoveToColumn(0),
+                    crossterm::terminal::Clear(crossterm::terminal::ClearType::FromCursorDown)
+                )?;
+                out.flush()?;
+                return Ok(match selection {
+                    ResumeSelection::Cancelled => None,
+                    ResumeSelection::New => Some(None),
+                    ResumeSelection::Chat(id) => Some(Some(id)),
+                });
+            }
         }
-    }
+    })();
+    crossterm::execute!(out, crossterm::terminal::LeaveAlternateScreen)?;
+    result
 }
 
 fn show_resume_choices(
@@ -1895,6 +1954,73 @@ fn show_attachment(
     Ok(())
 }
 
+struct SavedWorkTurn {
+    input: String,
+    output: String,
+    question: String,
+    status: String,
+    lines: Vec<String>,
+}
+struct SavedWorkPump {
+    chat: String,
+    receiver: mpsc::Receiver<Vec<SavedWorkTurn>>,
+}
+fn begin_saved_work<G: ChatApi + 'static>(api: Arc<G>, chat: String) -> SavedWorkPump {
+    let (sender, receiver) = mpsc::channel();
+    let source = chat.clone();
+    thread::spawn(move || {
+        if let Ok(page) = api.history(&source) {
+            let mut turns = vec![];
+            // history() follows the API newest-first contract; replay recent turns oldest first.
+            let inputs = page.inputs.iter().take(3).collect::<Vec<_>>();
+            for input in inputs.into_iter().rev() {
+                for output in page
+                    .outputs
+                    .iter()
+                    .filter(|output| output.input_id == input.input_id)
+                    .take(3)
+                {
+                    let mut lines = vec![];
+                    if let Some(run) = &output.run {
+                        for stage in &run.stages {
+                            lines.push(format!(
+                                "Saved phase · {} · {} · {}",
+                                clean(&stage.name),
+                                clean(&stage.status),
+                                crate::core::duration::milliseconds(stage.time_ms)
+                            ));
+                        }
+                    }
+                    match api.retained_work(&source,&output.output_id) {
+                        Ok(events)=>for event in events {
+                            match event.name.as_str() {
+                                "tool_call"=>if let Ok(request)=crate::domain::models::tools::ToolRequest::from_event(&event.data) {lines.extend(terminal::saved_tool_proposal(&request));},
+                                "tool_result_accepted"=>lines.push(format!("Saved result delivery confirmed · {} · replay never executes the operation",event.data["name"].as_str().unwrap_or("tool"))),
+                                "tool_context_accepted"=>lines.push("Saved workspace-context receipt confirmed.".into()),
+                                "work_history_limited"=>lines.push("Retained work preview is incomplete.".into()),
+                                _=>{}
+                            }
+                        },
+                        Err(_)=>lines.push("Detailed work is unavailable or expired; saved answer and phase history remain available.".into()),
+                    }
+                    if output.status == "running" {
+                        lines.push("This output is still running; its scoped live stream supplies current progress and approval state.".into());
+                    }
+                    turns.push(SavedWorkTurn {
+                        input: input.input_id.clone(),
+                        output: output.output_id.clone(),
+                        question: input.text.clone(),
+                        status: output.status.clone(),
+                        lines,
+                    });
+                }
+            }
+            let _ = sender.send(turns);
+        }
+    });
+    SavedWorkPump { chat, receiver }
+}
+
 fn render_history(page: &ChatPage, surface: &mut Surface, out: &mut impl Write) -> io::Result<()> {
     surface.title(&page.chat.title);
     for input in &page.inputs {
@@ -1919,6 +2045,16 @@ fn render_history(page: &ChatPage, surface: &mut Surface, out: &mut impl Write) 
         {
             surface.begin_assistant_turn(out)?;
             surface.assistant_text(out, &format!("{}\n", clean(&output.text)))?;
+            if let Some(run) = output.run.as_ref() {
+                for stage in &run.stages {
+                    surface.work(&format!(
+                        "Saved phase · {} · {} · {}",
+                        clean(&stage.name),
+                        clean(&stage.status),
+                        crate::core::duration::milliseconds(stage.time_ms)
+                    ));
+                }
+            }
             if output.status == "failed" {
                 let error = output.run.as_ref().and_then(|run| run.error_number);
                 surface.error(
@@ -5346,6 +5482,8 @@ fn interactive<G: ChatApi + 'static>(
     let mut active_remote_turn = remote_publisher
         .as_ref()
         .map(|_| RemoteTurnContext::new(running.as_deref(), None));
+    let mut saved_work: Option<SavedWorkPump> = None;
+    let mut hydrated_chat: Option<String> = None;
     let mut editor = Editor::default();
     let mut command_selection = slash::Selection::default();
     let mut resume_choices = Vec::new();
@@ -5454,12 +5592,8 @@ fn interactive<G: ChatApi + 'static>(
                 dirty = true;
             }
         }
-        if let Err(error) = local_actions.heartbeat() {
-            surface.error(
-                out,
-                &format!("Local action session heartbeat failed: {error}"),
-            )?;
-        }
+        let _ = local_actions.heartbeat();
+        dirty |= refresh_local_execution_indicator(&mut local_actions, &mut surface);
         if let Some(remote) = remote.as_ref() {
             let online = remote.listener_online.load(Ordering::Relaxed);
             if online != remote_online {
@@ -5540,6 +5674,33 @@ fn interactive<G: ChatApi + 'static>(
                 action.request.clone(),
                 action.receipt.action_id.clone(),
             );
+        }
+        if chat != hydrated_chat {
+            saved_work = chat.clone().map(|id| begin_saved_work(api.clone(), id));
+            hydrated_chat = chat.clone();
+        }
+        if let Some(pump) = saved_work.as_ref() {
+            if chat.as_deref() == Some(pump.chat.as_str()) {
+                while let Ok(turns) = pump.receiver.try_recv() {
+                    surface.work("Retained work by original output · chronological · view only");
+                    for turn in turns {
+                        surface.work(&format!(
+                            "Saved output {} · {} · input {}",
+                            turn.output, turn.status, turn.input
+                        ));
+                        surface.work(&format!(
+                            "Original question: {}",
+                            crate::core::terminal_text::tool_display(
+                                &turn.question.chars().take(180).collect::<String>()
+                            )
+                        ));
+                        for line in turn.lines {
+                            surface.work(&crate::core::terminal_text::tool_display(&line));
+                        }
+                    }
+                    dirty = true;
+                }
+            }
         }
         let active_turn_id = active_remote_turn
             .as_ref()
@@ -5800,10 +5961,12 @@ fn interactive<G: ChatApi + 'static>(
                 dirty = true;
             }
         }
-        if let Some((_, started_at, _)) = recording.as_ref() {
-            voice_status = Some(format!(
-                "● Recording locally  {:.1}s  Esc cancels",
-                started_at.elapsed().as_secs_f64()
+        if let Some((recorder, started_at, hold_mode)) = recording.as_ref() {
+            voice_status = Some(terminal::recording_meter(
+                started_at.elapsed(),
+                recorder.levels(),
+                crossterm::terminal::size().map_or(true, |size| size.0 < 80),
+                *hold_mode,
             ));
         }
         if let Some(result) = pause_recording(
@@ -6783,6 +6946,15 @@ fn interactive<G: ChatApi + 'static>(
                             slash::InputIntent::Command(command) => {
                                 editor.take();
                                 command_selection.update(&editor.text);
+                                if matches!(&command, SlashCommand::RemoteStatus)
+                                    && remote.is_none()
+                                {
+                                    surface.text(out,"\nPhone control is off. Press Enter to connect with /rc on, or Esc to keep it off.\n")?;
+                                    editor.insert("/rc on");
+                                    command_selection.update(&editor.text);
+                                    dirty = true;
+                                    continue;
+                                }
                                 if matches!(&command, SlashCommand::Resume(_))
                                     && (state.pending_action.is_some()
                                         || state.pending_delegation.is_some()
@@ -11130,6 +11302,7 @@ mod tests {
                     status: "completed".into(),
                     text: "Synthetic historical answer".into(),
                     run: Some(crate::domain::models::chat::ChatRunMetadata {
+                        stages: vec![],
                         error_number: None,
                         provider_cost: None,
                         total_ms: 1240,
@@ -11914,5 +12087,152 @@ mod preference_restore_tests {
         );
         assert_eq!(options, original);
         assert!(text.contains("Could not restore conversation settings"));
+    }
+}
+
+#[cfg(test)]
+mod heartbeat_connection_tests {
+    use super::*;
+    fn result(session: &mut LocalActionSession, value: Result<(), ChatFailure>) {
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let _ = tx.send(value);
+        });
+        session.heartbeat_job = Some((rx, worker));
+        for _ in 0..100 {
+            let _ = session.heartbeat();
+            if session.heartbeat_job.is_none() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    #[test]
+    fn idle_without_session_is_quiet_and_failure_recovery_is_reported_once() {
+        let mut session = LocalActionSession::new(None);
+        for _ in 0..100 {
+            assert!(session.heartbeat().is_ok());
+            assert!(session.take_connection_change().is_none());
+        }
+        session.session_id = Some("10000000-0000-4000-8000-000000000001".into());
+        result(&mut session, Err(ChatFailure::HttpStatus(502)));
+        assert_eq!(session.take_connection_change(), Some(false));
+        assert_eq!(session.heartbeat_error, Some(ChatFailure::HttpStatus(502)));
+        assert!(session.take_connection_change().is_none());
+        result(&mut session, Err(ChatFailure::HttpStatus(502)));
+        assert!(session.take_connection_change().is_none());
+        result(&mut session, Ok(()));
+        assert_eq!(session.take_connection_change(), Some(true));
+        assert!(session.take_connection_change().is_none());
+        assert_eq!(
+            session.session_id.as_deref(),
+            Some("10000000-0000-4000-8000-000000000001")
+        );
+        session.session_id = None;
+    }
+}
+
+#[cfg(test)]
+mod keyed_saved_work_tests {
+    use super::*;
+    struct Api;
+    impl ChatApi for Api {
+        fn send(&self, _: Option<&str>, _: &str) -> Result<Box<dyn Read + Send>, ChatFailure> {
+            panic!("saved work must not start a model")
+        }
+        fn chats(&self) -> Result<Vec<crate::domain::models::chat::ChatSummary>, ChatFailure> {
+            Ok(vec![])
+        }
+        fn history(&self, _: &str) -> Result<ChatPage, ChatFailure> {
+            Ok(serde_json::from_value(json!({"chat":{"session_id":"10000000-0000-4000-8000-000000000001","app_id":"cortex","title":"fixture","updated_at":"now"},"inputs":[{"input_id":"30000000-0000-4000-8000-000000000002","text":"Second original question"},{"input_id":"30000000-0000-4000-8000-000000000001","text":"First original question"}],"outputs":[{"output_id":"20000000-0000-4000-8000-000000000001","input_id":"30000000-0000-4000-8000-000000000001","status":"done","text":"first answer"},{"output_id":"20000000-0000-4000-8000-000000000002","input_id":"30000000-0000-4000-8000-000000000002","status":"running","text":""}]})).unwrap())
+        }
+        fn retained_work(&self, _: &str, output: &str) -> Result<Vec<StreamEvent>, ChatFailure> {
+            Ok(vec![
+                StreamEvent {
+                    id: Some(1),
+                    name: "tool_call".into(),
+                    message: "".into(),
+                    data: json!({"call_id":"40000000-0000-4000-8000-000000000001","name":"run_command","arguments":{"cwd":".","argv":["printf",output]}}),
+                },
+                StreamEvent {
+                    id: Some(2),
+                    name: "thinking".into(),
+                    message: "".into(),
+                    data: json!({"text":"PRIVATE-SENTINEL"}),
+                },
+            ])
+        }
+        fn reconnect(&self, _: &str, _: &str, _: u64) -> Result<Box<dyn Read + Send>, ChatFailure> {
+            panic!("view-only metadata does not attach an action controller")
+        }
+        fn cancel(&self, _: &str, _: &str) -> Result<(), ChatFailure> {
+            panic!("view-only metadata must not change execution")
+        }
+    }
+    #[test]
+    fn replay_is_keyed_chronological_includes_running_and_never_dispatches() {
+        let pump = begin_saved_work(Arc::new(Api), "10000000-0000-4000-8000-000000000001".into());
+        let turns = pump.receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].question, "First original question");
+        assert_eq!(turns[1].question, "Second original question");
+        assert_eq!(turns[1].status, "running");
+        assert!(turns[0].lines.join("\n").contains(&turns[0].output));
+        assert!(!turns[0].lines.join("\n").contains(&turns[1].output));
+        assert!(turns[1].lines.join("\n").contains("still running"));
+        assert!(
+            !turns
+                .iter()
+                .flat_map(|t| &t.lines)
+                .any(|line| line.contains("PRIVATE-SENTINEL"))
+        );
+    }
+}
+
+#[cfg(test)]
+mod heartbeat_indicator_render_tests {
+    use super::*;
+    #[test]
+    fn flapping_private_executor_has_zero_normal_transition_history_rows_with_remote_off() {
+        let mut session = LocalActionSession::new(None);
+        let mut surface = Surface::new(100, 30, false);
+        surface.set_link(None);
+        let state = ChatState::default();
+        let editor = Editor::default();
+        let mut normal = vec![];
+        for failed in [true, false, true, false] {
+            session.heartbeat_failed = failed;
+            session.heartbeat_error = failed.then_some(ChatFailure::HttpStatus(502));
+            assert!(refresh_local_execution_indicator(
+                &mut session,
+                &mut surface
+            ));
+            surface
+                .paint(&mut normal, &state, false, None, Some(&editor), None)
+                .unwrap();
+            assert!(!refresh_local_execution_indicator(
+                &mut session,
+                &mut surface
+            ));
+        }
+        let text = String::from_utf8_lossy(&normal);
+        assert!(!text.contains("Local execution connection"));
+        assert!(text.contains("Local actions paused"));
+        assert!(text.contains("Remote off"));
+        surface.latest_work(true);
+        let mut logs = vec![];
+        surface
+            .paint(&mut logs, &state, true, None, Some(&editor), None)
+            .unwrap();
+        let text = String::from_utf8_lossy(&logs);
+        assert_eq!(
+            text.matches("Local execution connection interrupted")
+                .count(),
+            2
+        );
+        assert_eq!(
+            text.matches("Local execution connection restored").count(),
+            2
+        );
     }
 }
