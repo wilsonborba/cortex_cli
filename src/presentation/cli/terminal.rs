@@ -2143,6 +2143,28 @@ impl Surface {
         }
         Ok(())
     }
+    /// Word-wrap human settings/help prose only. Tool argv, paths, code and
+    /// diffs keep their existing literal renderers and underlying payloads.
+    pub fn prose(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
+        self.flush_responses(out)?;
+        let width = self.columns.saturating_sub(1).max(1);
+        let mut rows = Vec::new();
+        for line in clean(text).split('\n') {
+            let indent = line
+                .chars()
+                .take_while(|c| *c == ' ')
+                .count()
+                .min(width.saturating_sub(1));
+            let prefix = " ".repeat(indent);
+            rows.extend(
+                display_wrap_words(line.trim_start_matches(' '), width.saturating_sub(indent))
+                    .into_iter()
+                    .map(|line| format!("{prefix}{line}")),
+            );
+        }
+        self.raw_text(out, &rows.join("\n"))
+    }
+
     pub fn text(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
         self.flush_responses(out)?;
         self.raw_text(out, text)
@@ -4660,6 +4682,18 @@ mod editor_tests {
         let expanded = activity_lines(&state, true, None, 24).join("\n");
         assert!(!expanded.contains("provider.reasoning"));
         assert!(expanded.contains("Notice 1201 · Context was shortened"));
+    }
+
+    #[test]
+    fn settings_prose_wraps_words_without_changing_literal_tool_rendering() {
+        let mut surface = Surface::new(40, 24, false);
+        let mut out = Vec::new();
+        surface.prose(&mut out,"\n  Auto-update: off · Phone control: off\nChange defaults: /settings <field> <value>\n").unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Auto-update:"));
+        assert!(text.contains("/settings"));
+        assert!(!text.contains("auto-updat\r\ne"));
+        assert!(!text.contains("/s\r\nettings"));
     }
 
     #[test]

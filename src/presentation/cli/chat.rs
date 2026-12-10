@@ -3028,6 +3028,7 @@ fn execute_slash(
     publisher: &mut Option<RemotePublisher>,
     thinking_visible: &mut bool,
     agent_options: &mut AgentOptions,
+    mode: ExecutionMode,
     chat_id: Option<&str>,
     resume_choices: &mut Vec<crate::domain::models::chat::ChatSummary>,
     surface: &mut Surface,
@@ -3121,6 +3122,10 @@ fn execute_slash(
         }
         return Ok(SlashAction::Continue);
     }
+    let word_wrap = matches!(
+        &command,
+        SlashCommand::Settings | SlashCommand::SetDefault(_, _) | SlashCommand::Help
+    );
     let (message, result_status) =
         match command {
             SlashCommand::Connect(shortcut) => {
@@ -3146,16 +3151,7 @@ fn execute_slash(
             ),
             SlashCommand::Attach(_) => ("Use /attach <file path> in the local terminal.".to_owned(), "unsupported"),
             SlashCommand::Settings => {
-                let current = format!("Current chat: model {}; effort {}; web {}; memory {} ({}); topic {}; thinking {}; auto-update {}. Phone control {}.",
-                    agent_options.model_id.as_deref().unwrap_or("server default"),
-                    agent_options.effort.as_deref().unwrap_or("account default"),
-                    if agent_options.needs_web { format!("on ({})", agent_options.web_mode) } else { "off".into() },
-                    if agent_options.use_memory { "on" } else { "off" },
-                    agent_options.memory_scope.as_deref().unwrap_or(if agent_options.use_memory { "local" } else { "off" }),
-                    if agent_options.use_memory { agent_options.memory_topic.as_deref().filter(|s| !s.is_empty()).unwrap_or("default") } else { "unused" },
-                    if agent_options.thinking { "on" } else { "off" },
-                    if super::update::auto_update_enabled() { "on" } else { "off" },
-                    if remote.is_some() { "enabled" } else { "disabled" });
+                let current = current_settings_text(agent_options, mode, remote.is_some(), super::update::auto_update_enabled());
                 let (defaults, status) = match command_api.map(|api| api.account_settings()) {
                     Some(Ok(value)) => (account_defaults_text(&value["data"]), "completed"),
                     Some(Err(error)) => (format!("Could not load defaults for new chats: {error}"), "failed"),
@@ -3353,7 +3349,11 @@ fn execute_slash(
             SlashCommand::Tasks(_) => ("Background task controls are available in the local interactive terminal.".into(), "unsupported"),
             SlashCommand::Resume(_) => unreachable!("resume handled before command dispatch"),
         };
-    surface.text(out, &format!("\n{message}\n"))?;
+    if word_wrap {
+        surface.prose(out, &format!("\n{message}\n"))?;
+    } else {
+        surface.text(out, &format!("\n{message}\n"))?;
+    }
     if remote_request && let (Some(publisher), Some(prompt)) = (publisher.as_ref(), remote_prompt) {
         publisher.publish(
             RemoteEventKind::Progress,
@@ -6911,6 +6911,7 @@ fn interactive<G: ChatApi + 'static>(
                             &mut remote_publisher,
                             &mut thinking_visible,
                             &mut agent_options,
+                            mode,
                             chat.as_deref(),
                             &mut resume_choices,
                             &mut surface,
@@ -7586,6 +7587,7 @@ fn interactive<G: ChatApi + 'static>(
                                     &mut remote_publisher,
                                     &mut thinking_visible,
                                     &mut agent_options,
+                                    mode,
                                     chat.as_deref(),
                                     &mut resume_choices,
                                     &mut surface,
@@ -7868,28 +7870,70 @@ fn path_check_observation(
     )
 }
 
-/// The account defaults section of the settings view.
-fn account_defaults_text(d: &Value) -> String {
-    let on = |key: &str| {
-        if d[key].as_bool().unwrap_or(false) {
-            "on"
-        } else {
-            "off"
-        }
-    };
-    let web = if d["needs_web"].as_bool().unwrap_or(false) {
-        d["web_mode"].as_str().unwrap_or("fast")
+fn current_settings_text(
+    options: &AgentOptions,
+    mode: ExecutionMode,
+    remote: bool,
+    auto_update: bool,
+) -> String {
+    let on = |value| if value { "on" } else { "off" };
+    let memory = if options.use_memory {
+        options.memory_scope.as_deref().unwrap_or("local")
     } else {
         "off"
     };
+    let mut text = format!(
+        "Current chat:\n  Model: {}\n  Effort: {} · Permissions: {}\n  Web: {} · Memory: {} · Thinking: {}\n  Auto-update: {} · Phone control: {}",
+        options.model_id.as_deref().unwrap_or("server default"),
+        options.effort.as_deref().unwrap_or("account default"),
+        mode.label(),
+        if options.needs_web {
+            options.web_mode.as_str()
+        } else {
+            "off"
+        },
+        memory,
+        on(options.thinking),
+        on(auto_update),
+        on(remote)
+    );
+    if options.use_memory {
+        text.push_str(&format!(
+            "\n  Topic: {}",
+            options
+                .memory_topic
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default")
+        ));
+    }
+    text
+}
+
+/// Account defaults use the existing response, with unknown older fields
+/// explicitly inherited. This readout never changes settings or permissions.
+fn account_defaults_text(d: &Value) -> String {
+    let on = |key: &str| {
+        d[key]
+            .as_bool()
+            .map_or("server default", |value| if value { "on" } else { "off" })
+    };
+    let web = match d["needs_web"].as_bool() {
+        Some(false) => "off",
+        Some(true) => d["web_mode"].as_str().unwrap_or("fast"),
+        None => "server default",
+    };
     format!(
-        "Defaults for new chats: effort {}; memory {}; web {}; thinking {}; CLI auto-update {}. Model: {}. Change model with /connect; change other defaults with /settings effort|memory|web|thinking <value>.",
-        d["effort"].as_str().unwrap_or("low"),
-        d["memory_scope"].as_str().unwrap_or("local"),
+        "New chat defaults:\n  Model: {}\n  Effort: {} · Web: {}\n  Memory: {} · Thinking: {}\n  Auto-update: {}\n\nChange model: /connect\nChange defaults: /settings <field> <value>",
+        d["model_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("server default"),
+        d["effort"].as_str().unwrap_or("server default"),
         web,
+        d["memory_scope"].as_str().unwrap_or("server default"),
         on("thinking"),
-        on("cli_auto_update"),
-        d["model_id"].as_str().unwrap_or("server default"),
+        on("cli_auto_update")
     )
 }
 
@@ -8048,6 +8092,30 @@ mod tests {
     }
 
     #[test]
+    fn settings_rows_show_actual_host_permission_and_omit_redundant_disabled_scope() {
+        let options = AgentOptions {
+            model_id: Some("bonsai25-uncensored".into()),
+            effort: Some("high".into()),
+            use_memory: false,
+            memory_scope: Some("global".into()),
+            ..AgentOptions::default()
+        };
+        for mode in [
+            ExecutionMode::ReadOnly,
+            ExecutionMode::Supervised,
+            ExecutionMode::Project,
+            ExecutionMode::Full,
+        ] {
+            let text = current_settings_text(&options, mode, false, false);
+            assert!(text.contains(&format!("Permissions: {}", mode.label())));
+            assert!(text.contains("Memory: off"));
+            assert!(!text.contains("off (off)"));
+            assert!(!text.contains("Topic:"));
+        }
+        assert!(account_defaults_text(&json!({})).contains("server default"));
+    }
+
+    #[test]
     fn settings_defaults_patch_the_account_keys() {
         assert_eq!(
             account_default_patch("effort", "high"),
@@ -8077,11 +8145,14 @@ mod tests {
             "effort": "medium", "memory_scope": "global", "needs_web": true,
             "web_mode": "deep", "thinking": true, "cli_auto_update": false
         }));
-        assert!(
-            text.contains(
-                "effort medium; memory global; web deep; thinking on; CLI auto-update off"
-            )
-        );
+        for row in [
+            "New chat defaults:",
+            "Effort: medium · Web: deep",
+            "Memory: global · Thinking: on",
+            "Auto-update: off",
+        ] {
+            assert!(text.contains(row));
+        }
     }
     use crate::domain::models::chat::ChatSummary;
     use serde_json::json;
