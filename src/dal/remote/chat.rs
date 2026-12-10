@@ -1294,6 +1294,44 @@ impl ChatApi for CortexClient {
         Ok(Box::new(response))
     }
 
+    fn public_work(
+        &self,
+        chat: &str,
+        output: &str,
+        after: i64,
+        after_actions: i64,
+    ) -> Result<crate::domain::models::public_work::WorkPage, ChatFailure> {
+        use crate::domain::models::public_work::WorkPage;
+        if !valid_id(chat) || !valid_id(output) || after < 0 || after_actions < 0 {
+            return Err(ChatFailure::InvalidInput);
+        }
+        let response = self.authenticated(self.client.get(format!(
+            "{}/chats/{chat}/outputs/{output}/work?app_id=cortex&after={after}&after_actions={after_actions}&limit=32", self.base
+        )).header("Accept", "application/json").timeout(Duration::from_secs(4)), false)
+            .send().map_err(|_| ChatFailure::Connection)?;
+        // A missing route on an older server is a view-only compatibility case.
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(ChatFailure::SourceUnavailable);
+        }
+        let response = Self::checked(response)?;
+        let mut bytes = Vec::new();
+        response
+            .take(512 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| ChatFailure::Connection)?;
+        if bytes.len() > 512 * 1024 {
+            return Err(ChatFailure::InvalidResponse);
+        }
+        let envelope: Value =
+            serde_json::from_slice(&bytes).map_err(|_| ChatFailure::InvalidResponse)?;
+        let page: WorkPage = serde_json::from_value(envelope["data"].clone())
+            .map_err(|_| ChatFailure::InvalidResponse)?;
+        if !page.valid(chat, output, after, after_actions) {
+            return Err(ChatFailure::InvalidResponse);
+        }
+        Ok(page)
+    }
+
     fn retained_work(
         &self,
         chat: &str,
@@ -1817,6 +1855,37 @@ mod tests {
             .unwrap();
         assert_eq!(err, ChatFailure::ChatDeleted);
         let _ = worker.join().unwrap();
+    }
+
+    #[test]
+    fn permanent_public_work_is_scoped_get_only_and_checks_identity() {
+        let body = json!({"data": {
+            "schema_version":1,"view_only":true,"app_id":"cortex","session_id":CHAT,"output_id":OUTPUT,"output_status":"done",
+            "records":[{"event_id":"30000000-0000-4000-8000-000000000001","sequence":7,"call_id":"30000000-0000-4000-8000-000000000002","kind":"observed","tool_name":"replace_file_content","recorded_at":"2026-12-11T00:00:00Z","payload":{"summary":"Observed executor result","details":"Updated settings.ini\n@@ -2,1 +2,1 @@\n-development\n+production","truncated":false,"original_bytes":90}}],
+            "actions":[],"next_after":null,"next_actions_after":null,"limited":false,"actions_limited":false,"legacy_proposals_limited":false,"legacy_results_unavailable":false
+        }});
+        let (client, worker) = server(200, "application/json", body.to_string());
+        let page = client.public_work(CHAT, OUTPUT, 0, 0).unwrap();
+        assert!(page.records[0].payload.details.contains("@@ -2,1 +2,1 @@"));
+        let request = worker.join().unwrap();
+        assert!(request.starts_with(&format!(
+            "GET /apps/cortex/v1/chats/{CHAT}/outputs/{OUTPUT}/work?app_id=cortex&after=0&after_actions=0&limit=32 "
+        )));
+        assert!(!request.contains("x-cortex-tools"));
+        let mut wrong = body.clone();
+        wrong["data"]["output_id"] = json!(CHAT);
+        let (client, worker) = server(200, "application/json", wrong.to_string());
+        assert!(matches!(
+            client.public_work(CHAT, OUTPUT, 0, 0),
+            Err(ChatFailure::InvalidResponse)
+        ));
+        worker.join().unwrap();
+        let (client, worker) = server(404, "application/json", "{}".into());
+        assert!(matches!(
+            client.public_work(CHAT, OUTPUT, 0, 0),
+            Err(ChatFailure::SourceUnavailable)
+        ));
+        worker.join().unwrap();
     }
 
     #[test]

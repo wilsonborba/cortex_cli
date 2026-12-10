@@ -330,3 +330,12 @@ separates commands, handlers, formatters and machine outputs. `src/app.rs` compo
 the application, and `src/main.rs` starts it.
 
 The CLI writes ordinary terminal output. It does not enter an alternate screen.
+
+### Restored work
+
+In a saved permanent chat, Ctrl+O shows public work by original output, including
+recorded command output and file diffs. PgUp/PgDn scroll; Ctrl+L loads earlier
+input turns while preserving the current scroll position. Validated child work
+is shown with its own output/status. Viewing history never reruns an operation.
+Approval and executor claim do not imply successful execution; unavailable legacy
+results and unreported operation durations are labeled explicitly.
