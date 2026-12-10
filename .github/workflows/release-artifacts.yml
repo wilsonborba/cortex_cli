@@ -244,3 +244,7 @@ jobs:
           else
             gh release create "$TAG" --repo "${{ github.repository }}" --latest --title "Cortex CLI $VERSION" --notes "Cortex CLI $VERSION" *
           fi
+          # A failed create can leave a draft even when a retry uploads every
+          # asset successfully. Publication and latest status are explicit.
+          gh release edit "$TAG" --repo "${{ github.repository }}" --draft=false --latest --title "Cortex CLI $VERSION" --target "${{ github.sha }}"
+          test "$(gh release view "$TAG" --repo "${{ github.repository }}" --json isDraft --jq '.isDraft')" = false

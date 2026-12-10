@@ -1,3 +1,13 @@
+## 0.9.9
+
+- Preserve every approved command argument literally, including tilde, glob, variable and pipe characters; resolve only the declared working directory. The compact resume picker navigates the full fetched list and restores the conversation surface after closing.
+
+- Remove special directory-inspector promotion from runtime profiles. Explicit `inspect-directory` utility compatibility remains, with readable metadata approval/output presentation; it does not establish general harness acceptance.
+- Distinguish non-JSON HTTP failures, keep connection interruption/recovery diagnostics in /logs and show one degraded footer indicator and preserve the existing action binding. Bare `/rc` while off offers an explicit `/rc on` connect action.
+- Buffer work/composer frames, skip unchanged redraws, anchor older work pages to their events, and update only the live recording row when the remaining layout is unchanged. Render scalar context diagnostics with readable labels and shared seconds/minutes/hours durations.
+- Show recording level from recent captured PCM peak/RMS, retain measured levels across capture-lock contention, expose quiet/silent state and truthful transcribe/cancel cues without logging raw audio.
+- Restore owner-checked saved phases and bounded retained command proposals/result-delivery receipts without dispatching tools. Detailed retained events can expire; unavailable details are explicitly identified.
+
 ## 0.9.8
 
 - Show reduced context by default once per accepted event, distinguishing directly included turns, lossy summaries and omitted/partial coverage. Keep declared scalar details in /logs without copying unexpected text fields.
