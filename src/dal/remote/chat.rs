@@ -17,6 +17,23 @@ use crate::domain::{
     services::chat::{AgentOptions, ChatApi, ContextRequiredReceipt, ToolProgressReceipt},
 };
 
+fn progress_retry_after_ms(value: Option<&reqwest::header::HeaderValue>) -> u64 {
+    let Some(value) = value.and_then(|v| v.to_str().ok()) else {
+        return 0;
+    };
+    if let Ok(seconds) = value.trim().parse::<u64>() {
+        return seconds.saturating_mul(1000);
+    }
+    chrono::DateTime::parse_from_rfc2822(value)
+        .ok()
+        .map(|date| {
+            (date.with_timezone(&chrono::Utc) - chrono::Utc::now())
+                .num_milliseconds()
+                .max(0) as u64
+        })
+        .unwrap_or(0)
+}
+
 fn openrouter_headers(
     request: RequestBuilder,
     model: &str,
@@ -802,6 +819,14 @@ impl ChatApi for CortexClient {
             )
             .send()
             .map_err(|_| ChatFailure::Connection)?;
+        if [429, 502, 503, 504].contains(&response.status().as_u16()) {
+            return Err(ChatFailure::ProgressRetry {
+                status: response.status().as_u16(),
+                retry_after_ms: progress_retry_after_ms(
+                    response.headers().get(reqwest::header::RETRY_AFTER),
+                ),
+            });
+        }
         let value = Self::json(Self::checked(response)?)?;
         let receipt: ToolProgressReceipt = serde_json::from_value(value["data"].clone())
             .map_err(|_| ChatFailure::InvalidResponse)?;
@@ -810,7 +835,10 @@ impl ChatApi for CortexClient {
             || receipt.output_id != output
             || receipt.call_id != request.call_id
             || receipt.name != request.name.as_str()
-            || !matches!(receipt.state.as_str(), "awaiting_approval" | "running")
+            || !matches!(
+                receipt.state.as_str(),
+                "awaiting_approval" | "awaiting_decision" | "awaiting_delegation" | "running"
+            )
             || receipt.remaining_ms == 0
         {
             return Err(ChatFailure::InvalidResponse);
@@ -2546,5 +2574,27 @@ mod tests {
         assert_eq!(body["text"], "look at this");
         assert_eq!(body["stream"], true);
         assert_eq!(body.as_object().unwrap().len(), 5);
+    }
+}
+
+#[cfg(test)]
+mod progress_retry_header_tests {
+    use super::*;
+    #[test]
+    fn server_retry_after_is_preserved_without_early_retry_or_secret_output() {
+        assert_eq!(progress_retry_after_ms(Some(&"12".parse().unwrap())), 12000);
+        assert_eq!(
+            progress_retry_after_ms(Some(&"18446744073709551615".parse().unwrap())),
+            u64::MAX
+        );
+        assert_eq!(
+            progress_retry_after_ms(Some(&"invalid".parse().unwrap())),
+            0
+        );
+        let date = (chrono::Utc::now() + chrono::Duration::seconds(10))
+            .to_rfc2822()
+            .parse()
+            .unwrap();
+        assert!((8000..=10000).contains(&progress_retry_after_ms(Some(&date))));
     }
 }
