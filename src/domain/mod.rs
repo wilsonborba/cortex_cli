@@ -7,6 +7,7 @@ pub mod models {
     pub mod execution;
     pub mod native_auth;
     pub mod provider;
+    pub mod public_work;
     pub mod remote_control;
     pub mod telemetry;
     pub mod tools;
