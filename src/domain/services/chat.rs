@@ -244,6 +244,13 @@ pub trait ChatApi: Send + Sync {
     fn model_catalog(&self) -> Result<Value, ChatFailure> {
         Err(ChatFailure::SourceUnavailable)
     }
+    fn provider_model_catalog(&self) -> Result<Value, ChatFailure> {
+        Err(ChatFailure::SourceUnavailable)
+    }
+    fn preferred_model(&self) -> Option<String> {
+        None
+    }
+
     fn telemetry_data(&self, _route: &str) -> Result<Value, ChatFailure> {
         Err(ChatFailure::SourceUnavailable)
     }
