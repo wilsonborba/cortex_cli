@@ -728,7 +728,7 @@ fn decode_with_model(samples: &[f32], model: &Path) -> Result<String, VoiceFailu
     params.set_n_threads(
         std::thread::available_parallelism()
             .map_or(1, usize::from)
-            .min(2) as i32,
+            .min(8) as i32,
     );
     params.set_language(Some("auto"));
     params.set_print_progress(false);
