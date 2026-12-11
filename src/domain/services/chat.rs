@@ -316,6 +316,18 @@ pub trait ChatApi: Send + Sync {
         self.reconnect(chat, output, after)
     }
     fn cancel(&self, chat: &str, output: &str) -> Result<(), ChatFailure>;
+    fn patch_execution(&self, _chat: &str, _output: &str, _paused: bool) -> Result<(), ChatFailure> {
+        Err(ChatFailure::AgentProtocolUnavailable)
+    }
+    fn steer_output(
+        &self,
+        _chat: &str,
+        _output: &str,
+        _text: &str,
+        _mode: &str,
+    ) -> Result<(), ChatFailure> {
+        Err(ChatFailure::AgentProtocolUnavailable)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -540,11 +552,15 @@ pub struct ChatState {
     pub answer: String,
     /// Exact server-provided thinking deltas, kept out of answer text/history.
     pub thinking: String,
+    pub commentary: Vec<String>,
     pub activity: Vec<String>,
     pub notices: Vec<String>,
     pub operations: Vec<OperationTranscriptEntry>,
     pub stage: String,
     pub task: Option<&'static str>,
+    pub model_id: Option<String>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
     pub expected_ms: Option<u64>,
     /// Server estimates for the actual assembled context, never a local guess.
     pub context_usage: Option<(u64, u64)>,
@@ -576,13 +592,16 @@ pub struct ChatState {
     pub session_tainted: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OperationTranscriptEntry {
     pub kind: String,
     pub target: String,
     pub status: String,
     pub elapsed_ms: u64,
     pub output: String,
+    pub depth: u8,
+    pub parent_call_id: Option<String>,
+    pub is_last_child: bool,
 }
 
 fn valid_sha256(value: &str) -> bool {
@@ -773,6 +792,9 @@ impl ChatState {
                 {
                     self.identify(&event.data)?;
                 }
+                if let Some(model) = event.data["model_id"].as_str().filter(|m| !m.is_empty()) {
+                    self.model_id = Some(model.to_owned());
+                }
                 self.stage = event.data["stage"]
                     .as_str()
                     .ok_or(ChatFailure::InvalidResponse)?
@@ -786,6 +808,21 @@ impl ChatState {
                     self.stage,
                     event.data["status"].as_str().unwrap_or("")
                 ));
+            }
+            "commentary" => {
+                let text = event.data["text"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| (!event.message.trim().is_empty()).then_some(event.message.as_str()))
+                    .map(|s| s.trim().to_owned());
+                if let Some(text) = text {
+                    if self.commentary.last() != Some(&text) {
+                        if self.commentary.len() == 128 {
+                            self.commentary.remove(0);
+                        }
+                        self.commentary.push(text);
+                    }
+                }
             }
             "step" => {
                 let step = event.data["step"]
@@ -855,6 +892,15 @@ impl ChatState {
             "sources" | "memories" => self.push_activity(event.message.clone()),
             "done" => {
                 self.identify(&event.data)?;
+                if let Some(model) = event.data["model_id"].as_str().filter(|m| !m.is_empty()) {
+                    self.model_id = Some(model.to_owned());
+                }
+                if let Some(input) = event.data["tokens"]["input"].as_u64() {
+                    self.input_tokens = Some(input);
+                }
+                if let Some(output) = event.data["tokens"]["output"].as_u64() {
+                    self.output_tokens = Some(output);
+                }
                 self.total_ms = Some(
                     event.data["total_ms"]
                         .as_u64()

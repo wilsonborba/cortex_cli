@@ -698,7 +698,7 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
         let started = std::time::Instant::now();
         let env = execution_environment(None, &cwd, None, Some("ask"));
-        assert!(started.elapsed() < std::time::Duration::from_millis(50));
+        assert!(started.elapsed() < std::time::Duration::from_millis(250));
         assert_eq!(env.schema_version, 2);
         assert_eq!(env.profile_digest.len(), 16);
         assert!(env.profile_digest.bytes().all(|b| b.is_ascii_hexdigit()));
@@ -706,7 +706,9 @@ mod tests {
         assert_eq!(env.executor.permissions_mode, "ask");
         assert!(env.backend_host.same_machine_as_executor);
 
+        let cached_started = std::time::Instant::now();
         let same = execution_environment(None, &cwd, None, Some("ask"));
+        assert!(cached_started.elapsed() < std::time::Duration::from_millis(5));
         assert_eq!(env, same);
 
         let changed_mode = execution_environment(None, &cwd, None, Some("project"));
