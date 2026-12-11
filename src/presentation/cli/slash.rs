@@ -41,6 +41,10 @@ pub enum SlashCommand {
     RemoteOn,
     RemoteOff,
     RemoteStatus,
+    Steer {
+        replan: bool,
+        text: String,
+    },
     ThinkingStatus,
     Resume(Option<String>),
     Quit,
@@ -230,6 +234,11 @@ pub const COMMANDS: &[CommandSuggestion] = &[
         remote_safe: false,
     },
     CommandSuggestion {
+        command: "/steer",
+        description: "send a steering instruction to an active run (use --replan to replan)",
+        remote_safe: false,
+    },
+    CommandSuggestion {
         command: "/quit",
         description: "end this CLI session",
         remote_safe: false,
@@ -341,6 +350,26 @@ pub fn parse(input: &str) -> Result<Option<SlashCommand>, ParseError> {
         "/rc on" => SlashCommand::RemoteOn,
         "/rc off" => SlashCommand::RemoteOff,
         "/quit" | "/exit" => SlashCommand::Quit,
+        _ if input.starts_with("/steer ") => {
+            let body = input[7..].trim();
+            if let Some(rest) = body.strip_prefix("--replan") {
+                let text = rest.trim();
+                if text.is_empty() {
+                    return Err(ParseError);
+                }
+                SlashCommand::Steer {
+                    replan: true,
+                    text: text.to_owned(),
+                }
+            } else if body.is_empty() {
+                return Err(ParseError);
+            } else {
+                SlashCommand::Steer {
+                    replan: false,
+                    text: body.to_owned(),
+                }
+            }
+        }
         _ if input
             .strip_prefix("/model ")
             .is_some_and(|id| !id.trim().is_empty()) =>
