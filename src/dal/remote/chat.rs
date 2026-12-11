@@ -203,6 +203,27 @@ impl CortexClient {
         serde_json::from_slice(&body).map_err(|_| ChatFailure::InvalidResponse)
     }
 
+    fn patch_output_state(
+        &self,
+        chat: &str,
+        output: &str,
+        payload: &Value,
+    ) -> Result<(), ChatFailure> {
+        if !valid_id(chat) || !valid_id(output) {
+            return Err(ChatFailure::InvalidInput);
+        }
+        let request = self
+            .client
+            .patch(format!("{}/chats/{chat}/outputs/{output}", self.base))
+            .timeout(Duration::from_secs(20))
+            .json(payload);
+        let response = self
+            .authenticated(request, true)
+            .send()
+            .map_err(|_| ChatFailure::Connection)?;
+        Self::checked(response).map(|_| ())
+    }
+
     fn get(&self, path: &str) -> Result<Value, ChatFailure> {
         let response = self
             .authenticated(
@@ -1533,19 +1554,31 @@ impl ChatApi for CortexClient {
     }
 
     fn cancel(&self, chat: &str, output: &str) -> Result<(), ChatFailure> {
-        if !valid_id(chat) || !valid_id(output) {
+        self.patch_output_state(chat, output, &json!({"status": "cancelled"}))
+    }
+
+    fn patch_execution(&self, chat: &str, output: &str, paused: bool) -> Result<(), ChatFailure> {
+        let execution = if paused { "paused" } else { "running" };
+        self.patch_output_state(chat, output, &json!({"execution": execution}))
+    }
+
+    fn steer_output(
+        &self,
+        chat: &str,
+        output: &str,
+        text: &str,
+        mode: &str,
+    ) -> Result<(), ChatFailure> {
+        if text.trim().is_empty()
+            || !matches!(mode, "inject_next_step" | "replan_abort_pending")
+        {
             return Err(ChatFailure::InvalidInput);
         }
-        let request = self
-            .client
-            .patch(format!("{}/chats/{chat}/outputs/{output}", self.base))
-            .timeout(Duration::from_secs(20))
-            .json(&json!({"status":"cancelled"}));
-        let response = self
-            .authenticated(request, true)
-            .send()
-            .map_err(|_| ChatFailure::Connection)?;
-        Self::checked(response).map(|_| ())
+        self.patch_output_state(
+            chat,
+            output,
+            &json!({"steer": {"text": text, "mode": mode}}),
+        )
     }
 
     fn reconnect_agent(
