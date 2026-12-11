@@ -2253,14 +2253,20 @@ impl Surface {
     }
     fn paint_stats(&mut self, out: &mut impl Write) -> io::Result<()> {
         self.clear(out)?;
-        let width = self.columns.saturating_sub(1);
+        let margin = self.panel_margin();
+        let width = self.panel_content_width();
         let rows = stats_rows(self.stats_view.as_deref().unwrap_or_default(), width);
         let cap = self.height.saturating_sub(5).max(1);
         self.stats_offset = self.stats_offset.min(rows.len().saturating_sub(cap));
-        let mut shown = vec![("Statistics".to_string(), Some(Color::Cyan))];
-        shown.extend(rows.iter().skip(self.stats_offset).take(cap).cloned());
+        let mut shown = vec![(format!("{margin}Statistics"), Some(Color::Cyan))];
+        shown.extend(
+            rows.iter()
+                .skip(self.stats_offset)
+                .take(cap)
+                .map(|(text, color)| (format!("{margin}{text}"), *color)),
+        );
         shown.push((
-            clipped("/stats session · usage · runs · timing", width),
+            format!("{margin}{}", clipped("/stats session · usage · runs · timing", width)),
             None,
         ));
         let help = if rows.len() > cap {
@@ -2268,7 +2274,7 @@ impl Surface {
         } else {
             "Esc close"
         };
-        shown.push((clipped(help, width), None));
+        shown.push((format!("{margin}{}", clipped(help, width)), None));
         for (text, color) in shown {
             write!(out, "\r\n")?;
             if self.colour
@@ -2312,6 +2318,20 @@ impl Surface {
         }
         Ok(())
     }
+    fn panel_margin(&self) -> &'static str {
+        if self.columns >= 24 { "  " } else { "" }
+    }
+
+    fn panel_content_width(&self) -> usize {
+        if self.columns >= 100 {
+            96
+        } else if self.columns >= 24 {
+            self.columns.saturating_sub(4).max(16)
+        } else {
+            self.columns.saturating_sub(1).max(1)
+        }
+    }
+
     fn prose_column_limit(&self) -> usize {
         if self.columns > 96 {
             (self.message_indent.width() + 92).min(self.columns.saturating_sub(1))
@@ -2393,8 +2413,10 @@ impl Surface {
     ) -> io::Result<()> {
         for (style, text) in chunks {
             self.clear(out)?;
-            let want_prose_wrap = matches!(style, ResponseStyle::Body | ResponseStyle::Heading);
-            if !want_prose_wrap {
+            let is_inline_code = style == ResponseStyle::Code && self.active_code_lang.is_none();
+            let want_prose_wrap =
+                matches!(style, ResponseStyle::Body | ResponseStyle::Heading) || is_inline_code;
+            if !want_prose_wrap || is_inline_code {
                 self.flush_word_buffer(out)?;
             }
             self.prose_wrap = want_prose_wrap;
@@ -2441,6 +2463,9 @@ impl Surface {
                 }
             }
             self.raw_text(out, &text)?;
+            if is_inline_code {
+                self.flush_word_buffer(out)?;
+            }
             if self.colour {
                 queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
             }
@@ -2730,7 +2755,12 @@ impl Surface {
     }
 
     fn footer(&self) -> (String, String, String) {
-        let width = self.columns.saturating_sub(1);
+        let margin = self.panel_margin();
+        let width = if self.columns >= 100 {
+            margin.len() + self.panel_content_width()
+        } else {
+            self.columns.saturating_sub(1)
+        };
         let compact = width < 38;
         let status = match (self.link, compact) {
             (Some(true), true) => "● Phone",
@@ -2750,9 +2780,9 @@ impl Surface {
             status.to_owned()
         };
 
-        let status = clipped(&status, width);
+        let status = clipped(&status, width.saturating_sub(margin.len()));
         let gap = usize::from(!status.is_empty());
-        let left_width = width.saturating_sub(status.width() + gap);
+        let left_width = width.saturating_sub(margin.len() + status.width() + gap);
         let title = if let Some(metadata) = self.runtime_metadata.as_deref() {
             metadata
         } else if self.title.is_empty() {
@@ -2761,22 +2791,21 @@ impl Surface {
             &self.title
         };
         let title = clipped(title, left_width);
-        let left = format!(
-            "{title}{}",
-            " ".repeat(width.saturating_sub(title.width() + status.width()))
-        );
+        let pad = width.saturating_sub(margin.len() + title.width() + status.width());
+        let left = format!("{margin}{title}{}", " ".repeat(pad));
+        let path_budget = width.saturating_sub(margin.len());
         let path = clean(&self.directory);
-        let path = if path.width() > width {
+        let path = if path.width() > path_budget {
             let mut tail = String::new();
             for g in path.graphemes(true).rev() {
-                if tail.width() + g.width() + 1 > width {
+                if tail.width() + g.width() + 1 > path_budget {
                     break;
                 }
                 tail.insert_str(0, g);
             }
-            format!("…{tail}")
+            format!("{margin}…{tail}")
         } else {
-            path
+            format!("{margin}{path}")
         };
         (left, status, path)
     }
@@ -3490,12 +3519,15 @@ impl Surface {
             ));
         }
         if let Some(editor) = editor {
+            let margin = self.panel_margin();
+            let content_width = self.panel_content_width();
+            let editor_cols = (margin.len() + content_width + 2).min(self.columns);
             let tinted = theme.is_some();
             let spacious_empty = editor.text.is_empty() && self.height >= 18 && tinted;
             if tinted {
                 let start = lines.len();
                 if spacious_empty {
-                    lines.push("  ".to_owned());
+                    lines.push(margin.to_owned());
                 }
                 let max_rows = if self.height >= 18 {
                     6
@@ -3507,20 +3539,20 @@ impl Surface {
                 let (draft, column, row) = if editor.text.is_empty() {
                     ("› Message Cortex".to_owned(), 4, 0)
                 } else {
-                    editor_view(editor, self.columns, max_rows)
+                    editor_view(editor, editor_cols, max_rows)
                 };
                 let draft_lines = draft.lines().collect::<Vec<_>>();
                 let draft_start = lines.len();
-                lines.extend(draft_lines.iter().map(|line| format!("  {line}")));
+                lines.extend(draft_lines.iter().map(|line| format!("{margin}{line}")));
                 composer_draft = Some(draft_start..lines.len());
                 if spacious_empty {
-                    lines.push("  ".to_owned());
+                    lines.push(margin.to_owned());
                 }
                 composer_band = Some(start..lines.len());
                 cursor = Some((column, row + start as u16 + u16::from(spacious_empty)));
             } else {
-                let rule_width = self.columns.saturating_sub(4).max(1);
-                lines.push(format!("  {}", "─".repeat(rule_width)));
+                let rule_width = content_width.max(1);
+                lines.push(format!("{margin}{}", "─".repeat(rule_width)));
                 let max_rows = if self.height >= 18 {
                     6
                 } else if self.height >= 12 {
@@ -3531,14 +3563,14 @@ impl Surface {
                 let (draft, column, row) = if editor.text.is_empty() {
                     ("› Message Cortex".to_owned(), 4, 0)
                 } else {
-                    editor_view(editor, self.columns, max_rows)
+                    editor_view(editor, editor_cols, max_rows)
                 };
                 let draft_lines = draft.lines().collect::<Vec<_>>();
                 let draft_start = lines.len();
-                lines.extend(draft_lines.iter().map(|line| format!("  {line}")));
+                lines.extend(draft_lines.iter().map(|line| format!("{margin}{line}")));
                 composer_draft = Some(draft_start..lines.len());
                 cursor = Some((column, row + draft_start as u16));
-                lines.push(format!("  {}", "─".repeat(rule_width)));
+                lines.push(format!("{margin}{}", "─".repeat(rule_width)));
             }
             let hint = if suggestion_count > 0 {
                 if self.columns >= 64 {
@@ -3560,14 +3592,17 @@ impl Surface {
             };
             let hint = if suggestion_count == 0 && !expanded {
                 if self.columns < 64 {
-                    "Enter send · Ctrl+J newline · Ctrl+O".to_owned()
+                    format!("{margin}Enter send · Ctrl+J · Ctrl+O")
                 } else {
                     format!("    Ctrl+O work · {}", hint.trim_start())
                 }
             } else {
                 hint.to_owned()
             };
-            lines.push(clipped(&hint, self.columns.saturating_sub(1)));
+            lines.push(clipped(
+                &hint,
+                (margin.len() + content_width).min(self.columns.saturating_sub(1)),
+            ));
         }
         let (footer_left, footer_status, footer_path) = self.footer();
         let status_row = lines.len();
@@ -3831,7 +3866,7 @@ impl Surface {
         theme: Option<ThemeColors>,
         command_token: Option<&str>,
     ) -> io::Result<()> {
-        let width = self.columns.saturating_sub(5);
+        let width = self.panel_content_width().saturating_sub(1);
         let body = line.strip_prefix("  ").unwrap_or(line);
         let body = clipped(body, width);
         write!(out, "\r\n  ")?;
@@ -5457,7 +5492,55 @@ mod recording_row_update_tests {
         surface.set_runtime_metadata("cortex-m0", "high", Some((18, 100)));
         surface.set_link(Some(true));
         let (left, status, _) = surface.footer();
+        assert!(left.starts_with("  cortex-m0 · high"));
         assert!(left.contains("Context 18%"));
         assert_eq!(status, "● Phone connected");
+    }
+
+    #[test]
+    fn inline_code_never_splits_mid_word_across_boundaries() {
+        let mut surface = Surface::new(80, 24, false);
+        let mut out = Vec::new();
+        surface.begin_assistant_turn(&mut out).unwrap();
+        surface
+            .assistant_text(
+                &mut out,
+                "sample.rs updated: the single line `let prefix = \"Hello\";` is now `let prefix = \"Hi\";` (1 line changed).\n",
+            )
+            .unwrap();
+        surface.flush_responses(&mut out).unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(!rendered.contains("pref\r\n"), "inline code split mid-word: {rendered:?}");
+        assert!(rendered.contains("prefix"));
+    }
+
+    #[test]
+    fn wide_terminal_caps_composer_rules_and_footer_at_96_cells() {
+        let mut surface = Surface::new(120, 40, false);
+        let state = ChatState::default();
+        let editor = Editor::default();
+        surface.set_runtime_metadata("cortex-m0", "high", Some((7, 100)));
+        let mut out = Vec::new();
+        surface
+            .paint(&mut out, &state, false, None, Some(&editor), None)
+            .unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        let rule_row = rendered
+            .lines()
+            .find(|line| line.contains("────"))
+            .expect("rule row present");
+        let dashes = rule_row.chars().filter(|c| *c == '─').count();
+        assert_eq!(dashes, 96);
+        assert!(rendered.contains("  cortex-m0 · high · Context 7%"));
+        let mut stats_out = Vec::new();
+        surface
+            .stats(
+                &mut stats_out,
+                &[StatsDisplayLine::Text("Total time: 39s".into())],
+            )
+            .unwrap();
+        let stats_text = String::from_utf8(stats_out).unwrap();
+        assert!(stats_text.contains("  Statistics"));
+        assert!(stats_text.contains("  Total time: 39s"));
     }
 }

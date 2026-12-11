@@ -3854,7 +3854,24 @@ fn execute_slash(
             SlashCommand::Tasks(_) => ("Background task controls are available in the local interactive terminal.".into(), "unsupported"),
             SlashCommand::Resume(_) => unreachable!("resume handled before command dispatch"),
         };
-    if word_wrap {
+    if !remote_request {
+        let indented = message
+            .lines()
+            .map(|line| {
+                if line.is_empty() {
+                    String::new()
+                } else {
+                    format!("  {line}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if word_wrap {
+            surface.prose(out, &format!("\n{indented}\n"))?;
+        } else {
+            surface.text(out, &format!("\n{indented}\n"))?;
+        }
+    } else if word_wrap {
         surface.prose(out, &format!("\n{message}\n"))?;
     } else {
         surface.text(out, &format!("\n{message}\n"))?;
@@ -8041,11 +8058,11 @@ fn interactive<G: ChatApi + 'static>(
                         Ok(()) => surface.text(
                             out,
                             if approved {
-                                "\nApproval accepted; action is running.\n"
+                                "\n  Approval accepted; action is running.\n"
                             } else if note.is_some() {
-                                "\nAction rejected; your instruction goes to Cortex.\n"
+                                "\n  Action rejected; your instruction goes to Cortex.\n"
                             } else {
-                                "\nAction denied; returning its result to Cortex.\n"
+                                "\n  Action denied; returning its result to Cortex.\n"
                             },
                         )?,
                         Err(error) => {
