@@ -39,6 +39,7 @@ pub enum SlashCommand {
     /// field is effort, memory, web or thinking.
     SetDefault(&'static str, String),
     RemoteOn,
+    RemoteOff,
     RemoteStatus,
     ThinkingStatus,
     Resume(Option<String>),
@@ -224,6 +225,11 @@ pub const COMMANDS: &[CommandSuggestion] = &[
         remote_safe: true,
     },
     CommandSuggestion {
+        command: "/rc off",
+        description: "disable phone control for this session",
+        remote_safe: false,
+    },
+    CommandSuggestion {
         command: "/quit",
         description: "end this CLI session",
         remote_safe: false,
@@ -333,6 +339,7 @@ pub fn parse(input: &str) -> Result<Option<SlashCommand>, ParseError> {
         "/resume" => SlashCommand::Resume(None),
         "/rc" | "/rc status" => SlashCommand::RemoteStatus,
         "/rc on" => SlashCommand::RemoteOn,
+        "/rc off" => SlashCommand::RemoteOff,
         "/quit" | "/exit" => SlashCommand::Quit,
         _ if input
             .strip_prefix("/model ")
@@ -540,7 +547,7 @@ mod tests {
         assert_eq!(parse("ordinary prompt"), Ok(None));
         assert_eq!(parse("/helpful"), Err(ParseError));
         assert_eq!(parse("/unknown"), Err(ParseError));
-        assert_eq!(parse("/rc off"), Err(ParseError));
+        assert_eq!(parse("/rc off"), Ok(Some(SlashCommand::RemoteOff)));
         assert_eq!(
             parse("/stats"),
             Ok(Some(SlashCommand::Stats(StatsGroup::Overview)))
@@ -596,10 +603,11 @@ mod tests {
 
     #[test]
     fn suggestions_filter_and_complete_only_registered_commands() {
-        assert_eq!(suggestions("/r").len(), 4);
-        assert_eq!(suggestions("/rc ").len(), 2);
+        assert_eq!(suggestions("/r").len(), 5);
+        assert_eq!(suggestions("/rc ").len(), 3);
         assert_eq!(suggestions("/bogus").len(), 0);
         assert_eq!(complete(suggestions("/rc o")[0]), "/rc on ");
+        assert_eq!(complete(suggestions("/rc o")[1]), "/rc off ");
         assert_eq!(valid_token("/help extra"), Some("/help"));
         assert_eq!(valid_token("/helpful"), None);
         assert_eq!(valid_token("/resume 2"), Some("/resume"));
@@ -626,7 +634,7 @@ mod tests {
         assert!(selection.visible(&suggestions("/rc"), 8).is_empty());
         selection.update("/rc o");
         assert_eq!(selection.selected(2), 0);
-        assert_eq!(selection.visible(&suggestions("/rc o"), 8).len(), 1);
+        assert_eq!(selection.visible(&suggestions("/rc o"), 8).len(), 2);
         assert!(selection.visible(&suggestions("/rc o"), 5).is_empty());
     }
 
@@ -679,6 +687,7 @@ mod tests {
         }
         assert!(commands.iter().all(|entry| entry["name"] != "/quit"));
         assert!(commands.iter().all(|entry| entry["name"] != "/rc on"));
+        assert!(commands.iter().all(|entry| entry["name"] != "/rc off"));
         assert!(commands.iter().all(|entry| entry["name"] != "/web on"));
     }
 
@@ -686,6 +695,7 @@ mod tests {
     fn remote_command_allowlist_excludes_local_exit_controls() {
         assert!(remote_safe("/help"));
         assert!(remote_safe("/rc on"));
+        assert!(!remote_safe("/rc off"));
         assert!(!remote_safe("/quit"));
         assert!(!remote_safe("/exit"));
         assert!(!remote_safe("/unknown"));
@@ -719,6 +729,11 @@ mod tests {
         assert_eq!(
             enter_intent("/rc o", &remote_on, 0),
             InputIntent::Command(SlashCommand::RemoteOn)
+        );
+        let remote_off = suggestions("/rc off");
+        assert_eq!(
+            enter_intent("/rc off", &remote_off, 0),
+            InputIntent::Command(SlashCommand::RemoteOff)
         );
         let remote_prefix = suggestions("/rc");
         assert_eq!(
