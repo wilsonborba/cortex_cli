@@ -160,8 +160,8 @@ impl<T: Clone> PickerState<T> {
     pub fn render_lines(&mut self, width: u16, height: u16) -> Vec<PickerLine> {
         let cols = usize::from(width.max(20));
         let margin = if cols >= 24 { "  " } else { "" };
-        let content_width = if cols >= 100 {
-            96
+        let content_width = if cols >= 24 {
+            cols.saturating_sub(margin.len() + 2).min(144).max(16)
         } else {
             cols.saturating_sub(margin.len() + 2).max(16)
         };
