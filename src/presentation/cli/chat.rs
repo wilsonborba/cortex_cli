@@ -2767,7 +2767,7 @@ fn stats_display_lines(
                                     "Token coverage".into(),
                                     format!("{}/{} outputs", tokens.len(), page.outputs.len()),
                                 ],
-                                vec!["Total time".into(), format!("{total_ms} ms")],
+                                vec!["Total time".into(), crate::core::duration::milliseconds(total_ms)],
                                 vec![
                                     "Provider reported cost".into(),
                                     provider_cost_display(
@@ -2927,7 +2927,8 @@ fn stats_display_lines(
                                 .map_or("unreported".into(), |n| n.to_string()),
                             row["avg_latency_ms"]
                                 .as_f64()
-                                .map_or("unreported".into(), |n| format!("{n:.0} ms")),
+                                .and_then(crate::core::duration::measured_milliseconds)
+                                .unwrap_or_else(|| "unreported".into()),
                             field("avg_input_tokens"),
                             field("avg_output_tokens"),
                             row["success_rate"]
@@ -2982,7 +2983,8 @@ fn stats_display_lines(
                         ),
                         row["expected_ms"]
                             .as_u64()
-                            .map_or("unreported".into(), |n| format!("{n} ms")),
+                            .map(crate::core::duration::milliseconds)
+                            .unwrap_or_else(|| "unreported".into()),
                     ]
                 })
                 .collect();
@@ -8345,11 +8347,13 @@ mod tests {
             ))
         };
         let overview = group(StatsGroup::Overview);
-        assert!(overview.contains("1240 ms") && overview.contains("120 / 155"));
+        assert!(overview.contains("1m 44s") && overview.contains("120 / 155"));
+        assert!(group(StatsGroup::Session).contains("1m 44s"));
+        assert!(group(StatsGroup::Runs).contains("1m 1s"));
         assert!(!overview.contains("Expected timing"));
         assert!(group(StatsGroup::Session).contains("Token coverage"));
         assert!(group(StatsGroup::Runs).contains("Success"));
-        assert!(group(StatsGroup::Timing).contains("4800 ms"));
+        assert!(group(StatsGroup::Timing).contains("1h 1m 1s"));
         assert!(group(StatsGroup::Usage).contains("rolling 24 h"));
         assert_eq!(
             select_model(Some(&fixture), "cortex-t0").unwrap(),
@@ -12443,7 +12447,7 @@ mod tests {
                         stages: vec![],
                         error_number: None,
                         provider_cost: None,
-                        total_ms: 1240,
+                        total_ms: 104704,
                         tokens: Some(crate::domain::models::chat::ChatRunTokens {
                             input: 48,
                             output: 16,
@@ -12467,10 +12471,10 @@ mod tests {
                     json!({"data":{"window_hours":24,"tokens":{"input":120,"output":35,"total":155}}}),
                 ),
                 "/telemetry/stats" => Ok(
-                    json!({"data":[{"kind":{"web_mode":"fast","thinking":false},"total_runs":3,"avg_latency_ms":4800.0,"avg_input_tokens":52.0,"avg_output_tokens":18.0}]}),
+                    json!({"data":[{"kind":{"web_mode":"fast","thinking":false},"total_runs":3,"avg_latency_ms":61796.0,"avg_input_tokens":52.0,"avg_output_tokens":18.0}]}),
                 ),
                 "/telemetry/timing" => Ok(
-                    json!({"data":[{"kind":{"web_mode":"fast","thinking":false},"expected_ms":4800}]}),
+                    json!({"data":[{"kind":{"web_mode":"fast","thinking":false},"expected_ms":3661000}]}),
                 ),
                 _ => Err(ChatFailure::InvalidInput),
             }
