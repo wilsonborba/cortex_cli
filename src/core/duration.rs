@@ -5,6 +5,19 @@ pub fn elapsed(value: std::time::Duration) -> String {
 pub fn milliseconds(value: u64) -> String {
     seconds(value / 1000)
 }
+/// Telemetry durations retain useful subsecond precision and share the same
+/// seconds/minutes/hours display as approvals, saved work and background tasks.
+pub fn measured_milliseconds(value: f64) -> Option<String> {
+    if !value.is_finite() || value < 0.0 || value >= u64::MAX as f64 {
+        return None;
+    }
+    let rounded = value.round() as u64;
+    Some(if rounded < 1000 {
+        format!("{rounded} ms")
+    } else {
+        milliseconds(rounded)
+    })
+}
 pub fn seconds(value: u64) -> String {
     if value < 60 {
         format!("{value}s")
@@ -17,6 +30,22 @@ pub fn seconds(value: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn measured_stats_durations_cover_subsecond_minutes_hours_and_unreported() {
+        for (value, expected) in [
+            (0.0, "0 ms"),
+            (3.5, "4 ms"),
+            (999.0, "999 ms"),
+            (104704.0, "1m 44s"),
+            (61796.0, "1m 1s"),
+            (3661000.0, "1h 1m 1s"),
+        ] {
+            assert_eq!(measured_milliseconds(value).as_deref(), Some(expected));
+        }
+        for value in [f64::NAN, f64::INFINITY, -1.0] {
+            assert_eq!(measured_milliseconds(value), None);
+        }
+    }
     #[test]
     fn elapsed_boundaries() {
         for (n, want) in [

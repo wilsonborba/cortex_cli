@@ -2062,12 +2062,7 @@ fn show_resume_choices(
 
 /// The download route requires an authenticated Asodya session. Remote file IDs
 /// are opaque. URL path segments prevent a file ID from changing the endpoint.
-fn show_attachment(
-    surface: &mut Surface,
-    out: &mut impl Write,
-    file_id: &str,
-    file: Option<&ChatAttachment>,
-) -> io::Result<()> {
+fn attachment_presentation(file_id: &str, file: Option<&ChatAttachment>) -> (String, Vec<String>) {
     let name = file
         .and_then(|f| f.name.as_deref())
         .filter(|name| !name.trim().is_empty());
@@ -2092,8 +2087,8 @@ fn show_attachment(
     } else {
         format!(" · {}", metadata.join(" · "))
     };
-    surface.text(out, &format!("  ↳ {label}{suffix}\n"))?;
-    surface.work(&format!("  {status} · {label}{suffix}"));
+    let display = format!("{label}{suffix}");
+    let mut work = vec![format!("  {status} · {display}")];
     if !file_id.is_empty() && !matches!(file_id, "." | "..") {
         let mut url = reqwest::Url::parse(settings::GATEWAY_URL).expect("static gateway URL");
         url.set_path(settings::CORTEX_API_PATH);
@@ -2101,7 +2096,21 @@ fn show_attachment(
             .expect("HTTPS has path segments")
             .extend(["files", file_id, "content"]);
         url.query_pairs_mut().append_pair("app_id", "cortex");
-        surface.work(&format!("    Download (sign-in required) · {url}"));
+        work.push(format!("    Download (sign-in required) · {url}"));
+    }
+    (display, work)
+}
+
+fn show_attachment(
+    surface: &mut Surface,
+    out: &mut impl Write,
+    file_id: &str,
+    file: Option<&ChatAttachment>,
+) -> io::Result<()> {
+    let (display, work) = attachment_presentation(file_id, file);
+    surface.text(out, &format!("  ↳ {display}\n"))?;
+    for line in work {
+        surface.work(&line);
     }
     Ok(())
 }
@@ -2311,6 +2320,14 @@ fn begin_saved_work_page<G: ChatApi + 'static>(
                     .filter(|output| output.input_id == input.input_id)
                 {
                     let mut lines = vec![];
+                    if let Some(files) = page.input_attachments.get(&input.input_id) {
+                        let mut seen = std::collections::HashSet::new();
+                        for file in files {
+                            if seen.insert(&file.file_id) {
+                                lines.extend(attachment_presentation(&file.file_id, Some(file)).1);
+                            }
+                        }
+                    }
                     if let Some(run) = &output.run {
                         for stage in &run.stages {
                             lines.push(format!(
@@ -2767,7 +2784,7 @@ fn stats_display_lines(
                                     "Token coverage".into(),
                                     format!("{}/{} outputs", tokens.len(), page.outputs.len()),
                                 ],
-                                vec!["Total time".into(), format!("{total_ms} ms")],
+                                vec!["Total time".into(), crate::core::duration::milliseconds(total_ms)],
                                 vec![
                                     "Provider reported cost".into(),
                                     provider_cost_display(
@@ -2927,7 +2944,8 @@ fn stats_display_lines(
                                 .map_or("unreported".into(), |n| n.to_string()),
                             row["avg_latency_ms"]
                                 .as_f64()
-                                .map_or("unreported".into(), |n| format!("{n:.0} ms")),
+                                .and_then(crate::core::duration::measured_milliseconds)
+                                .unwrap_or_else(|| "unreported".into()),
                             field("avg_input_tokens"),
                             field("avg_output_tokens"),
                             row["success_rate"]
@@ -2982,7 +3000,8 @@ fn stats_display_lines(
                         ),
                         row["expected_ms"]
                             .as_u64()
-                            .map_or("unreported".into(), |n| format!("{n} ms")),
+                            .map(crate::core::duration::milliseconds)
+                            .unwrap_or_else(|| "unreported".into()),
                     ]
                 })
                 .collect();
@@ -8345,11 +8364,13 @@ mod tests {
             ))
         };
         let overview = group(StatsGroup::Overview);
-        assert!(overview.contains("1240 ms") && overview.contains("120 / 155"));
+        assert!(overview.contains("1m 44s") && overview.contains("120 / 155"));
+        assert!(group(StatsGroup::Session).contains("1m 44s"));
+        assert!(group(StatsGroup::Runs).contains("1m 1s"));
         assert!(!overview.contains("Expected timing"));
         assert!(group(StatsGroup::Session).contains("Token coverage"));
         assert!(group(StatsGroup::Runs).contains("Success"));
-        assert!(group(StatsGroup::Timing).contains("4800 ms"));
+        assert!(group(StatsGroup::Timing).contains("1h 1m 1s"));
         assert!(group(StatsGroup::Usage).contains("rolling 24 h"));
         assert_eq!(
             select_model(Some(&fixture), "cortex-t0").unwrap(),
@@ -12443,7 +12464,7 @@ mod tests {
                         stages: vec![],
                         error_number: None,
                         provider_cost: None,
-                        total_ms: 1240,
+                        total_ms: 104704,
                         tokens: Some(crate::domain::models::chat::ChatRunTokens {
                             input: 48,
                             output: 16,
@@ -12467,10 +12488,10 @@ mod tests {
                     json!({"data":{"window_hours":24,"tokens":{"input":120,"output":35,"total":155}}}),
                 ),
                 "/telemetry/stats" => Ok(
-                    json!({"data":[{"kind":{"web_mode":"fast","thinking":false},"total_runs":3,"avg_latency_ms":4800.0,"avg_input_tokens":52.0,"avg_output_tokens":18.0}]}),
+                    json!({"data":[{"kind":{"web_mode":"fast","thinking":false},"total_runs":3,"avg_latency_ms":61796.0,"avg_input_tokens":52.0,"avg_output_tokens":18.0}]}),
                 ),
                 "/telemetry/timing" => Ok(
-                    json!({"data":[{"kind":{"web_mode":"fast","thinking":false},"expected_ms":4800}]}),
+                    json!({"data":[{"kind":{"web_mode":"fast","thinking":false},"expected_ms":3661000}]}),
                 ),
                 _ => Err(ChatFailure::InvalidInput),
             }
@@ -13411,6 +13432,111 @@ mod keyed_saved_work_tests {
             .unwrap();
         assert!(earlier.prepend && !earlier.failed);
         assert_eq!(earlier.turns[0].question, "Question 1");
+        assert!(
+            earlier.turns[0]
+                .lines
+                .iter()
+                .any(|line| line.contains("@@ -2,1 +2,1 @@"))
+        );
+    }
+
+    struct AttachmentApi;
+    impl ChatApi for AttachmentApi {
+        fn send(&self, _: Option<&str>, _: &str) -> Result<Box<dyn Read + Send>, ChatFailure> {
+            panic!("attachment replay cannot generate")
+        }
+        fn chats(&self) -> Result<Vec<crate::domain::models::chat::ChatSummary>, ChatFailure> {
+            Ok(vec![])
+        }
+        fn history(&self, id: &str) -> Result<ChatPage, ChatFailure> {
+            self.history_page(id, None, 20)
+        }
+        fn history_page(
+            &self,
+            id: &str,
+            before: Option<&str>,
+            limit: u32,
+        ) -> Result<ChatPage, ChatFailure> {
+            let mut page = OlderApi.history_page(id, before, limit)?;
+            let input = if before.is_some() {
+                "30000000-0000-4000-8000-000000000001"
+            } else {
+                "30000000-0000-4000-8000-000000000005"
+            };
+            let files = serde_json::from_value(json!([
+                {"file_id":"50000000-0000-4000-8000-000000000001","name":"Review brief.doc","content_type":"application/msword","size_bytes":1450},
+                {"file_id":"50000000-0000-4000-8000-000000000002","name":"numbers.csv","content_type":"text/csv","size_bytes":32}
+            ])).unwrap();
+            page.input_attachments.insert(input.into(), files);
+            Ok(page)
+        }
+        fn public_work(
+            &self,
+            chat: &str,
+            output: &str,
+            after: i64,
+            after_actions: i64,
+        ) -> Result<crate::domain::models::public_work::WorkPage, ChatFailure> {
+            DurableApi.public_work(chat, output, after, after_actions)
+        }
+        fn reconnect(&self, _: &str, _: &str, _: u64) -> Result<Box<dyn Read + Send>, ChatFailure> {
+            panic!("attachment replay cannot attach executor")
+        }
+        fn cancel(&self, _: &str, _: &str) -> Result<(), ChatFailure> {
+            panic!("attachment replay cannot cancel")
+        }
+    }
+
+    #[test]
+    fn retained_output_and_earlier_input_keep_named_authenticated_attachment_links() {
+        let chat = "10000000-0000-4000-8000-000000000001";
+        let first = begin_saved_work(Arc::new(AttachmentApi), chat.into())
+            .receiver
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        let latest = first
+            .turns
+            .iter()
+            .find(|turn| turn.question == "Question 5")
+            .unwrap();
+        for marker in [
+            "Attached · Review brief.doc · application/msword · 1450 B",
+            "Attached · numbers.csv · text/csv · 32 B",
+            "/files/50000000-0000-4000-8000-000000000001/content?app_id=cortex",
+            "/files/50000000-0000-4000-8000-000000000002/content?app_id=cortex",
+            "Download (sign-in required)",
+        ] {
+            assert!(
+                latest.lines.iter().any(|line| line.contains(marker)),
+                "missing {marker}"
+            );
+        }
+        assert!(
+            first
+                .turns
+                .iter()
+                .filter(|turn| turn.question != "Question 5")
+                .all(|turn| !turn.lines.iter().any(|line| line.contains("numbers.csv")))
+        );
+
+        let earlier = begin_saved_work_page(Arc::new(AttachmentApi), chat.into(), first.before)
+            .receiver
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert!(earlier.prepend && !earlier.failed);
+        assert_eq!(earlier.turns[0].question, "Question 1");
+        assert!(
+            earlier.turns[0]
+                .lines
+                .iter()
+                .any(|line| line.contains("Review brief.doc"))
+        );
+        assert!(
+            earlier.turns[0]
+                .lines
+                .iter()
+                .any(|line| line.contains("Download (sign-in required)"))
+        );
         assert!(
             earlier.turns[0]
                 .lines
