@@ -360,6 +360,7 @@ struct RemoteTurnState {
     command_id: Option<u64>,
     outcome: Option<RemoteTurnOutcome>,
     terminal_taken: bool,
+    parent_error_published: bool,
     binding_pending: bool,
     binding_result: Option<bool>,
 }
@@ -384,6 +385,7 @@ impl RemoteTurnContext {
                 command_id,
                 outcome: None,
                 terminal_taken: false,
+                parent_error_published: false,
                 binding_pending: false,
                 binding_result: None,
             })),
@@ -485,6 +487,16 @@ impl RemoteTurnContext {
         }
     }
 
+    fn mark_parent_error_published(&self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.parent_error_published {
+            false
+        } else {
+            state.parent_error_published = true;
+            true
+        }
+    }
+
     fn record(&self, outcome: RemoteTurnOutcome) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         if !state.terminal_taken && state.outcome.is_none() {
@@ -567,6 +579,52 @@ fn publish_turn_terminal(publisher: Option<&RemotePublisher>, context: Option<&R
     }
 }
 
+fn is_transient_remote_error(error: &ChatFailure) -> bool {
+    matches!(
+        error,
+        ChatFailure::Connection
+            | ChatFailure::IncompleteStream
+            | ChatFailure::HttpStatus(500 | 502 | 503 | 504)
+            | ChatFailure::Rejected(Some(500 | 502 | 503 | 504))
+    )
+}
+
+fn is_permanent_remote_session_error(error: &ChatFailure) -> bool {
+    matches!(
+        error,
+        ChatFailure::Unauthorized | ChatFailure::ChatDeleted | ChatFailure::Rejected(Some(404 | 410))
+    )
+}
+
+fn deliver_remote_event_with_retry(
+    mut post: impl FnMut(&Value) -> Result<(), ChatFailure>,
+    payload: &Value,
+    failed: &AtomicBool,
+    mut wait: impl FnMut(Duration),
+) -> bool {
+    for attempt in 0..2 {
+        match post(payload) {
+            Ok(()) => {
+                failed.store(false, Ordering::Relaxed);
+                return true;
+            }
+            Err(error) if is_permanent_remote_session_error(&error) => {
+                failed.store(true, Ordering::Relaxed);
+                return false;
+            }
+            Err(error) if is_transient_remote_error(&error) && attempt == 0 => {
+                wait(Duration::from_millis(150));
+            }
+            Err(_) => {
+                // Keep publisher active for later events (accept, answer_part,
+                // parent_error, turn_end) instead of latching failed permanently.
+                return false;
+            }
+        }
+    }
+    false
+}
+
 fn deliver_terminal_with_retry(
     payload: &Value,
     mut deliver: impl FnMut(&Value) -> Result<(), ChatFailure>,
@@ -632,10 +690,8 @@ impl RemotePublisher {
         if self.failed.load(Ordering::Relaxed) {
             return;
         }
-        if self
-            .sender
-            .try_send(PublishMessage::Event(kind, payload))
-            .is_err()
+        if let Err(mpsc::TrySendError::Disconnected(_)) =
+            self.sender.try_send(PublishMessage::Event(kind, payload))
         {
             self.failed.store(true, Ordering::Relaxed);
         }
@@ -1454,12 +1510,22 @@ impl RemoteSessionGuard {
                 while let Ok(message) = publish_receiver.recv() {
                     match message {
                         PublishMessage::Event(kind, payload) => {
-                            if !publish_failed.load(Ordering::Relaxed)
-                                && publish_api
-                                    .post_remote_event(&publish_session, kind, payload, None)
-                                    .is_err()
-                            {
-                                publish_failed.store(true, Ordering::Relaxed);
+                            if !publish_failed.load(Ordering::Relaxed) {
+                                deliver_remote_event_with_retry(
+                                    |body| {
+                                        publish_api
+                                            .post_remote_event(
+                                                &publish_session,
+                                                kind,
+                                                body.clone(),
+                                                None,
+                                            )
+                                            .map(|_| ())
+                                    },
+                                    &payload,
+                                    &publish_failed,
+                                    thread::sleep,
+                                );
                             }
                         }
                         PublishMessage::Terminal(payload) => {
@@ -1722,6 +1788,7 @@ fn resume_menu(chats: &[crate::domain::models::chat::ChatSummary]) -> String {
     lines.join("\n")
 }
 
+#[allow(dead_code)]
 fn resume_local_date(raw: &str) -> String {
     use chrono::Datelike;
     match chrono::DateTime::parse_from_rfc3339(raw) {
@@ -1737,6 +1804,7 @@ fn resume_local_date(raw: &str) -> String {
         Err(_) => "Date unavailable".into(),
     }
 }
+#[allow(dead_code)]
 fn resume_title(text: &str, cells: usize) -> String {
     use unicode_width::UnicodeWidthStr;
     let text = clean(text).split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1749,6 +1817,7 @@ fn resume_title(text: &str, cells: usize) -> String {
         format!("{}…", clipped(text, cells - 1))
     }
 }
+#[allow(dead_code)]
 fn resume_menu_lines(
     list: &[&crate::domain::models::chat::ChatSummary],
     selected: usize,
@@ -1824,21 +1893,7 @@ fn resume_menu_lines(
         .collect()
 }
 
-fn draw_resume_menu(
-    out: &mut impl Write,
-    list: &[&crate::domain::models::chat::ChatSummary],
-    picker: &ResumePicker,
-    frame: &mut terminal::ModalFrame,
-) -> io::Result<()> {
-    let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
-    frame.paint(
-        out,
-        resume_menu_lines(list, picker.selected, &picker.query, width, height),
-        width,
-        height,
-    )
-}
-
+#[allow(dead_code)]
 #[derive(Default)]
 struct ResumePicker {
     query: String,
@@ -1846,6 +1901,7 @@ struct ResumePicker {
     navigated: bool,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, PartialEq, Eq)]
 enum ResumeSelection {
     Cancelled,
@@ -1853,6 +1909,7 @@ enum ResumeSelection {
     Chat(String),
 }
 
+#[allow(dead_code)]
 impl ResumePicker {
     fn key(
         &mut self,
@@ -1931,6 +1988,7 @@ impl ResumePicker {
     }
 }
 
+#[allow(dead_code)]
 fn resume_matches<'a>(
     chats: &'a [crate::domain::models::chat::ChatSummary],
     query: &str,
@@ -1947,6 +2005,7 @@ fn resume_matches<'a>(
         .collect()
 }
 
+#[allow(dead_code)]
 fn resume_number(query: &str, count: usize) -> Option<usize> {
     query
         .parse::<usize>()
@@ -1954,6 +2013,7 @@ fn resume_number(query: &str, count: usize) -> Option<usize> {
         .filter(|number| *number <= count)
 }
 
+#[allow(dead_code)]
 fn resume_query_selection(
     chats: &[crate::domain::models::chat::ChatSummary],
     query: &str,
@@ -1968,12 +2028,84 @@ fn resume_query_selection(
     }
 }
 
+fn build_resume_picker_state(
+    chats: &[crate::domain::models::chat::ChatSummary],
+    now: chrono::DateTime<chrono::Local>,
+    colour: bool,
+) -> super::picker::PickerState<Option<String>> {
+    use super::picker::{PickerConfig, PickerItem, PickerState, format_relative_timestamp};
+    let narrow = crossterm::terminal::size()
+        .map(|(w, _)| w < 64)
+        .unwrap_or(false);
+    let items = chats
+        .iter()
+        .take(32)
+        .map(|chat| {
+            let title = clean(&chat.title)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let title = if title.is_empty() {
+                "Untitled".to_owned()
+            } else {
+                title
+            };
+            let rel_date = format_relative_timestamp(&chat.updated_at, now, narrow);
+            let mut meta = Vec::new();
+            if let Some(model) = chat.model_id.as_deref().filter(|m| !m.is_empty()) {
+                meta.push(clean(model));
+            }
+            if let Some(effort) = chat.effort_override.as_deref().filter(|e| !e.is_empty()) {
+                meta.push(clean(effort));
+            }
+            let short_id = chat.session_id.get(..8).unwrap_or(&chat.session_id);
+            meta.push(format!("#{short_id}"));
+            meta.push(format!("Updated {rel_date}"));
+            PickerItem {
+                title,
+                right_label: rel_date,
+                preview: meta.join(" · "),
+                search_text: format!(
+                    "{} {} {}",
+                    chat.title,
+                    chat.session_id,
+                    chat.model_id.as_deref().unwrap_or("")
+                ),
+                section: None,
+                active: false,
+                value: Some(chat.session_id.clone()),
+            }
+        })
+        .collect::<Vec<_>>();
+    let count = items.len();
+    PickerState::new(
+        PickerConfig {
+            title: "Saved conversations".to_owned(),
+            count_label: Some(format!("{count} recent")),
+            searchable: true,
+            pinned_first: Some(PickerItem {
+                title: "New conversation".to_owned(),
+                right_label: String::new(),
+                preview: "Start a fresh conversation without modifying saved chats".to_owned(),
+                search_text: "new".to_owned(),
+                section: None,
+                active: false,
+                value: None,
+            }),
+            empty_message: "No matching saved conversations.".to_owned(),
+            hint_wide: "Type to filter · ↑↓ / PgUp PgDn · Enter open · Esc back".to_owned(),
+            hint_narrow: "Filter · ↑↓ · Enter · Esc".to_owned(),
+            colour,
+        },
+        items,
+    )
+}
+
 fn pick_resume_interactive(
     chats: &[crate::domain::models::chat::ChatSummary],
     out: &mut impl Write,
 ) -> io::Result<Option<Option<String>>> {
-    let list: Vec<_> = chats.iter().take(12).collect();
-    if list.is_empty() {
+    if chats.is_empty() {
         return Ok(None);
     }
     if !io::stdin().is_terminal() {
@@ -1994,24 +2126,16 @@ fn pick_resume_interactive(
             .map_err(io::Error::other);
     }
 
-    terminal::modal(out, |out| -> io::Result<Option<Option<String>>> {
-        let mut picker = ResumePicker::default();
-        let mut drawn = terminal::ModalFrame::default();
-        loop {
-            let list = resume_matches(chats, &picker.query);
-            draw_resume_menu(out, &list, &picker, &mut drawn)?;
-            let Event::Key(key) = crossterm::event::read()? else {
-                continue;
-            };
-            if let Some(selection) = picker.key(chats, key) {
-                return Ok(match selection {
-                    ResumeSelection::Cancelled => None,
-                    ResumeSelection::New => Some(None),
-                    ResumeSelection::Chat(id) => Some(Some(id)),
-                });
-            }
-        }
-    })
+    let state = build_resume_picker_state(
+        chats,
+        chrono::Local::now(),
+        std::env::var_os("NO_COLOR").is_none(),
+    );
+    match super::picker::run_inline_picker(out, state)? {
+        super::picker::PickerOutcome::Selected(target) => Ok(Some(target)),
+        super::picker::PickerOutcome::Secondary(_, _)
+        | super::picker::PickerOutcome::Cancelled => Ok(None),
+    }
 }
 
 fn show_resume_choices(
@@ -2397,7 +2521,7 @@ fn render_history(page: &ChatPage, surface: &mut Surface, out: &mut impl Write) 
             _ => "Input",
         };
         surface.begin_input_turn(out, source)?;
-        surface.text(out, &format!("{}\n", clean(&input.text)))?;
+        surface.user_prompt_text(out, &input.text)?;
         if let Some(files) = page.input_attachments.get(&input.input_id) {
             for file in files {
                 show_attachment(surface, out, &file.file_id, Some(file))?;
@@ -3039,6 +3163,295 @@ fn stats_summary(lines: &[StatsDisplayLine]) -> String {
     text.join("\n")
 }
 
+fn pick_model_interactive(
+    api: &dyn ChatApi,
+    selected: Option<&str>,
+    out: &mut impl Write,
+) -> io::Result<Option<String>> {
+    use super::picker::{PickerConfig, PickerItem, PickerOutcome, PickerState, run_inline_picker};
+    let value = api
+        .model_catalog()
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let data = &value["data"];
+    let Some(models) = data["models"].as_array() else {
+        return Err(io::Error::other("Model catalog is unavailable."));
+    };
+    let default_id = data["default_model_id"].as_str();
+    let items = models
+        .iter()
+        .filter_map(|model| {
+            let id = model["id"].as_str()?.to_owned();
+            let name = model["name"].as_str().unwrap_or(&id).to_owned();
+            let ctx = model["context_tokens"]
+                .as_u64()
+                .map(|tokens| format!("{tokens} ctx"))
+                .unwrap_or_default();
+            let caps = model["capabilities"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|c| c.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                })
+                .unwrap_or_default();
+            let active = selected == Some(id.as_str())
+                || (selected.is_none() && default_id == Some(id.as_str()));
+            let preview = [clean(&name), caps]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            Some(PickerItem {
+                title: id.clone(),
+                right_label: ctx,
+                preview,
+                search_text: format!("{id} {name}"),
+                section: None,
+                active,
+                value: id,
+            })
+        })
+        .collect::<Vec<_>>();
+    let state = PickerState::new(
+        PickerConfig {
+            title: "Select Cortex model".to_owned(),
+            count_label: Some(format!("{} models", items.len())),
+            searchable: true,
+            pinned_first: None,
+            empty_message: "No matching models.".to_owned(),
+            hint_wide: "Type to filter · ↑↓ choose · Enter select · Esc cancel".to_owned(),
+            hint_narrow: "Filter · ↑↓ · Enter · Esc".to_owned(),
+            colour: std::env::var_os("NO_COLOR").is_none(),
+        },
+        items,
+    );
+    match run_inline_picker(out, state)? {
+        PickerOutcome::Selected(id) => Ok(Some(id)),
+        PickerOutcome::Secondary(_, _) | PickerOutcome::Cancelled => Ok(None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pick_settings_interactive(
+    command_api: Option<&dyn ChatApi>,
+    remote_api: Option<&Arc<CortexClient>>,
+    remote: &mut Option<RemoteSessionGuard>,
+    publisher: &mut Option<RemotePublisher>,
+    agent_options: &mut AgentOptions,
+    mode: ExecutionMode,
+    chat_id: Option<&str>,
+    out: &mut impl Write,
+) -> io::Result<String> {
+    use super::picker::{PickerConfig, PickerItem, PickerOutcome, PickerState, run_inline_picker};
+    #[derive(Clone, Copy)]
+    enum SettingKey {
+        Model,
+        Effort,
+        Web,
+        Memory,
+        Thinking,
+        AutoUpdate,
+        RemoteControl,
+        Permissions,
+    }
+    let mut selected = 0usize;
+    loop {
+        let model_val = agent_options
+            .model_id
+            .as_deref()
+            .unwrap_or("account default")
+            .to_owned();
+        let effort_val = agent_options
+            .effort
+            .as_deref()
+            .unwrap_or("account default")
+            .to_owned();
+        let web_val = if agent_options.needs_web {
+            format!("on ({})", agent_options.web_mode)
+        } else {
+            "off".to_owned()
+        };
+        let memory_val = if agent_options.use_memory { "on" } else { "off" };
+        let thinking_val = if agent_options.thinking { "on" } else { "off" };
+        let auto_update_val = if super::update::auto_update_enabled() {
+            "on"
+        } else {
+            "off"
+        };
+        let remote_val = if remote.is_some() { "on" } else { "off" };
+        let items = vec![
+            PickerItem {
+                title: "Model".to_owned(),
+                right_label: model_val.clone(),
+                preview: "Open Cortex model picker for the next prompt".to_owned(),
+                search_text: "model".to_owned(),
+                section: None,
+                active: false,
+                value: SettingKey::Model,
+            },
+            PickerItem {
+                title: "Effort".to_owned(),
+                right_label: effort_val.clone(),
+                preview: "Enter cycles low · medium · high".to_owned(),
+                search_text: "effort".to_owned(),
+                section: None,
+                active: false,
+                value: SettingKey::Effort,
+            },
+            PickerItem {
+                title: "Web search".to_owned(),
+                right_label: web_val.clone(),
+                preview: "Enter cycles off · fast · medium · deep".to_owned(),
+                search_text: "web".to_owned(),
+                section: None,
+                active: agent_options.needs_web,
+                value: SettingKey::Web,
+            },
+            PickerItem {
+                title: "Memory".to_owned(),
+                right_label: memory_val.to_owned(),
+                preview: "Enter toggles conversation memory on or off".to_owned(),
+                search_text: "memory".to_owned(),
+                section: None,
+                active: agent_options.use_memory,
+                value: SettingKey::Memory,
+            },
+            PickerItem {
+                title: "Thinking".to_owned(),
+                right_label: thinking_val.to_owned(),
+                preview: "Enter toggles extended reasoning".to_owned(),
+                search_text: "thinking".to_owned(),
+                section: None,
+                active: agent_options.thinking,
+                value: SettingKey::Thinking,
+            },
+            PickerItem {
+                title: "Auto-update".to_owned(),
+                right_label: auto_update_val.to_owned(),
+                preview: "Enter toggles automatic CLI updates".to_owned(),
+                search_text: "auto update".to_owned(),
+                section: None,
+                active: super::update::auto_update_enabled(),
+                value: SettingKey::AutoUpdate,
+            },
+            PickerItem {
+                title: "Phone control".to_owned(),
+                right_label: remote_val.to_owned(),
+                preview: "Enter connects or disconnects phone relay (/rc)".to_owned(),
+                search_text: "phone remote rc".to_owned(),
+                section: None,
+                active: remote.is_some(),
+                value: SettingKey::RemoteControl,
+            },
+            PickerItem {
+                title: "Permissions".to_owned(),
+                right_label: mode.label().to_owned(),
+                preview: "Host permission mode is set at CLI startup".to_owned(),
+                search_text: "permissions".to_owned(),
+                section: None,
+                active: false,
+                value: SettingKey::Permissions,
+            },
+        ];
+        let mut state = PickerState::new(
+            PickerConfig {
+                title: "Session settings".to_owned(),
+                count_label: None,
+                searchable: false,
+                pinned_first: None,
+                empty_message: String::new(),
+                hint_wide: "↑↓ choose · Enter change/toggle · Esc done".to_owned(),
+                hint_narrow: "↑↓ · Enter toggle · Esc".to_owned(),
+                colour: std::env::var_os("NO_COLOR").is_none(),
+            },
+            items,
+        );
+        state.selected = selected.min(7);
+        match run_inline_picker(out, state)? {
+            PickerOutcome::Cancelled | PickerOutcome::Secondary(_, _) => {
+                return Ok(current_settings_text(
+                    agent_options,
+                    mode,
+                    remote.is_some(),
+                    super::update::auto_update_enabled(),
+                ));
+            }
+            PickerOutcome::Selected(key) => match key {
+                SettingKey::Model => {
+                    selected = 0;
+                    if let Some(api) = command_api
+                        && let Ok(Some(id)) =
+                            pick_model_interactive(api, agent_options.model_id.as_deref(), out)
+                    {
+                        agent_options.model_id = Some(id);
+                    }
+                }
+                SettingKey::Effort => {
+                    selected = 1;
+                    let next = match agent_options.effort.as_deref() {
+                        Some("low") => "medium",
+                        Some("medium") => "high",
+                        _ => "low",
+                    };
+                    agent_options.effort = Some(next.to_owned());
+                    if let (Some(api), Some(id)) = (command_api, chat_id) {
+                        let _ = api.update_chat_settings(id, &json!({ "effort_override": next }));
+                    }
+                }
+                SettingKey::Web => {
+                    selected = 2;
+                    if !agent_options.needs_web {
+                        agent_options.needs_web = true;
+                        agent_options.web_mode = "fast".to_owned();
+                    } else {
+                        match agent_options.web_mode.as_str() {
+                            "fast" => agent_options.web_mode = "medium".to_owned(),
+                            "medium" => agent_options.web_mode = "deep".to_owned(),
+                            _ => agent_options.needs_web = false,
+                        }
+                    }
+                }
+                SettingKey::Memory => {
+                    selected = 3;
+                    agent_options.use_memory = !agent_options.use_memory;
+                    let scope = if agent_options.use_memory { "local" } else { "off" };
+                    agent_options.memory_scope = Some(scope.to_owned());
+                }
+                SettingKey::Thinking => {
+                    selected = 4;
+                    agent_options.thinking = !agent_options.thinking;
+                }
+                SettingKey::AutoUpdate => {
+                    selected = 5;
+                    let next = !super::update::auto_update_enabled();
+                    let _ = super::update::set_auto_update_enabled(next);
+                }
+                SettingKey::RemoteControl => {
+                    selected = 6;
+                    if remote.is_some() {
+                        *publisher = None;
+                        remote.take();
+                    } else if let Some(api) = remote_api
+                        && let Ok(mut session) = RemoteSessionGuard::register(api.clone())
+                    {
+                        let ok = chat_id.is_none_or(|id| session.bind_chat(id).is_ok());
+                        if ok {
+                            let next_pub = session.publisher.clone();
+                            publish_command_catalog(&next_pub);
+                            *publisher = Some(next_pub);
+                            *remote = Some(session);
+                        }
+                    }
+                }
+                SettingKey::Permissions => {
+                    selected = 7;
+                }
+            },
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_slash(
     command: SlashCommand,
@@ -3174,13 +3587,40 @@ fn execute_slash(
             ),
             SlashCommand::Attach(_) => ("Use /attach <file path> in the local terminal.".to_owned(), "unsupported"),
             SlashCommand::Settings => {
-                let current = current_settings_text(agent_options, mode, remote.is_some(), super::update::auto_update_enabled());
-                let (defaults, status) = match command_api.map(|api| api.account_settings()) {
-                    Some(Ok(value)) => (account_defaults_text(&value["data"]), "completed"),
-                    Some(Err(error)) => (format!("Could not load defaults for new chats: {error}"), "failed"),
-                    None => ("Defaults for new chats require an authenticated Cortex session.".to_owned(), "failed"),
-                };
-                (format!("{current}\n\n{defaults}"), status)
+                if !remote_request && io::stdin().is_terminal() {
+                    surface.clear(out)?;
+                    let summary = pick_settings_interactive(
+                        command_api,
+                        remote_api,
+                        remote,
+                        publisher,
+                        agent_options,
+                        mode,
+                        chat_id,
+                        out,
+                    )?;
+                    (summary, "completed")
+                } else {
+                    let current = current_settings_text(
+                        agent_options,
+                        mode,
+                        remote.is_some(),
+                        super::update::auto_update_enabled(),
+                    );
+                    let (defaults, status) = match command_api.map(|api| api.account_settings()) {
+                        Some(Ok(value)) => (account_defaults_text(&value["data"]), "completed"),
+                        Some(Err(error)) => (
+                            format!("Could not load defaults for new chats: {error}"),
+                            "failed",
+                        ),
+                        None => (
+                            "Defaults for new chats require an authenticated Cortex session."
+                                .to_owned(),
+                            "failed",
+                        ),
+                    };
+                    (format!("{current}\n\n{defaults}"), status)
+                }
             }
             SlashCommand::SetDefault(field, value) => {
                 let patch = account_default_patch(field, &value);
@@ -3219,7 +3659,33 @@ fn execute_slash(
                 (format!("Effort for the next prompt set to {level}."), "completed")
             }
             SlashCommand::Stats(_) => unreachable!("handled above"),
-            SlashCommand::Models => (model_summary(command_api, agent_options.model_id.as_deref()), "completed"),
+            SlashCommand::Models => {
+                if !remote_request
+                    && io::stdin().is_terminal()
+                    && let Some(api) = command_api
+                {
+                    surface.clear(out)?;
+                    match pick_model_interactive(api, agent_options.model_id.as_deref(), out) {
+                        Ok(Some(id)) => {
+                            agent_options.model_id = Some(id.clone());
+                            (
+                                format!("Selected model for the next prompt: {id}."),
+                                "completed",
+                            )
+                        }
+                        Ok(None) => ("Model selection unchanged.".to_owned(), "completed"),
+                        Err(_) => (
+                            model_summary(command_api, agent_options.model_id.as_deref()),
+                            "completed",
+                        ),
+                    }
+                } else {
+                    (
+                        model_summary(command_api, agent_options.model_id.as_deref()),
+                        "completed",
+                    )
+                }
+            }
             SlashCommand::SelectModel(id) if id == "openrouter" || id.starts_with("openrouter ") => (
                 openrouter_model_summary(command_api, id.strip_prefix("openrouter").unwrap_or_default()), "completed"),
             SlashCommand::SelectModel(id) => match select_model(command_api, &id) {
@@ -3723,6 +4189,27 @@ fn spawn_turn<G: ChatApi + 'static>(
             telemetry.chat_result(result);
         }
         if let Err(error) = result {
+            if let Some(context) = turn_context {
+                context.record_failure(error);
+                if state.output_id.is_none()
+                    && !matches!(
+                        error,
+                        ChatFailure::Connection | ChatFailure::IncompleteStream
+                    )
+                    && context.mark_parent_error_published()
+                {
+                    let turn_id = context.turn_id();
+                    publish_turn_event(
+                        publisher,
+                        RemoteEventKind::Progress,
+                        json!({
+                            "stage": "parent_error",
+                            "message": clean(&error.to_string()),
+                        }),
+                        turn_id.as_deref(),
+                    );
+                }
+            }
             let _ = sender.send(Err(error));
         }
     });
@@ -3810,6 +4297,27 @@ fn spawn_reconnect_turn<G: ChatApi + 'static>(
             telemetry.chat_result(result);
         }
         if let Err(error) = result {
+            if let Some(context) = turn_context {
+                context.record_failure(error);
+                if state.output_id.is_none()
+                    && !matches!(
+                        error,
+                        ChatFailure::Connection | ChatFailure::IncompleteStream
+                    )
+                    && context.mark_parent_error_published()
+                {
+                    let turn_id = context.turn_id();
+                    publish_turn_event(
+                        publisher.as_ref(),
+                        RemoteEventKind::Progress,
+                        json!({
+                            "stage": "parent_error",
+                            "message": clean(&error.to_string()),
+                        }),
+                        turn_id.as_deref(),
+                    );
+                }
+            }
             let _ = sender.send(Err(error));
         }
     });
@@ -5910,6 +6418,45 @@ fn apply_chat_preferences(
     }
 }
 
+#[derive(Default)]
+struct PasteStore {
+    next_id: usize,
+    entries: Vec<(String, String)>,
+}
+
+impl PasteStore {
+    fn add(&mut self, text: &str) -> String {
+        let line_count = text.lines().count();
+        if line_count > 5 || text.len() > 600 {
+            self.next_id += 1;
+            let placeholder = format!(
+                "[Pasted text #{} · +{} lines · Ctrl+O to inspect]",
+                self.next_id,
+                line_count.max(1)
+            );
+            self.entries.push((placeholder.clone(), text.to_owned()));
+            placeholder
+        } else {
+            text.to_owned()
+        }
+    }
+
+    fn expand(&mut self, input: &str) -> (String, String) {
+        let display = input.to_owned();
+        let mut expanded = input.to_owned();
+        for (placeholder, original) in self.entries.drain(..) {
+            if expanded.contains(&placeholder) {
+                expanded = expanded.replace(&placeholder, &original);
+            }
+        }
+        (display, expanded)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
 fn interactive<G: ChatApi + 'static>(
     api: Arc<G>,
     mut chat: Option<String>,
@@ -6026,6 +6573,7 @@ fn interactive<G: ChatApi + 'static>(
     let mut saved_work_loading = false;
     let mut background_tasks = super::background::Tasks::default();
     let mut editor = Editor::default();
+    let mut paste_store = PasteStore::default();
     let mut command_selection = slash::Selection::default();
     let mut remote_connect_offer = false;
     let mut resume_choices = Vec::new();
@@ -6825,12 +7373,14 @@ fn interactive<G: ChatApi + 'static>(
                                 surface.error(out, &error.to_string())?;
                                 if let Some(context) = active_remote_turn.as_ref() {
                                     context.record_failure(error);
-                                    publish_turn_event(
-                                        remote.as_ref().map(|session| &session.publisher),
-                                        RemoteEventKind::Progress,
-                                        json!({"stage":"parent_error","message":error.to_string()}),
-                                        context.turn_id().as_deref(),
-                                    );
+                                    if context.mark_parent_error_published() {
+                                        publish_turn_event(
+                                            remote.as_ref().map(|session| &session.publisher),
+                                            RemoteEventKind::Progress,
+                                            json!({"stage":"parent_error","message":clean(&error.to_string())}),
+                                            context.turn_id().as_deref(),
+                                        );
+                                    }
                                 }
                                 let child_live = child_tracker
                                     .as_ref()
@@ -7101,7 +7651,7 @@ fn interactive<G: ChatApi + 'static>(
             };
             surface.work_turn(&prompt.text);
             surface.begin_input_turn(out, prompt.source)?;
-            surface.text(out, &format!("{}\n", clean(&prompt.text)))?;
+            surface.user_prompt_text(out, &prompt.text)?;
             for file_id in &prompt.file_ids {
                 let metadata = prompt.attachments.iter().find(|f| &f.file_id == file_id);
                 show_attachment(&mut surface, out, file_id, metadata)?;
@@ -7115,7 +7665,10 @@ fn interactive<G: ChatApi + 'static>(
                 api.clone(),
                 chat.clone(),
                 AgentInput {
-                    options: agent_options.clone(),
+                    options: AgentOptions {
+                        permissions_mode: Some(mode.env_mode()),
+                        ..agent_options.clone()
+                    },
                     text: prompt.text,
                     file_ids: prompt.file_ids,
                     workspace_context_file_id: prepared_context.file_id,
@@ -7149,6 +7702,7 @@ fn interactive<G: ChatApi + 'static>(
                 r.listener_online.load(Ordering::Relaxed)
                     && !r.publisher.failed.load(Ordering::Relaxed)
             }));
+            surface.set_permission_mode(mode);
             surface.set_runtime_metadata(
                 agent_options.model_id.as_deref().unwrap_or("default model"),
                 agent_options.effort.as_deref().unwrap_or("default effort"),
@@ -7177,7 +7731,18 @@ fn interactive<G: ChatApi + 'static>(
             surface.clear(out)?;
             return surface.text(out, "\n");
         }
-        if !event::poll(Duration::from_millis(100))? {
+        let poll_timeout = if recording.is_some() || voice_job.is_some() {
+            Duration::from_millis(100)
+        } else if receiver.is_some() || background_tasks.active() > 0 {
+            if started.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
+                Duration::from_millis(125)
+            } else {
+                Duration::from_millis(1000)
+            }
+        } else {
+            Duration::from_millis(500)
+        };
+        if !event::poll(poll_timeout)? {
             continue;
         }
         dirty = true;
@@ -7189,7 +7754,11 @@ fn interactive<G: ChatApi + 'static>(
             }
             Event::Paste(text) if receiver.is_none() => {
                 surface.close_stats();
-                editor.insert(&text);
+                let inserted = paste_store.add(&text);
+                if inserted != text {
+                    surface.work(&format!("  {inserted}\n{text}"));
+                }
+                editor.insert(&inserted);
             }
             Event::Key(key)
                 if !cfg!(target_os = "android")
@@ -7681,10 +8250,12 @@ fn interactive<G: ChatApi + 'static>(
                                             out,
                                             "\nStarted a new conversation.\n",
                                         )?;
+                                        paste_store.clear();
                                     }
                                     SlashAction::Resume(target) => {
                                         resume_choices.clear();
                                         local_attachments.clear();
+                                        paste_store.clear();
                                         pending_context_files = None;
                                         context_uploaded = context.text.is_empty();
                                         switch_to_conversation(
@@ -7766,10 +8337,11 @@ fn interactive<G: ChatApi + 'static>(
                             }
                         };
                         editor.take();
+                        let (display_text, text) = paste_store.expand(&text);
                         pending_context_files = None;
-                        surface.work_turn(&text);
+                        surface.work_turn(&display_text);
                         surface.begin_user_turn(out)?;
-                        surface.text(out, &format!("{}\n", clean(&text)))?;
+                        surface.user_prompt_text(out, &display_text)?;
                         for file in local_attachments.drain(..) {
                             show_attachment(&mut surface, out, &file.file_id, Some(&file))?;
                             file_ids.push(file.file_id);
@@ -7802,6 +8374,7 @@ fn interactive<G: ChatApi + 'static>(
                                 // prompts cannot answer one, so they never do.
                                 options: AgentOptions {
                                     decisions: mode != ExecutionMode::Full,
+                                    permissions_mode: Some(mode.env_mode()),
                                     ..agent_options.clone()
                                 },
                                 text,
@@ -13708,7 +14281,7 @@ mod heartbeat_indicator_render_tests {
         let text = String::from_utf8_lossy(&normal);
         assert!(!text.contains("Local execution connection"));
         assert!(text.contains("Local actions paused"));
-        assert!(text.contains("Remote off"));
+        assert!(!text.contains("Remote off"));
         surface.latest_work(true);
         let mut logs = vec![];
         surface
@@ -13886,12 +14459,12 @@ mod remote_off_disconnect_tests {
 
         let (out, frame, has_remote, has_pub) = run(SlashCommand::RemoteOff, "/rc off");
         assert!(out.contains("Phone control is already disabled."));
-        assert!(frame.contains("Remote off"));
+        assert!(!frame.contains("Remote off") && !frame.contains("Phone"));
         assert!(!has_remote && !has_pub);
 
         let (out, frame, has_remote, has_pub) = run(SlashCommand::RemoteOn, "/rc on");
         assert!(out.contains("Phone control is enabled for this session."));
-        assert!(frame.contains("Remote connected"));
+        assert!(frame.contains("Phone connected"));
         assert!(has_remote && has_pub);
         assert_eq!(registered.load(Ordering::SeqCst), 1);
 
@@ -13900,26 +14473,202 @@ mod remote_off_disconnect_tests {
 
         let (out, frame, has_remote, has_pub) = run(SlashCommand::RemoteOff, "/rc off");
         assert!(out.contains("Phone control is disabled for this session."));
-        assert!(frame.contains("Remote off"));
+        assert!(!frame.contains("Remote off") && !frame.contains("Phone"));
         assert!(!has_remote && !has_pub);
         assert_eq!(unregistered.load(Ordering::SeqCst), 1);
 
         let (out, frame, _, _) = run(SlashCommand::RemoteOff, "/rc off");
         assert!(out.contains("Phone control is already disabled."));
-        assert!(frame.contains("Remote off"));
+        assert!(!frame.contains("Remote off") && !frame.contains("Phone"));
         assert_eq!(unregistered.load(Ordering::SeqCst), 1);
 
         let (out, frame, _, _) = run(SlashCommand::RemoteOn, "/rc on");
         assert!(out.contains("Phone control is enabled for this session."));
-        assert!(frame.contains("Remote connected"));
+        assert!(frame.contains("Phone connected"));
         assert_eq!(registered.load(Ordering::SeqCst), 2);
 
         let (out, frame, _, _) = run(SlashCommand::RemoteOff, "/rc off");
         assert!(out.contains("Phone control is disabled for this session."));
-        assert!(frame.contains("Remote off"));
+        assert!(!frame.contains("Remote off") && !frame.contains("Phone"));
         assert_eq!(unregistered.load(Ordering::SeqCst), 2);
 
         stop_server.store(true, Ordering::Relaxed);
         let _ = server.join();
+    }
+
+    #[test]
+    fn remote_publisher_recovers_from_transient_event_failure() {
+        let failed = AtomicBool::new(false);
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let mut waits = Vec::new();
+        let ok = deliver_remote_event_with_retry(
+            |_| {
+                let n = attempts.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Err(ChatFailure::HttpStatus(503))
+                } else {
+                    Ok(())
+                }
+            },
+            &json!({"stage": "accept"}),
+            &failed,
+            |d| waits.push(d),
+        );
+        assert!(ok);
+        assert!(!failed.load(Ordering::Relaxed));
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(waits.len(), 1);
+
+        let non_retry = deliver_remote_event_with_retry(
+            |_| Err(ChatFailure::InvalidInput),
+            &json!({"stage": "progress"}),
+            &failed,
+            |_| {},
+        );
+        assert!(!non_retry);
+        assert!(!failed.load(Ordering::Relaxed));
+
+        let next = deliver_remote_event_with_retry(
+            |_| Ok(()),
+            &json!({"stage": "answer_part"}),
+            &failed,
+            |_| {},
+        );
+        assert!(next);
+        assert!(!failed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn pre_stream_http_rejection_publishes_parent_error_and_error_turn_end() {
+        use crate::domain::models::chat::{ChatPage, ChatSummary};
+        struct Reject400Api;
+        impl ChatApi for Reject400Api {
+            fn send(&self, _: Option<&str>, _: &str) -> Result<Box<dyn Read + Send>, ChatFailure> {
+                Err(ChatFailure::Rejected(Some(1003)))
+            }
+            fn send_agent_with_options(
+                &self,
+                _: Option<&str>,
+                _: &str,
+                _: &[String],
+                _: Option<&str>,
+                _: &AgentOptions,
+            ) -> Result<Box<dyn Read + Send>, ChatFailure> {
+                Err(ChatFailure::Rejected(Some(1003)))
+            }
+            fn chats(&self) -> Result<Vec<ChatSummary>, ChatFailure> {
+                Ok(Vec::new())
+            }
+            fn history(&self, _: &str) -> Result<ChatPage, ChatFailure> {
+                Err(ChatFailure::InvalidInput)
+            }
+            fn reconnect(&self, _: &str, _: &str, _: u64) -> Result<Box<dyn Read + Send>, ChatFailure> {
+                Err(ChatFailure::InvalidInput)
+            }
+            fn cancel(&self, _: &str, _: &str) -> Result<(), ChatFailure> {
+                Ok(())
+            }
+        }
+
+        let (publish_sender, publish_receiver) = mpsc::sync_channel(8);
+        let publisher = RemotePublisher {
+            sender: publish_sender,
+            failed: Arc::new(AtomicBool::new(false)),
+        };
+        let context = RemoteTurnContext::new(None, Some(99));
+        let mut receiver = Some(begin_turn_with_context(
+            Arc::new(Reject400Api),
+            None,
+            "bad input".into(),
+            Vec::new(),
+            Some(publisher.clone()),
+            Some(context.clone()),
+            None,
+        ));
+        let mut parent_pump = ParentEventPump::default();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let failure = loop {
+            match parent_pump.poll(receiver.as_ref().unwrap(), false) {
+                ParentEventPoll::Event(Err(error)) => break error,
+                ParentEventPoll::Empty if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                _ => panic!("expected rejection failure"),
+            }
+        };
+        assert_eq!(failure, ChatFailure::Rejected(Some(1003)));
+        let mut finish_pending = false;
+        let mut child_tracker = None;
+        let mut child_state = None;
+        assert!(cleanup_remote_turn(
+            &mut finish_pending,
+            true,
+            &mut receiver,
+            &mut child_tracker,
+            &mut child_state,
+            Some(&publisher),
+            Some(&context),
+        ));
+        let first = publish_receiver.try_recv().unwrap();
+        assert!(matches!(
+            first,
+            PublishMessage::Event(RemoteEventKind::Progress, ref body)
+                if body["stage"] == "parent_error"
+                    && body["message"].as_str().unwrap_or("").contains("1003")
+        ));
+        let second = publish_receiver.try_recv().unwrap();
+        assert!(matches!(
+            second,
+            PublishMessage::Terminal(ref body) if body["status"] == "error"
+        ));
+    }
+
+    #[test]
+    fn large_paste_collapses_for_display_and_restores_exact_utf8_bytes() {
+        let mut store = PasteStore::default();
+        let payload = "line 1 สวัสดี\nline 2 olá\nline 3\nline 4\nline 5\nline 6\nline 7";
+        let placeholder = store.add(payload);
+        assert!(placeholder.starts_with("[Pasted text #1 · +7 lines · Ctrl+O to inspect]"));
+        let (display, expanded) = store.expand(&format!("Summarize:\n{placeholder}"));
+        assert!(display.contains("[Pasted text #1 · +7 lines · Ctrl+O to inspect]"));
+        assert!(!display.contains("line 6"));
+        assert_eq!(expanded, format!("Summarize:\n{payload}"));
+    }
+
+    #[test]
+    fn resume_picker_builds_relative_timestamps_and_filters_search() {
+        use crate::domain::models::chat::ChatSummary;
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-11T15:30:00+00:00")
+            .unwrap()
+            .with_timezone(&chrono::Local);
+        let today = now.to_rfc3339();
+        let chats = vec![
+            ChatSummary {
+                session_id: "10000000-0000-4000-8000-000000000001".into(),
+                app_id: "cortex".into(),
+                chat_origin: "cli".into(),
+                title: "Refactor picker".into(),
+                updated_at: today,
+                model_id: Some("cortex-m0".into()),
+                ..Default::default()
+            },
+            ChatSummary {
+                session_id: "10000000-0000-4000-8000-000000000002".into(),
+                app_id: "cortex".into(),
+                chat_origin: "cli".into(),
+                title: "Database schema".into(),
+                updated_at: "2026-12-05T09:15:00+00:00".into(),
+                ..Default::default()
+            },
+        ];
+        let mut state = build_resume_picker_state(&chats, now, false);
+        let lines = state.render_lines(80, 24);
+        let text = lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("New conversation"));
+        assert!(text.contains("Today,"));
+        assert!(text.contains("Refactor picker"));
+        state.query = "schema".into();
+        let filtered = state.filtered_indices();
+        assert_eq!(filtered, vec![1]);
     }
 }
