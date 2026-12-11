@@ -330,3 +330,20 @@ separates commands, handlers, formatters and machine outputs. `src/app.rs` compo
 the application, and `src/main.rs` starts it.
 
 The CLI writes ordinary terminal output. It does not enter an alternate screen.
+
+### Restored work
+
+In a saved permanent chat, Ctrl+O shows public work by original output, including
+recorded command output and file diffs. PgUp/PgDn scroll; Ctrl+L loads earlier
+input turns while preserving the current scroll position. Validated child work
+is shown with its own output/status. Viewing history never reruns an operation.
+Approval and executor claim do not imply successful execution; unavailable legacy
+results and unreported operation durations are labeled explicitly.
+
+Portable release speech workers use a fixed CPU baseline rather than the
+build runner's native instruction set. Release CI checks the generated Whisper
+CMake/compiler settings and runs the exact executable on synthetic speech with
+the pinned local model before packaging. This QA-only model download does not
+change the normal installer or existing user model caches. See
+`scripts/portable-voice-build.py` and `scripts/smoke-voice-worker.py`; the latter
+requires an explicit `--download-model` if its verified cache is absent.

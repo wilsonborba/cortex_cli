@@ -1003,10 +1003,18 @@ fn active_status(state: &ChatState, elapsed: Option<Duration>, expanded: bool) -
     }
     if let Some(action) = state.pending_action.as_ref() {
         let (verb, target) = action_task_description(&action.request);
-        let status = match action.receipt.status.as_str() {
-            "pending" => "Waiting for approval",
-            "claimed" | "running" => "Running",
-            other => other,
+        let status = if action
+            .assessment
+            .as_ref()
+            .is_some_and(|gate| gate.pending())
+        {
+            "Assessing command; nothing dispatched"
+        } else {
+            match action.receipt.status.as_str() {
+                "pending" => "Waiting for approval",
+                "claimed" | "running" => "Running",
+                other => other,
+            }
         };
         let elapsed = elapsed
             .map(|duration| format!(" · {}", crate::core::duration::elapsed(duration)))
@@ -2135,6 +2143,28 @@ impl Surface {
         }
         Ok(())
     }
+    /// Word-wrap human settings/help prose only. Tool argv, paths, code and
+    /// diffs keep their existing literal renderers and underlying payloads.
+    pub fn prose(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
+        self.flush_responses(out)?;
+        let width = self.columns.saturating_sub(1).max(1);
+        let mut rows = Vec::new();
+        for line in clean(text).split('\n') {
+            let indent = line
+                .chars()
+                .take_while(|c| *c == ' ')
+                .count()
+                .min(width.saturating_sub(1));
+            let prefix = " ".repeat(indent);
+            rows.extend(
+                display_wrap_words(line.trim_start_matches(' '), width.saturating_sub(indent))
+                    .into_iter()
+                    .map(|line| format!("{prefix}{line}")),
+            );
+        }
+        self.raw_text(out, &rows.join("\n"))
+    }
+
     pub fn text(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
         self.flush_responses(out)?;
         self.raw_text(out, text)
@@ -2528,6 +2558,39 @@ impl Surface {
             self.columns.saturating_sub(1),
             self.diagnostics,
         );
+    }
+
+    /// Older pages are inserted before existing rows. Shift stable row IDs so
+    /// the currently visible anchor continues to identify the same text.
+    pub fn prepend_work(&mut self, text: &[String]) {
+        let rows = text
+            .iter()
+            .flat_map(|line| clean(line).lines().map(str::to_owned).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        let count = rows.len() as u64;
+        if count == 0 {
+            return;
+        }
+        let anchor = self
+            .detail_anchor
+            .or_else(|| self.work.lines.back().map(|(_, _, id)| (*id, usize::MAX)));
+        for (_, _, id) in &mut self.work.lines {
+            *id += count;
+        }
+        for (index, row) in rows.into_iter().enumerate().rev() {
+            self.work.bytes += row.len();
+            self.work.lines.push_front((row, false, index as u64 + 1));
+        }
+        self.work.sequence += count;
+        self.detail_anchor = anchor.map(|(id, part)| (id + count, part));
+        // Existing scrolling keeps its bounded text buffer. A later read can
+        // retrieve old server pages again rather than dispatching any action.
+        while self.work.lines.len() > 16384 || self.work.bytes > 4 * 1024 * 1024 {
+            if let Some((row, _, _)) = self.work.lines.pop_back() {
+                self.work.bytes -= row.len();
+                self.work.truncated = true;
+            }
+        }
     }
 
     pub fn latest_work(&mut self, diagnostics: bool) {
@@ -3061,7 +3124,7 @@ impl Surface {
                 if self.diagnostics {
                     "    Session logs · PgUp/PgDn · Ctrl+O close"
                 } else {
-                    "    Work history · PgUp/PgDn · Ctrl+O close"
+                    "    Work · PgUp/PgDn · Ctrl+L earlier · Ctrl+O close"
                 },
                 self.columns.saturating_sub(1),
             ));
@@ -3469,6 +3532,22 @@ impl Surface {
         }
         Ok(())
     }
+    /// A modal can consume Resize events before the main loop sees them.
+    /// Reconcile actual terminal geometry without redrawing unchanged frames.
+    pub fn sync_size(
+        &mut self,
+        out: &mut impl Write,
+        columns: u16,
+        height: u16,
+    ) -> io::Result<bool> {
+        if self.columns == usize::from(columns).max(8) && self.height == usize::from(height).max(5)
+        {
+            return Ok(false);
+        }
+        self.resize(out, columns, height)?;
+        Ok(true)
+    }
+
     pub fn resize(&mut self, out: &mut impl Write, columns: u16, height: u16) -> io::Result<()> {
         let new_columns = usize::from(columns).max(8);
         if !self.panel_line_widths.is_empty() {
@@ -3532,6 +3611,46 @@ pub fn logo_with_metadata(
 #[cfg(test)]
 mod editor_tests {
     use super::*;
+
+    #[test]
+    fn prepend_earlier_work_preserves_existing_scrolled_page_and_can_return() {
+        let mut surface = Surface::new(60, 16, false);
+        surface.detail_capacity = 5;
+        for index in 0..30 {
+            surface.work(&format!("Existing row {index}"));
+        }
+        surface.scroll_details(2);
+        let visible = surface
+            .work
+            .anchored_page(surface.detail_anchor, 5, 59, false);
+        surface.prepend_work(
+            &(0..10)
+                .map(|i| format!("Older row {i}"))
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            surface
+                .work
+                .anchored_page(surface.detail_anchor, 5, 59, false),
+            visible
+        );
+        let stable = surface.detail_anchor;
+        surface.scroll_details(20);
+        assert!(
+            surface
+                .work
+                .anchored_page(surface.detail_anchor, 5, 59, false)
+                .join("\n")
+                .contains("Older row")
+        );
+        surface.detail_anchor = stable;
+        assert_eq!(
+            surface
+                .work
+                .anchored_page(surface.detail_anchor, 5, 59, false),
+            visible
+        );
+    }
 
     #[test]
     fn stats_tables_align_unicode_and_bars_fit_plain_short_terminals() {
@@ -4582,6 +4701,41 @@ mod editor_tests {
     }
 
     #[test]
+    fn modal_return_reconciles_consumed_resize_once_without_wide_composer_rows() {
+        let mut surface = Surface::new(92, 35, false);
+        let mut out = Vec::new();
+        assert!(surface.sync_size(&mut out, 40, 16).unwrap());
+        assert_eq!((surface.columns, surface.height), (40, 16));
+        let marker = out.len();
+        assert!(!surface.sync_size(&mut out, 40, 16).unwrap());
+        assert_eq!(out.len(), marker, "unchanged size must not clear/repaint");
+        let editor = Editor::default();
+        surface
+            .paint(
+                &mut out,
+                &ChatState::default(),
+                false,
+                None,
+                Some(&editor),
+                None,
+            )
+            .unwrap();
+        assert!(surface.panel_line_widths.iter().all(|width| *width <= 40));
+    }
+
+    #[test]
+    fn settings_prose_wraps_words_without_changing_literal_tool_rendering() {
+        let mut surface = Surface::new(40, 24, false);
+        let mut out = Vec::new();
+        surface.prose(&mut out,"\n  Auto-update: off · Phone control: off\nChange defaults: /settings <field> <value>\n").unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Auto-update:"));
+        assert!(text.contains("/settings"));
+        assert!(!text.contains("auto-updat\r\ne"));
+        assert!(!text.contains("/s\r\nettings"));
+    }
+
+    #[test]
     fn pending_action_status_names_real_target_and_failed_reads_keep_error() {
         let request = crate::domain::models::tools::ToolRequest {
             call_id: "10000000-0000-4000-8000-000000000001".into(),
@@ -4610,7 +4764,7 @@ mod editor_tests {
             assessment: None,
             decision: crate::domain::models::execution::ExecutionDecision::Ask { notice: None },
         };
-        let state = ChatState {
+        let mut state = ChatState {
             pending_action: Some(action),
             stage: "gather".into(),
             ..Default::default()
@@ -4620,6 +4774,12 @@ mod editor_tests {
         assert!(pending.contains("Waiting for approval · Run"));
         assert!(pending.contains("python3"));
         assert!(!pending.contains("Working"));
+
+        let (gate, _sender) = crate::domain::services::command_safety::Gate::controlled_fixture();
+        state.pending_action.as_mut().unwrap().assessment = Some(gate);
+        let assessing = activity_lines(&state, false, Some(Duration::from_secs(2)), 24).join("\n");
+        assert!(assessing.contains("Assessing command; nothing dispatched"));
+        assert!(!assessing.contains("Waiting for approval"));
 
         let failed = crate::domain::services::chat::OperationTranscriptEntry {
             kind: "Read".into(),
