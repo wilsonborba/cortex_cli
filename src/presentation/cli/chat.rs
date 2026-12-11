@@ -3169,7 +3169,7 @@ fn execute_slash(
                 "completed",
             ),
             SlashCommand::Help => (
-                "Commands: /help, /connect, /logs, /settings, /stats, /resume [number|ID|title], /model [id], /effort [low|medium|high], /web on|off|fast|medium|deep, /memory on|off|local|global, /topic [text|clear], /thinking on|off, /update, /auto-update [on|off], /rc on, /attach <file path>, /quit".to_owned(),
+                "Commands: /help, /connect, /logs, /settings, /stats, /resume [number|ID|title], /model [id], /effort [low|medium|high], /web on|off|fast|medium|deep, /memory on|off|local|global, /topic [text|clear], /thinking on|off, /update, /auto-update [on|off], /rc on|off, /attach <file path>, /quit".to_owned(),
                 "completed",
             ),
             SlashCommand::Attach(_) => ("Use /attach <file path> in the local terminal.".to_owned(), "unsupported"),
@@ -3332,6 +3332,22 @@ fn execute_slash(
                     "completed",
                 ),
             },
+            SlashCommand::RemoteOff => {
+                if remote_request {
+                    (
+                        "Use /rc off in the local CLI terminal to disable phone control.".to_owned(),
+                        "unsupported",
+                    )
+                } else {
+                    *publisher = None;
+                    if let Some(session) = remote.take() {
+                        drop(session);
+                        ("Phone control is disabled for this session.".to_owned(), "completed")
+                    } else {
+                        ("Phone control is already disabled.".to_owned(), "completed")
+                    }
+                }
+            }
             SlashCommand::RemoteOn => {
                 if remote.is_some() {
                     ("Phone control is already enabled.".to_owned(), "completed")
@@ -6182,6 +6198,10 @@ fn interactive<G: ChatApi + 'static>(
                 surface.diagnostic("Phone updates stopped after a connection error.");
                 dirty = true;
             }
+        } else {
+            remote_online = true;
+            remote_delivery_reported = false;
+            remote_commands = RemoteCommandQueue::default();
         }
         sync_approval_progress(
             api.as_ref(),
@@ -13704,5 +13724,202 @@ mod heartbeat_indicator_render_tests {
             text.matches("Local execution connection restored").count(),
             2
         );
+    }
+}
+
+#[cfg(test)]
+mod remote_off_disconnect_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn rc_off_disconnects_is_idempotent_and_allows_reconnecting() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let registered = Arc::new(AtomicUsize::new(0));
+        let unregistered = Arc::new(AtomicUsize::new(0));
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let reg_srv = registered.clone();
+        let unreg_srv = unregistered.clone();
+        let stop_srv = stop_server.clone();
+        let server = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let mut active_streams = Vec::new();
+            while !stop_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut request_line = String::new();
+                        if reader.read_line(&mut request_line).is_err() {
+                            continue;
+                        }
+                        let mut content_len = 0usize;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).is_err() || line == "\r\n" || line.is_empty() {
+                                break;
+                            }
+                            if let Some((name, val)) = line.split_once(':')
+                                && name.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = val.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        if content_len > 0 {
+                            let mut body = vec![0u8; content_len];
+                            let _ = reader.read_exact(&mut body);
+                        }
+                        let mut parts = request_line.split_whitespace();
+                        let method = parts.next().unwrap_or("");
+                        let path = parts.next().unwrap_or("");
+                        if method == "POST" && path == "/apps/cortex/v1/remote/sessions" {
+                            let n = reg_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                            let sid = format!("40000000-0000-4000-8000-{n:012}");
+                            let body = json!({
+                                "data": {
+                                    "session_id": sid,
+                                    "device_name": "test-host",
+                                    "platform": "linux",
+                                    "chat_session_id": null,
+                                    "online": true,
+                                    "phone_control": true,
+                                    "last_seen_ms": 1
+                                }
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        } else if method == "DELETE" && path.starts_with("/apps/cortex/v1/remote/sessions/") {
+                            unreg_srv.fetch_add(1, Ordering::SeqCst);
+                            let body = json!({"data": {"deleted": true}}).to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        } else if method == "POST" && path.contains("/events") {
+                            let body = json!({"data": {"ok": true}}).to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        } else if method == "GET" && path.contains("/commands") {
+                            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n");
+                            active_streams.push(stream);
+                        } else {
+                            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\n{}");
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let client = Arc::new(
+            CortexClient::with_base(
+                &format!("http://{addr}/apps/cortex/v1"),
+                Arc::new(crate::domain::models::native_auth::Session {
+                    session_id: "test-session".into(),
+                    csrf_token: "test-csrf".into(),
+                }),
+            )
+            .unwrap(),
+        );
+        let mut remote: Option<RemoteSessionGuard> = None;
+        let mut publisher: Option<RemotePublisher> = None;
+        let mut thinking_visible = true;
+        let mut agent_options = AgentOptions::default();
+        let mut resume_choices = Vec::new();
+        let mut surface = Surface::new(100, 30, false);
+        let state = ChatState::default();
+        let editor = Editor::default();
+
+        let mut run = |cmd: SlashCommand, raw: &str| {
+            let mut out = Vec::new();
+            let action = execute_slash(
+                cmd,
+                raw,
+                false,
+                None,
+                Some(&client),
+                Some(client.as_ref()),
+                &mut remote,
+                &mut publisher,
+                &mut thinking_visible,
+                &mut agent_options,
+                ExecutionMode::Supervised,
+                None,
+                &mut resume_choices,
+                &mut surface,
+                &mut out,
+            )
+            .unwrap();
+            assert!(matches!(action, SlashAction::Continue));
+            surface.set_link(remote.as_ref().map(|r| {
+                r.listener_online.load(Ordering::Relaxed)
+                    && !r.publisher.failed.load(Ordering::Relaxed)
+            }));
+            let mut frame = Vec::new();
+            surface
+                .paint(&mut frame, &state, false, None, Some(&editor), None)
+                .unwrap();
+            (
+                String::from_utf8_lossy(&out).into_owned(),
+                String::from_utf8_lossy(&frame).into_owned(),
+                remote.is_some(),
+                publisher.is_some(),
+            )
+        };
+
+        let (out, frame, has_remote, has_pub) = run(SlashCommand::RemoteOff, "/rc off");
+        assert!(out.contains("Phone control is already disabled."));
+        assert!(frame.contains("Remote off"));
+        assert!(!has_remote && !has_pub);
+
+        let (out, frame, has_remote, has_pub) = run(SlashCommand::RemoteOn, "/rc on");
+        assert!(out.contains("Phone control is enabled for this session."));
+        assert!(frame.contains("Remote connected"));
+        assert!(has_remote && has_pub);
+        assert_eq!(registered.load(Ordering::SeqCst), 1);
+
+        let (out, _, _, _) = run(SlashCommand::RemoteStatus, "/rc status");
+        assert!(out.contains("Phone control is enabled for this session."));
+
+        let (out, frame, has_remote, has_pub) = run(SlashCommand::RemoteOff, "/rc off");
+        assert!(out.contains("Phone control is disabled for this session."));
+        assert!(frame.contains("Remote off"));
+        assert!(!has_remote && !has_pub);
+        assert_eq!(unregistered.load(Ordering::SeqCst), 1);
+
+        let (out, frame, _, _) = run(SlashCommand::RemoteOff, "/rc off");
+        assert!(out.contains("Phone control is already disabled."));
+        assert!(frame.contains("Remote off"));
+        assert_eq!(unregistered.load(Ordering::SeqCst), 1);
+
+        let (out, frame, _, _) = run(SlashCommand::RemoteOn, "/rc on");
+        assert!(out.contains("Phone control is enabled for this session."));
+        assert!(frame.contains("Remote connected"));
+        assert_eq!(registered.load(Ordering::SeqCst), 2);
+
+        let (out, frame, _, _) = run(SlashCommand::RemoteOff, "/rc off");
+        assert!(out.contains("Phone control is disabled for this session."));
+        assert!(frame.contains("Remote off"));
+        assert_eq!(unregistered.load(Ordering::SeqCst), 2);
+
+        stop_server.store(true, Ordering::Relaxed);
+        let _ = server.join();
     }
 }

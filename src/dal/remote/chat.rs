@@ -119,7 +119,7 @@ impl CortexClient {
         Ok(client)
     }
 
-    fn with_base(base: &str, session: Arc<Session>) -> Result<Self, ChatFailure> {
+    pub(crate) fn with_base(base: &str, session: Arc<Session>) -> Result<Self, ChatFailure> {
         if !session.is_valid() {
             return Err(ChatFailure::Unauthorized);
         }
