@@ -1636,9 +1636,9 @@ fn operation_branch_prefix(entry: &crate::domain::services::chat::OperationTrans
     if entry.depth == 0 {
         "  ● "
     } else if entry.is_last_child {
-        "  └─ ● "
+        "  └─ "
     } else {
-        "  ├─ ● "
+        "  ├─ "
     }
 }
 
@@ -1761,17 +1761,28 @@ fn render_activity_line(
             _ => None,
         };
         let branch = operation_branch_prefix(entry);
-        let indent = branch.trim_end_matches("● ");
-        write!(out, "{indent}")?;
-        if let Some(color) = marker_color {
-            queue!(out, SetForegroundColor(color))?;
+        if entry.depth == 0 {
+            write!(out, "  ")?;
+            if let Some(color) = marker_color {
+                queue!(out, SetForegroundColor(color))?;
+            }
+            write!(out, "●")?;
+            if colour {
+                queue!(out, ResetColor)?;
+                queue!(out, SetAttribute(Attribute::Bold))?;
+            }
+            write!(out, " {}", operation_verb(entry))?;
+        } else {
+            if let Some(color) = fg(|theme| theme.chrome, Color::Reset) {
+                queue!(out, SetForegroundColor(color))?;
+            }
+            write!(out, "{branch}")?;
+            if colour {
+                queue!(out, ResetColor)?;
+                queue!(out, SetAttribute(Attribute::Bold))?;
+            }
+            write!(out, "{}", operation_verb(entry))?;
         }
-        write!(out, "●")?;
-        if colour {
-            queue!(out, ResetColor)?;
-            queue!(out, SetAttribute(Attribute::Bold))?;
-        }
-        write!(out, " {}", operation_verb(entry))?;
         if colour {
             queue!(out, SetAttribute(Attribute::Reset))?;
         }
@@ -2356,18 +2367,30 @@ impl Surface {
         self.last_voice_layout = None;
         self.last_voice_row = None;
         if self.panel_rows > 0 {
+            out.write_all(b"\x1b[?2026h")?;
             let below = self
                 .panel_rows
                 .saturating_sub(self.panel_cursor_row.saturating_add(1));
             if below > 0 {
                 queue!(out, crossterm::cursor::MoveDown(below))?;
             }
-            queue!(
-                out,
-                MoveUp(self.panel_rows),
-                MoveToColumn(self.line.width().min(self.columns - 1) as u16),
-                Clear(ClearType::FromCursorDown)
-            )?;
+            if self.line.is_empty() {
+                queue!(
+                    out,
+                    MoveUp(self.panel_rows),
+                    MoveToColumn(0),
+                    Clear(ClearType::CurrentLine),
+                    Clear(ClearType::FromCursorDown)
+                )?;
+            } else {
+                queue!(
+                    out,
+                    MoveUp(self.panel_rows),
+                    MoveToColumn(self.line.width().min(self.columns - 1) as u16),
+                    Clear(ClearType::FromCursorDown)
+                )?;
+            }
+            out.write_all(b"\x1b[?2026l")?;
             self.panel_rows = 0;
             self.panel_cursor_row = 0;
             self.panel_cursor_column = 0;
@@ -3513,14 +3536,9 @@ impl Surface {
         if let Some(foreground) = foreground {
             queue!(out, SetForegroundColor(foreground))?;
         }
-        write!(out, "{}", " ".repeat(self.columns.saturating_sub(4)))?;
-        queue!(
-            out,
-            MoveToColumn(if new_line { 4 } else { 2 }),
-            SetBackgroundColor(background)
-        )?;
-        if let Some(foreground) = foreground {
-            queue!(out, SetForegroundColor(foreground))?;
+        queue!(out, Clear(ClearType::UntilNewLine))?;
+        if new_line {
+            write!(out, "  ")?;
         }
         Ok(())
     }
@@ -5790,9 +5808,9 @@ mod recording_row_update_tests {
         surface.operation_result(&mut out, &first).unwrap();
         surface.operation_result(&mut out, &last).unwrap();
         let rendered = String::from_utf8(out).unwrap();
-        assert!(rendered.contains("  ├─ ● Read Cargo.toml"));
+        assert!(rendered.contains("  ├─ Read Cargo.toml"));
         assert!(rendered.contains("  │  ⎿ 1 line"));
-        assert!(rendered.contains("  └─ ● Ran cargo test"));
+        assert!(rendered.contains("  └─ Ran cargo test"));
         assert!(rendered.contains("     ⎿ exit 0"));
     }
 
@@ -5809,6 +5827,17 @@ mod recording_row_update_tests {
         surface.resize(&mut resize_out, 100, 30).unwrap();
         let resize_ansi = String::from_utf8(resize_out).unwrap();
         assert!(!resize_ansi.contains("\x1b[1A"), "unexpected MoveUp(1): {resize_ansi:?}");
+    }
+
+    #[test]
+    fn colored_user_band_clears_without_leading_padding_spaces() {
+        let mut surface = Surface::new(160, 45, true);
+        let mut out = Vec::new();
+        surface.begin_user_turn(&mut out).unwrap();
+        surface.user_prompt_text(&mut out, "[Steer] check tests").unwrap();
+        let plain = crate::core::terminal_text::clean(&String::from_utf8(out).unwrap());
+        assert!(plain.contains("\n  › [Steer] check tests"));
+        assert!(!plain.contains(&" ".repeat(20)));
     }
 
     #[test]
