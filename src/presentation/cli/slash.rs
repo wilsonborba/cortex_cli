@@ -12,6 +12,7 @@ pub enum StatsGroup {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlashCommand {
     Help,
+    Tasks(String),
     Logs,
     Attach(String),
     Stats(StatsGroup),
@@ -60,6 +61,11 @@ pub const COMMANDS: &[CommandSuggestion] = &[
     CommandSuggestion {
         command: "/connect openrouter",
         description: "connect OpenRouter with a hidden device key",
+        remote_safe: false,
+    },
+    CommandSuggestion {
+        command: "/task",
+        description: "background Cortex answers: start <question>, list, inspect <id>, cancel <id>; no local tools",
         remote_safe: false,
     },
     CommandSuggestion {
@@ -259,6 +265,8 @@ pub fn parse(input: &str) -> Result<Option<SlashCommand>, ParseError> {
         "/attach" => SlashCommand::Attach(String::new()),
         _ if input.starts_with("/attach ") => SlashCommand::Attach(input[8..].trim().to_owned()),
         "/help" => SlashCommand::Help,
+        "/task" => SlashCommand::Tasks(String::new()),
+        _ if input.starts_with("/task ") => SlashCommand::Tasks(input[6..].trim().into()),
         "/logs" => SlashCommand::Logs,
         "/stats" => SlashCommand::Stats(StatsGroup::Overview),
         "/stats session" => SlashCommand::Stats(StatsGroup::Session),
