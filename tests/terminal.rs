@@ -45,7 +45,7 @@ fn detail_toggle_is_data_sensitive_and_estimates_are_never_invented() {
     assert!(!collapsed.contains("Read page"));
     assert!(!collapsed.contains("Gathering"));
     assert!(expanded.contains("Attachment fixture.txt · pages 3/10"));
-    assert!(expanded.contains("2s"));
+    assert!(expanded.contains("2.5s"));
     assert!(!expanded.contains("average"));
     let state = ChatState {
         expected_ms: Some(4000),
