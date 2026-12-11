@@ -2036,7 +2036,11 @@ fn show_resume_choices(
         Ok(chats) => {
             *choices = chats.clone();
             surface.flush_for_menu(out)?;
-            match pick_resume_interactive(&chats, out)? {
+            let selected = pick_resume_interactive(&chats, out)?;
+            if let Ok((width, height)) = crossterm::terminal::size() {
+                surface.sync_size(out, width, height)?;
+            }
+            match selected {
                 Some(Some(id)) => {
                     choices.clear();
                     Ok(SlashAction::Resume(id))
@@ -2111,22 +2115,200 @@ struct SavedWorkTurn {
 }
 struct SavedWorkPump {
     chat: String,
-    receiver: mpsc::Receiver<Vec<SavedWorkTurn>>,
+    receiver: mpsc::Receiver<SavedWorkBatch>,
 }
+struct SavedWorkBatch {
+    turns: Vec<SavedWorkTurn>,
+    before: Option<String>,
+    prepend: bool,
+    failed: bool,
+}
+fn saved_public_work<G: ChatApi>(
+    api: &G,
+    chat: &str,
+    output: &str,
+) -> Result<Vec<String>, ChatFailure> {
+    saved_public_work_tree(
+        api,
+        chat,
+        output,
+        &mut std::collections::HashSet::new(),
+        0,
+        &mut 0,
+    )
+}
+
+fn saved_public_work_tree<G: ChatApi>(
+    api: &G,
+    chat: &str,
+    output: &str,
+    visited: &mut std::collections::HashSet<(String, String)>,
+    depth: usize,
+    count: &mut usize,
+) -> Result<Vec<String>, ChatFailure> {
+    if depth > 4 || *count >= 64 || !visited.insert((chat.into(), output.into())) {
+        return Ok(vec!["Child work traversal stopped at its depth/count/cycle boundary; no operation was repeated.".into()]);
+    }
+    *count += 1;
+    let mut after = 0;
+    let mut after_actions = 0;
+    let mut lines = vec!["Saved public work · view only · never re-executes operations".into()];
+    let mut seen_records = std::collections::HashSet::new();
+    let mut seen_actions = std::collections::HashSet::new();
+    let mut observed_calls = std::collections::HashSet::new();
+    let mut proposed_calls = std::collections::HashSet::new();
+    let mut children = std::collections::BTreeMap::new();
+    let mut delegated = false;
+    let mut index = 0;
+    loop {
+        let page = match api.public_work(chat, output, after, after_actions) {
+            Ok(page) => page,
+            Err(error) if index == 0 => return Err(error),
+            Err(_) => {
+                lines.push("Work replay interrupted; the loaded observations remain below. Reopen this chat to retry reading; no operation was repeated.".into());
+                break;
+            }
+        };
+        if !page.valid(chat, output, after, after_actions) {
+            return Err(ChatFailure::InvalidResponse);
+        }
+        for child in &page.children {
+            children
+                .entry(child.child_output_id.clone())
+                .or_insert_with(|| child.clone());
+        }
+        if page.children_limited {
+            lines.push("Additional child references exceed this bounded traversal page.".into());
+        }
+        for record in &page.records {
+            delegated |= record.tool_name == "invoke_subagent";
+            if !seen_records.insert(record.event_id.clone()) {
+                continue;
+            }
+            lines.push(format!(
+                "{} · call {} · {}",
+                record.payload.summary, record.call_id, record.recorded_at
+            ));
+            lines.extend(
+                record
+                    .payload
+                    .details
+                    .lines()
+                    .map(|line| format!("  {line}")),
+            );
+            if record.kind == "observed" {
+                observed_calls.insert(record.call_id.clone());
+                lines.push(
+                    "  Executor observation received; operation duration was not reported.".into(),
+                );
+            } else if matches!(record.kind.as_str(), "proposal" | "legacy_proposal") {
+                proposed_calls.insert(record.call_id.clone());
+            }
+        }
+        for action in &page.actions {
+            if !seen_actions.insert((action.executor_session_id.clone(), action.action_id.clone()))
+            {
+                continue;
+            }
+            let approval = match action.approved {
+                Some(true) => "Approved",
+                Some(false) => "Declined",
+                None => "Approval not recorded",
+            };
+            lines.push(format!(
+                "{approval} · {} · call {} · executor {} · proposed {}",
+                action.tool_name, action.call_id, action.executor_session_id, action.proposed_at
+            ));
+            if let Some(at) = &action.answered_at {
+                lines.push(format!("  Approval answered: {at}"));
+            }
+            if let Some(at) = &action.claimed_at {
+                lines.push(format!(
+                    "  Claimed by executor: {at} · claim alone does not prove execution succeeded"
+                ));
+            }
+            if let Some(at) = &action.cancelled_at {
+                lines.push(format!("  Cancellation recorded: {at}"));
+            }
+            proposed_calls.insert(action.call_id.clone());
+        }
+        if page.legacy_proposals_limited {
+            lines.push(
+                "Additional legacy proposals or executor facts exceed this bounded preview.".into(),
+            );
+        }
+        if page.legacy_results_unavailable && page.records.is_empty() && page.actions.is_empty() {
+            lines.push("Detailed results/diffs were not recorded for this legacy output; saved answer and phases remain available.".into());
+        }
+        if let Some(last) = page.records.iter().map(|record| record.sequence).max() {
+            after = after.max(last);
+        }
+        if let Some(last) = page.actions.iter().map(|action| action.sequence).max() {
+            after_actions = after_actions.max(last);
+        }
+        if page.next_after.is_none() && page.next_actions_after.is_none() {
+            if page.limited && !page.actions_limited && !page.legacy_proposals_limited {
+                lines.push("Work preview is incomplete.".into());
+            }
+            break;
+        }
+        index += 1;
+    }
+    let mut missing = proposed_calls
+        .difference(&observed_calls)
+        .collect::<Vec<_>>();
+    missing.sort();
+    for call in missing {
+        lines.push(format!("Actual result/diff unavailable for call {call}; approval or claim is not a successful execution receipt."));
+    }
+    if delegated && children.is_empty() {
+        lines.push("Child lineage/work was not recorded for this delegation; no child is inferred from text or timestamps.".into());
+    }
+    for child in children.values() {
+        lines.push(format!(
+            "Child output {} · {} · orchestration {} · parent call {}",
+            child.child_output_id,
+            child.output_status,
+            child.orchestration_status,
+            child.parent_call_id
+        ));
+        match saved_public_work_tree(api, &child.child_session_id, &child.child_output_id, visited, depth+1, count) {
+            Ok(child_lines) => lines.extend(child_lines.into_iter().map(|line|format!("  {line}"))),
+            Err(_) => lines.push("  Child work unavailable; the validated child identity/status remain above. No operation was repeated.".into()),
+        }
+    }
+    Ok(lines
+        .into_iter()
+        .map(|line| clean(&crate::core::terminal_text::tool_display(&line)))
+        .collect())
+}
+
 fn begin_saved_work<G: ChatApi + 'static>(api: Arc<G>, chat: String) -> SavedWorkPump {
+    begin_saved_work_page(api, chat, None)
+}
+fn begin_saved_work_page<G: ChatApi + 'static>(
+    api: Arc<G>,
+    chat: String,
+    before: Option<String>,
+) -> SavedWorkPump {
     let (sender, receiver) = mpsc::channel();
     let source = chat.clone();
     thread::spawn(move || {
-        if let Ok(page) = api.history(&source) {
+        let result = if let Some(cursor) = before.as_deref() {
+            api.history_page(&source, Some(cursor), 20)
+        } else {
+            api.history(&source)
+        };
+        if let Ok(page) = result {
+            let next_before = page.inputs.last().map(|input| input.input_id.clone());
             let mut turns = vec![];
             // history() follows the API newest-first contract; replay recent turns oldest first.
-            let inputs = page.inputs.iter().take(3).collect::<Vec<_>>();
+            let inputs = page.inputs.iter().collect::<Vec<_>>();
             for input in inputs.into_iter().rev() {
                 for output in page
                     .outputs
                     .iter()
                     .filter(|output| output.input_id == input.input_id)
-                    .take(3)
                 {
                     let mut lines = vec![];
                     if let Some(run) = &output.run {
@@ -2139,17 +2321,23 @@ fn begin_saved_work<G: ChatApi + 'static>(api: Arc<G>, chat: String) -> SavedWor
                             ));
                         }
                     }
-                    match api.retained_work(&source,&output.output_id) {
-                        Ok(events)=>for event in events {
-                            match event.name.as_str() {
-                                "tool_call"=>if let Ok(request)=crate::domain::models::tools::ToolRequest::from_event(&event.data) {lines.extend(terminal::saved_tool_proposal(&request));},
-                                "tool_result_accepted"=>lines.push(format!("Saved result delivery confirmed · {} · replay never executes the operation",event.data["name"].as_str().unwrap_or("tool"))),
-                                "tool_context_accepted"=>lines.push("Saved workspace-context receipt confirmed.".into()),
-                                "work_history_limited"=>lines.push("Retained work preview is incomplete.".into()),
-                                _=>{}
-                            }
+                    match saved_public_work(api.as_ref(), &source, &output.output_id) {
+                        Ok(saved) => lines.extend(saved),
+                        Err(ChatFailure::SourceUnavailable) => match api.retained_work(&source, &output.output_id) {
+                            Ok(events) => for event in events {
+                                match event.name.as_str() {
+                                    "tool_call" => if let Ok(request) = crate::domain::models::tools::ToolRequest::from_event(&event.data) {
+                                        lines.push(format!("Legacy proposal · {} · arguments/result/diff unavailable in durable history", request.name.as_str()));
+                                    },
+                                    "tool_result_accepted" => lines.push("Legacy result delivery confirmed; actual result/diff unavailable, replay never executes the operation.".into()),
+                                    "tool_context_accepted" => lines.push("Saved workspace-context receipt confirmed.".into()),
+                                    "work_history_limited" => lines.push("Retained work preview is incomplete.".into()),
+                                    _ => {}
+                                }
+                            },
+                            Err(_) => lines.push("Detailed work is unavailable or expired; saved answer and phase history remain available.".into()),
                         },
-                        Err(_)=>lines.push("Detailed work is unavailable or expired; saved answer and phase history remain available.".into()),
+                        Err(_) => lines.push("Saved work could not be read; reopen this chat to retry reading. No operation was repeated.".into()),
                     }
                     if output.status == "running" {
                         lines.push("This output is still running; its scoped live stream supplies current progress and approval state.".into());
@@ -2163,7 +2351,19 @@ fn begin_saved_work<G: ChatApi + 'static>(api: Arc<G>, chat: String) -> SavedWor
                     });
                 }
             }
-            let _ = sender.send(turns);
+            let _ = sender.send(SavedWorkBatch {
+                turns,
+                before: next_before,
+                prepend: before.is_some(),
+                failed: false,
+            });
+        } else {
+            let _ = sender.send(SavedWorkBatch {
+                turns: vec![],
+                before: before.clone(),
+                prepend: before.is_some(),
+                failed: true,
+            });
         }
     });
     SavedWorkPump { chat, receiver }
@@ -2832,6 +3032,7 @@ fn execute_slash(
     publisher: &mut Option<RemotePublisher>,
     thinking_visible: &mut bool,
     agent_options: &mut AgentOptions,
+    mode: ExecutionMode,
     chat_id: Option<&str>,
     resume_choices: &mut Vec<crate::domain::models::chat::ChatSummary>,
     surface: &mut Surface,
@@ -2925,6 +3126,10 @@ fn execute_slash(
         }
         return Ok(SlashAction::Continue);
     }
+    let word_wrap = matches!(
+        &command,
+        SlashCommand::Settings | SlashCommand::SetDefault(_, _) | SlashCommand::Help
+    );
     let (message, result_status) =
         match command {
             SlashCommand::Connect(shortcut) => {
@@ -2950,16 +3155,7 @@ fn execute_slash(
             ),
             SlashCommand::Attach(_) => ("Use /attach <file path> in the local terminal.".to_owned(), "unsupported"),
             SlashCommand::Settings => {
-                let current = format!("Current chat: model {}; effort {}; web {}; memory {} ({}); topic {}; thinking {}; auto-update {}. Phone control {}.",
-                    agent_options.model_id.as_deref().unwrap_or("server default"),
-                    agent_options.effort.as_deref().unwrap_or("account default"),
-                    if agent_options.needs_web { format!("on ({})", agent_options.web_mode) } else { "off".into() },
-                    if agent_options.use_memory { "on" } else { "off" },
-                    agent_options.memory_scope.as_deref().unwrap_or(if agent_options.use_memory { "local" } else { "off" }),
-                    if agent_options.use_memory { agent_options.memory_topic.as_deref().filter(|s| !s.is_empty()).unwrap_or("default") } else { "unused" },
-                    if agent_options.thinking { "on" } else { "off" },
-                    if super::update::auto_update_enabled() { "on" } else { "off" },
-                    if remote.is_some() { "enabled" } else { "disabled" });
+                let current = current_settings_text(agent_options, mode, remote.is_some(), super::update::auto_update_enabled());
                 let (defaults, status) = match command_api.map(|api| api.account_settings()) {
                     Some(Ok(value)) => (account_defaults_text(&value["data"]), "completed"),
                     Some(Err(error)) => (format!("Could not load defaults for new chats: {error}"), "failed"),
@@ -3154,9 +3350,14 @@ fn execute_slash(
                 surface.text(out, "\nEnding this CLI session.\n")?;
                 return Ok(SlashAction::Quit);
             }
+            SlashCommand::Tasks(_) => ("Background task controls are available in the local interactive terminal.".into(), "unsupported"),
             SlashCommand::Resume(_) => unreachable!("resume handled before command dispatch"),
         };
-    surface.text(out, &format!("\n{message}\n"))?;
+    if word_wrap {
+        surface.prose(out, &format!("\n{message}\n"))?;
+    } else {
+        surface.text(out, &format!("\n{message}\n"))?;
+    }
     if remote_request && let (Some(publisher), Some(prompt)) = (publisher.as_ref(), remote_prompt) {
         publisher.publish(
             RemoteEventKind::Progress,
@@ -4448,6 +4649,17 @@ fn auto_run_pending_action(
     Ok(())
 }
 
+fn awaiting_action_approval(state: &ChatState) -> bool {
+    state.pending_action.as_ref().is_some_and(|action| {
+        action.receipt.status == "pending"
+            && action.receipt.matches(&action.request)
+            && action
+                .assessment
+                .as_ref()
+                .is_none_or(|gate| !gate.pending())
+    }) || state.pending_delegation.is_some()
+}
+
 fn refresh_command_assessment(
     api: &dyn ChatApi,
     state: &mut ChatState,
@@ -4455,6 +4667,7 @@ fn refresh_command_assessment(
     worker: &mut ActionWorker,
     surface: &mut Surface,
     out: &mut impl Write,
+    child: bool,
 ) -> io::Result<bool> {
     let Some(result) = state
         .pending_action
@@ -4478,7 +4691,7 @@ fn refresh_command_assessment(
         .as_ref()
         .filter(|_| worker.thread.is_none() && worker.result.is_none())
     {
-        surface.approval(out, action, true)?;
+        surface.approval(out, action, child)?;
     }
     Ok(true)
 }
@@ -5774,6 +5987,9 @@ fn interactive<G: ChatApi + 'static>(
         .map(|_| RemoteTurnContext::new(running.as_deref(), None));
     let mut saved_work: Option<SavedWorkPump> = None;
     let mut hydrated_chat: Option<String> = None;
+    let mut earlier_work_before: Option<String> = None;
+    let mut saved_work_loading = false;
+    let mut background_tasks = super::background::Tasks::default();
     let mut editor = Editor::default();
     let mut command_selection = slash::Selection::default();
     let mut remote_connect_offer = false;
@@ -5858,6 +6074,10 @@ fn interactive<G: ChatApi + 'static>(
         );
     }
     loop {
+        if let Ok((width, new_height)) = crossterm::terminal::size() {
+            dirty |= surface.sync_size(out, width, new_height)?;
+            height = new_height;
+        }
         while let Ok(deleted_id) = user_events_rx.try_recv() {
             if chat
                 .as_deref()
@@ -5903,6 +6123,7 @@ fn interactive<G: ChatApi + 'static>(
             &mut action_worker,
             &mut surface,
             out,
+            false,
         )?;
         if let Some(child) = child_state.as_mut() {
             dirty |= refresh_command_assessment(
@@ -5912,6 +6133,7 @@ fn interactive<G: ChatApi + 'static>(
                 &mut action_worker,
                 &mut surface,
                 out,
+                true,
             )?;
         }
 
@@ -5950,30 +6172,64 @@ fn interactive<G: ChatApi + 'static>(
         );
         if chat != hydrated_chat {
             saved_work = chat.clone().map(|id| begin_saved_work(api.clone(), id));
+            earlier_work_before = None;
+            saved_work_loading = saved_work.is_some();
             hydrated_chat = chat.clone();
         }
         if let Some(pump) = saved_work.as_ref() {
             if chat.as_deref() == Some(pump.chat.as_str()) {
-                while let Ok(turns) = pump.receiver.try_recv() {
-                    surface.work("Retained work by original output · chronological · view only");
-                    for turn in turns {
-                        surface.work(&format!(
-                            "Saved output {} · {} · input {}",
-                            turn.output, turn.status, turn.input
-                        ));
-                        surface.work(&format!(
-                            "Original question: {}",
-                            crate::core::terminal_text::tool_display(
-                                &turn.question.chars().take(180).collect::<String>()
-                            )
-                        ));
-                        for line in turn.lines {
-                            surface.work(&crate::core::terminal_text::tool_display(&line));
+                while let Ok(batch) = pump.receiver.try_recv() {
+                    saved_work_loading = false;
+                    earlier_work_before = batch.before;
+                    let mut rows = vec![];
+                    if batch.failed {
+                        surface.work("Earlier work could not be read. Ctrl+L retries the read; no operation was repeated.");
+                    } else {
+                        rows.push(
+                            "Retained work by original output · chronological · view only".into(),
+                        );
+                        for turn in batch.turns {
+                            rows.push(format!(
+                                "Saved output {} · {} · input {}",
+                                turn.output, turn.status, turn.input
+                            ));
+                            rows.push(format!(
+                                "Original question: {}",
+                                crate::core::terminal_text::tool_display(
+                                    &turn.question.chars().take(180).collect::<String>()
+                                )
+                            ));
+                            rows.extend(
+                                turn.lines
+                                    .into_iter()
+                                    .map(|line| crate::core::terminal_text::tool_display(&line)),
+                            );
+                        }
+                        if earlier_work_before.is_some() {
+                            rows.push(
+                                "Ctrl+L loads earlier work without executing operations.".into(),
+                            );
+                        } else {
+                            rows.push("All saved input turns have been read.".into());
+                        }
+                        if batch.prepend {
+                            surface.prepend_work(&rows);
+                        } else {
+                            for row in rows {
+                                surface.work(&row);
+                            }
                         }
                     }
                     dirty = true;
                 }
             }
+        }
+        for notice in background_tasks.poll() {
+            surface.text(
+                out,
+                &format!("\n{}\n", crate::core::terminal_text::tool_display(&notice)),
+            )?;
+            dirty = true;
         }
         let active_turn_id = active_remote_turn
             .as_ref()
@@ -6663,6 +6919,7 @@ fn interactive<G: ChatApi + 'static>(
                             &mut remote_publisher,
                             &mut thinking_visible,
                             &mut agent_options,
+                            mode,
                             chat.as_deref(),
                             &mut resume_choices,
                             &mut surface,
@@ -6831,17 +7088,18 @@ fn interactive<G: ChatApi + 'static>(
             parent_pump = ParentEventPump::default();
             dirty = true;
         }
-        if dirty || receiver.is_some() || recording.is_some() || voice_job.is_some() {
-            let pending_action = |state: &ChatState| {
-                state.pending_action.as_ref().is_some_and(|action| {
-                    action.receipt.status == "pending" && action.receipt.matches(&action.request)
-                }) || state.pending_delegation.is_some()
-            };
+        if dirty
+            || receiver.is_some()
+            || recording.is_some()
+            || voice_job.is_some()
+            || background_tasks.active() > 0
+        {
             if let Some(pending) = state.pending_decision.as_ref() {
                 surface.set_awaiting_decision(pending);
             } else {
                 surface.set_awaiting_approval(
-                    pending_action(&state) || child_state.as_ref().is_some_and(pending_action),
+                    awaiting_action_approval(&state)
+                        || child_state.as_ref().is_some_and(awaiting_action_approval),
                 );
             }
             command_selection.update(&editor.text);
@@ -6857,6 +7115,7 @@ fn interactive<G: ChatApi + 'static>(
                 agent_options.effort.as_deref().unwrap_or("default effort"),
                 state.context_usage,
             );
+            let background_status = background_tasks.indicator();
             surface.paint_with_commands(
                 out,
                 &state,
@@ -6867,7 +7126,7 @@ fn interactive<G: ChatApi + 'static>(
                 } else {
                     None
                 },
-                voice_status.as_deref(),
+                voice_status.as_deref().or(background_status.as_deref()),
                 visible_suggestions,
                 command_selection.selected(visible_suggestions.len()),
                 slash::valid_token(&editor.text),
@@ -6885,8 +7144,9 @@ fn interactive<G: ChatApi + 'static>(
         dirty = true;
         match event::read()? {
             Event::Resize(w, h) => {
-                surface.resize(out, w, h)?;
-                height = h;
+                let (width, new_height) = crossterm::terminal::size().unwrap_or((w, h));
+                surface.sync_size(out, width, new_height)?;
+                height = new_height;
             }
             Event::Paste(text) if receiver.is_none() => {
                 surface.close_stats();
@@ -6963,6 +7223,19 @@ fn interactive<G: ChatApi + 'static>(
                         }
                         _ => surface.close_stats(),
                     }
+                }
+                if expanded && control && matches!(key.code, KeyCode::Char('l' | 'L')) {
+                    if !saved_work_loading {
+                        if let (Some(id), Some(before)) =
+                            (chat.clone(), earlier_work_before.clone())
+                        {
+                            saved_work = Some(begin_saved_work_page(api.clone(), id, Some(before)));
+                            saved_work_loading = true;
+                        } else {
+                            surface.work("All saved input turns have been read.");
+                        }
+                    }
+                    continue;
                 }
                 if expanded && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
                     surface.scroll_details(if key.code == KeyCode::PageUp { 1 } else { -1 });
@@ -7275,6 +7548,22 @@ fn interactive<G: ChatApi + 'static>(
                                     dirty = true;
                                     continue;
                                 }
+                                if matches!(&command, SlashCommand::Tasks(_)) {
+                                    let message = background_tasks.command(
+                                        api.clone(),
+                                        &text,
+                                        &agent_options,
+                                    );
+                                    surface.text(
+                                        out,
+                                        &format!(
+                                            "\n{}\n",
+                                            crate::core::terminal_text::tool_display(&message)
+                                        ),
+                                    )?;
+                                    dirty = true;
+                                    continue;
+                                }
                                 if matches!(&command, SlashCommand::Resume(_))
                                     && (state.pending_action.is_some()
                                         || state.pending_delegation.is_some()
@@ -7307,6 +7596,7 @@ fn interactive<G: ChatApi + 'static>(
                                     &mut remote_publisher,
                                     &mut thinking_visible,
                                     &mut agent_options,
+                                    mode,
                                     chat.as_deref(),
                                     &mut resume_choices,
                                     &mut surface,
@@ -7589,28 +7879,70 @@ fn path_check_observation(
     )
 }
 
-/// The account defaults section of the settings view.
-fn account_defaults_text(d: &Value) -> String {
-    let on = |key: &str| {
-        if d[key].as_bool().unwrap_or(false) {
-            "on"
-        } else {
-            "off"
-        }
-    };
-    let web = if d["needs_web"].as_bool().unwrap_or(false) {
-        d["web_mode"].as_str().unwrap_or("fast")
+fn current_settings_text(
+    options: &AgentOptions,
+    mode: ExecutionMode,
+    remote: bool,
+    auto_update: bool,
+) -> String {
+    let on = |value| if value { "on" } else { "off" };
+    let memory = if options.use_memory {
+        options.memory_scope.as_deref().unwrap_or("local")
     } else {
         "off"
     };
+    let mut text = format!(
+        "Current chat:\n  Model: {}\n  Effort: {} · Permissions: {}\n  Web: {} · Memory: {} · Thinking: {}\n  Auto-update: {} · Phone control: {}",
+        options.model_id.as_deref().unwrap_or("server default"),
+        options.effort.as_deref().unwrap_or("account default"),
+        mode.label(),
+        if options.needs_web {
+            options.web_mode.as_str()
+        } else {
+            "off"
+        },
+        memory,
+        on(options.thinking),
+        on(auto_update),
+        on(remote)
+    );
+    if options.use_memory {
+        text.push_str(&format!(
+            "\n  Topic: {}",
+            options
+                .memory_topic
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default")
+        ));
+    }
+    text
+}
+
+/// Account defaults use the existing response, with unknown older fields
+/// explicitly inherited. This readout never changes settings or permissions.
+fn account_defaults_text(d: &Value) -> String {
+    let on = |key: &str| {
+        d[key]
+            .as_bool()
+            .map_or("server default", |value| if value { "on" } else { "off" })
+    };
+    let web = match d["needs_web"].as_bool() {
+        Some(false) => "off",
+        Some(true) => d["web_mode"].as_str().unwrap_or("fast"),
+        None => "server default",
+    };
     format!(
-        "Defaults for new chats: effort {}; memory {}; web {}; thinking {}; CLI auto-update {}. Model: {}. Change model with /connect; change other defaults with /settings effort|memory|web|thinking <value>.",
-        d["effort"].as_str().unwrap_or("low"),
-        d["memory_scope"].as_str().unwrap_or("local"),
+        "New chat defaults:\n  Model: {}\n  Effort: {} · Web: {}\n  Memory: {} · Thinking: {}\n  Auto-update: {}\n\nChange model: /connect\nChange defaults: /settings <field> <value>",
+        d["model_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("server default"),
+        d["effort"].as_str().unwrap_or("server default"),
         web,
+        d["memory_scope"].as_str().unwrap_or("server default"),
         on("thinking"),
-        on("cli_auto_update"),
-        d["model_id"].as_str().unwrap_or("server default"),
+        on("cli_auto_update")
     )
 }
 
@@ -7769,6 +8101,30 @@ mod tests {
     }
 
     #[test]
+    fn settings_rows_show_actual_host_permission_and_omit_redundant_disabled_scope() {
+        let options = AgentOptions {
+            model_id: Some("bonsai25-uncensored".into()),
+            effort: Some("high".into()),
+            use_memory: false,
+            memory_scope: Some("global".into()),
+            ..AgentOptions::default()
+        };
+        for mode in [
+            ExecutionMode::ReadOnly,
+            ExecutionMode::Supervised,
+            ExecutionMode::Project,
+            ExecutionMode::Full,
+        ] {
+            let text = current_settings_text(&options, mode, false, false);
+            assert!(text.contains(&format!("Permissions: {}", mode.label())));
+            assert!(text.contains("Memory: off"));
+            assert!(!text.contains("off (off)"));
+            assert!(!text.contains("Topic:"));
+        }
+        assert!(account_defaults_text(&json!({})).contains("server default"));
+    }
+
+    #[test]
     fn settings_defaults_patch_the_account_keys() {
         assert_eq!(
             account_default_patch("effort", "high"),
@@ -7798,11 +8154,14 @@ mod tests {
             "effort": "medium", "memory_scope": "global", "needs_web": true,
             "web_mode": "deep", "thinking": true, "cli_auto_update": false
         }));
-        assert!(
-            text.contains(
-                "effort medium; memory global; web deep; thinking on; CLI auto-update off"
-            )
-        );
+        for row in [
+            "New chat defaults:",
+            "Effort: medium · Web: deep",
+            "Memory: global · Thinking: on",
+            "Auto-update: off",
+        ] {
+            assert!(text.contains(row));
+        }
     }
     use crate::domain::models::chat::ChatSummary;
     use serde_json::json;
@@ -9227,6 +9586,10 @@ mod tests {
         .unwrap();
         let (gate, sender) = crate::domain::services::command_safety::Gate::controlled_fixture();
         state.pending_action.as_mut().unwrap().assessment = Some(gate);
+        assert!(
+            !awaiting_action_approval(&state),
+            "choice controls must stay hidden while assessment is pending"
+        );
         let mut worker = ActionWorker::default();
         auto_run_pending_action(&api, &mut state, Some(SESSION), &mut worker).unwrap();
         assert_eq!(
@@ -9246,8 +9609,62 @@ mod tests {
             state.pending_action.as_ref().unwrap().decision,
             ExecutionDecision::Ask { .. }
         ));
+        assert!(
+            awaiting_action_approval(&state),
+            "manual choices become available only after assessment completes"
+        );
         assert!(worker.thread.is_none() && worker.result.is_none());
         assert!(api.results.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn completed_assessment_preserves_parent_or_child_label_and_manual_choices() {
+        const SESSION: &str = "40000000-0000-4000-8000-000000000004";
+        for child in [false, true] {
+            let api = PolicyFixture::default();
+            let mut state = policy_state(
+                "run_command",
+                json!({"cwd":".","argv":["printf","assessment-fixture"]}),
+            );
+            submit_tool_call(
+                &api,
+                &mut state,
+                Some(SESSION),
+                true,
+                ExecutionMode::Supervised,
+                false,
+            )
+            .unwrap();
+            let (gate, sender) =
+                crate::domain::services::command_safety::Gate::controlled_fixture();
+            state.pending_action.as_mut().unwrap().assessment = Some(gate);
+            sender
+                .send(crate::domain::services::command_safety::Result {
+                    assessment: None,
+                    summary: "Manual command review: unavailable".into(),
+                })
+                .unwrap_or_else(|_| panic!("fixture disconnected"));
+            let mut surface = Surface::new(80, 24, false);
+            let mut out = Vec::new();
+            let mut worker = ActionWorker::default();
+            assert!(
+                refresh_command_assessment(
+                    &api,
+                    &mut state,
+                    Some(SESSION),
+                    &mut worker,
+                    &mut surface,
+                    &mut out,
+                    child
+                )
+                .unwrap()
+            );
+            let text = String::from_utf8(out).unwrap();
+            assert_eq!(text.contains("Child · Run this command?"), child);
+            assert!(text.contains("Run this command?"));
+            assert!(awaiting_action_approval(&state));
+            assert!(worker.thread.is_none() && api.results.lock().unwrap().is_empty());
+        }
     }
 
     #[test]
@@ -12892,15 +13309,219 @@ mod keyed_saved_work_tests {
             panic!("view-only metadata must not change execution")
         }
     }
+    struct DurableApi;
+    impl ChatApi for DurableApi {
+        fn send(&self, _: Option<&str>, _: &str) -> Result<Box<dyn Read + Send>, ChatFailure> {
+            panic!("replay cannot generate")
+        }
+        fn chats(&self) -> Result<Vec<crate::domain::models::chat::ChatSummary>, ChatFailure> {
+            Ok(vec![])
+        }
+        fn history(&self, id: &str) -> Result<ChatPage, ChatFailure> {
+            Api.history(id)
+        }
+        fn reconnect(&self, _: &str, _: &str, _: u64) -> Result<Box<dyn Read + Send>, ChatFailure> {
+            panic!("replay cannot reconnect an executor")
+        }
+        fn cancel(&self, _: &str, _: &str) -> Result<(), ChatFailure> {
+            panic!("replay cannot cancel")
+        }
+        fn public_work(
+            &self,
+            chat: &str,
+            output: &str,
+            after: i64,
+            after_actions: i64,
+        ) -> Result<crate::domain::models::public_work::WorkPage, ChatFailure> {
+            assert_eq!(after, 0);
+            assert_eq!(after_actions, 0);
+            Ok(serde_json::from_value(json!({"schema_version":1,"view_only":true,"app_id":"cortex","session_id":chat,"output_id":output,"output_status":"failed",
+                "records":[{"event_id":"30000000-0000-4000-8000-000000000001","sequence":1,"call_id":"40000000-0000-4000-8000-000000000001","kind":"proposal","tool_name":"replace_file_content","recorded_at":"now","payload":{"summary":"Proposed file edit","details":"path: settings.ini","truncated":false,"original_bytes":18}},
+                {"event_id":"30000000-0000-4000-8000-000000000002","sequence":2,"call_id":"40000000-0000-4000-8000-000000000001","kind":"observed","tool_name":"replace_file_content","recorded_at":"now","payload":{"summary":"Observed executor result","details":"Updated settings.ini\n@@ -2,1 +2,1 @@\n-development\n+production","truncated":false,"original_bytes":90}}],
+                "actions":[{"sequence":1,"call_id":"40000000-0000-4000-8000-000000000001","executor_session_id":"50000000-0000-4000-8000-000000000001","tool_name":"replace_file_content","action_id":"60000000-0000-4000-8000-000000000001","approved":true,"answered_at":"time1","claimed_at":"time2","cancelled_at":null,"proposed_at":"time0"},
+                {"sequence":2,"call_id":"40000000-0000-4000-8000-000000000002","executor_session_id":"50000000-0000-4000-8000-000000000001","tool_name":"replace_file_content","action_id":"60000000-0000-4000-8000-000000000002","approved":null,"answered_at":null,"claimed_at":null,"cancelled_at":null,"proposed_at":"time0"}],
+                "next_after":null,"next_actions_after":null,"limited":false,"actions_limited":false,"legacy_proposals_limited":false,"legacy_results_unavailable":false})).unwrap())
+        }
+    }
+    struct OlderApi;
+    impl ChatApi for OlderApi {
+        fn send(&self, _: Option<&str>, _: &str) -> Result<Box<dyn Read + Send>, ChatFailure> {
+            panic!("never dispatch")
+        }
+        fn chats(&self) -> Result<Vec<crate::domain::models::chat::ChatSummary>, ChatFailure> {
+            Ok(vec![])
+        }
+        fn history(&self, id: &str) -> Result<ChatPage, ChatFailure> {
+            self.history_page(id, None, 20)
+        }
+        fn history_page(
+            &self,
+            id: &str,
+            before: Option<&str>,
+            _: u32,
+        ) -> Result<ChatPage, ChatFailure> {
+            let indexes = if before.is_some() {
+                vec![1]
+            } else {
+                vec![5, 4, 3, 2]
+            };
+            let inputs=indexes.iter().map(|i|json!({"input_id":format!("30000000-0000-4000-8000-{i:012}"),"text":format!("Question {i}")})).collect::<Vec<_>>();
+            let mut outputs=indexes.iter().map(|i|json!({"output_id":format!("20000000-0000-4000-8000-{i:012}"),"input_id":format!("30000000-0000-4000-8000-{i:012}"),"status":"done","text":"answer"})).collect::<Vec<_>>();
+            if before.is_none() {
+                for i in 6..10 {
+                    outputs.push(json!({"output_id":format!("20000000-0000-4000-8000-{i:012}"),"input_id":"30000000-0000-4000-8000-000000000002","status":"failed","text":"failed earlier attempt"}));
+                }
+            }
+            Ok(serde_json::from_value(json!({"chat":{"session_id":id,"app_id":"cortex","title":"fixture","updated_at":"now"},"inputs":inputs,"outputs":outputs})).unwrap())
+        }
+        fn public_work(
+            &self,
+            chat: &str,
+            output: &str,
+            after: i64,
+            after_actions: i64,
+        ) -> Result<crate::domain::models::public_work::WorkPage, ChatFailure> {
+            DurableApi.public_work(chat, output, after, after_actions)
+        }
+        fn reconnect(&self, _: &str, _: &str, _: u64) -> Result<Box<dyn Read + Send>, ChatFailure> {
+            panic!("never reconnect")
+        }
+        fn cancel(&self, _: &str, _: &str) -> Result<(), ChatFailure> {
+            panic!("never cancel")
+        }
+    }
+    #[test]
+    fn fourth_input_and_fourth_output_are_reachable_and_earlier_page_is_read_only() {
+        let chat = "10000000-0000-4000-8000-000000000001";
+        let first = begin_saved_work(Arc::new(OlderApi), chat.into())
+            .receiver
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(first.turns.len(), 8);
+        assert!(first.turns.iter().any(|t| t.question == "Question 5"));
+        assert!(
+            first
+                .turns
+                .iter()
+                .any(|t| t.output == "20000000-0000-4000-8000-000000000009")
+        );
+        let earlier = begin_saved_work_page(Arc::new(OlderApi), chat.into(), first.before)
+            .receiver
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert!(earlier.prepend && !earlier.failed);
+        assert_eq!(earlier.turns[0].question, "Question 1");
+        assert!(
+            earlier.turns[0]
+                .lines
+                .iter()
+                .any(|line| line.contains("@@ -2,1 +2,1 @@"))
+        );
+    }
+
+    struct ChildApi;
+    impl ChatApi for ChildApi {
+        fn send(&self, _: Option<&str>, _: &str) -> Result<Box<dyn Read + Send>, ChatFailure> {
+            panic!("child replay cannot generate")
+        }
+        fn chats(&self) -> Result<Vec<crate::domain::models::chat::ChatSummary>, ChatFailure> {
+            Ok(vec![])
+        }
+        fn history(&self, id: &str) -> Result<ChatPage, ChatFailure> {
+            Api.history(id)
+        }
+        fn reconnect(&self, _: &str, _: &str, _: u64) -> Result<Box<dyn Read + Send>, ChatFailure> {
+            panic!("child replay cannot attach executor")
+        }
+        fn cancel(&self, _: &str, _: &str) -> Result<(), ChatFailure> {
+            panic!("child replay cannot cancel")
+        }
+        fn public_work(
+            &self,
+            chat: &str,
+            output: &str,
+            after: i64,
+            after_actions: i64,
+        ) -> Result<crate::domain::models::public_work::WorkPage, ChatFailure> {
+            let mut page = DurableApi.public_work(chat, output, after, after_actions)?;
+            let child_output = if output.ends_with('1') {
+                "20000000-0000-4000-8000-000000000003"
+            } else {
+                "20000000-0000-4000-8000-000000000001"
+            };
+            page.children = vec![crate::domain::models::public_work::WorkChild {
+                parent_call_id: "40000000-0000-4000-8000-000000000004".into(),
+                child_session_id: chat.into(),
+                child_output_id: child_output.into(),
+                executor_session_id: "50000000-0000-4000-8000-000000000001".into(),
+                child_id: "60000000-0000-4000-8000-000000000003".into(),
+                orchestration_status: "failed".into(),
+                output_status: "failed".into(),
+            }];
+            Ok(page)
+        }
+    }
+    #[test]
+    fn failed_child_diff_is_restored_and_defensive_cycle_guard_never_dispatches() {
+        let lines = saved_public_work(
+            &ChildApi,
+            "10000000-0000-4000-8000-000000000001",
+            "20000000-0000-4000-8000-000000000001",
+        )
+        .unwrap()
+        .join("\n");
+        assert!(lines.contains(
+            "Child output 20000000-0000-4000-8000-000000000003 · failed · orchestration failed"
+        ));
+        assert_eq!(lines.matches("@@ -2,1 +2,1 @@").count(), 2);
+        assert!(lines.contains("depth/count/cycle boundary"));
+    }
+
+    #[test]
+    fn completed_edit_diff_restores_without_executing_and_pending_is_distinct() {
+        let lines = saved_public_work(
+            &DurableApi,
+            "10000000-0000-4000-8000-000000000001",
+            "20000000-0000-4000-8000-000000000001",
+        )
+        .unwrap()
+        .join("\n");
+        for required in [
+            "settings.ini",
+            "@@ -2,1 +2,1 @@",
+            "-development",
+            "+production",
+            "Approved · replace_file_content · call",
+            "Claimed by executor",
+            "Approval not recorded",
+            "duration was not reported",
+            "Actual result/diff unavailable for call 40000000-0000-4000-8000-000000000002",
+        ] {
+            assert!(lines.contains(required), "missing {required}");
+        }
+        assert!(!lines.contains(
+            "Actual result/diff unavailable for call 40000000-0000-4000-8000-000000000001"
+        ));
+    }
+
     #[test]
     fn replay_is_keyed_chronological_includes_running_and_never_dispatches() {
         let pump = begin_saved_work(Arc::new(Api), "10000000-0000-4000-8000-000000000001".into());
-        let turns = pump.receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+        let turns = pump
+            .receiver
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .turns;
         assert_eq!(turns.len(), 2);
         assert_eq!(turns[0].question, "First original question");
         assert_eq!(turns[1].question, "Second original question");
         assert_eq!(turns[1].status, "running");
-        assert!(turns[0].lines.join("\n").contains(&turns[0].output));
+        assert!(
+            turns[0]
+                .lines
+                .join("\n")
+                .contains("Legacy proposal · run_command")
+        );
         assert!(!turns[0].lines.join("\n").contains(&turns[1].output));
         assert!(turns[1].lines.join("\n").contains("still running"));
         assert!(
