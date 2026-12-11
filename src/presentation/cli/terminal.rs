@@ -1,6 +1,6 @@
 //! Inline terminal rendering. No alternate screen and no mouse capture.
 
-use super::highlight::{Language, detect_language, render_diff_code, render_highlighted};
+use super::highlight::{Language, detect_language, render_diff_code, render_token_runs};
 use super::markdown::{Markdown, Style as ResponseStyle};
 use super::slash::CommandSuggestion;
 use crate::{core::terminal_text::clean, domain::services::chat::ChatState};
@@ -1632,10 +1632,41 @@ fn operation_output_lines(
         .collect()
 }
 
+fn operation_branch_prefix(entry: &crate::domain::services::chat::OperationTranscriptEntry) -> &'static str {
+    if entry.depth == 0 {
+        "  ● "
+    } else if entry.is_last_child {
+        "  └─ ● "
+    } else {
+        "  ├─ ● "
+    }
+}
+
+fn operation_outcome_prefix(entry: &crate::domain::services::chat::OperationTranscriptEntry) -> &'static str {
+    if entry.depth == 0 {
+        "  ⎿ "
+    } else if entry.is_last_child {
+        "     ⎿ "
+    } else {
+        "  │  ⎿ "
+    }
+}
+
+fn operation_detail_prefix(entry: &crate::domain::services::chat::OperationTranscriptEntry) -> &'static str {
+    if entry.depth == 0 {
+        "    "
+    } else if entry.is_last_child {
+        "       "
+    } else {
+        "  │    "
+    }
+}
+
 fn operation_header(entry: &crate::domain::services::chat::OperationTranscriptEntry) -> String {
+    let prefix = operation_branch_prefix(entry);
     if let Some(data) = directory_measurement(entry) {
         return format!(
-            "  ● Inspected directory {} · {}",
+            "{prefix}Inspected directory {} · {}",
             visible_literal(data["requested_path"].as_str().unwrap_or("")),
             crate::core::duration::milliseconds(entry.elapsed_ms)
         );
@@ -1649,7 +1680,7 @@ fn operation_header(entry: &crate::domain::services::chat::OperationTranscriptEn
         String::new()
     };
     format!(
-        "  ● {} {}{elapsed}",
+        "{prefix}{} {}{elapsed}",
         operation_verb(entry),
         clean(&entry.target)
     )
@@ -1729,7 +1760,9 @@ fn render_activity_line(
             "pending" | "running" => fg(|theme| theme.pending, Color::Yellow),
             _ => None,
         };
-        write!(out, "  ")?;
+        let branch = operation_branch_prefix(entry);
+        let indent = branch.trim_end_matches("● ");
+        write!(out, "{indent}")?;
         if let Some(color) = marker_color {
             queue!(out, SetForegroundColor(color))?;
         }
@@ -1765,15 +1798,24 @@ fn render_activity_line(
         }
         return Ok(());
     }
-    if line.starts_with("  ⎿ ") {
+    if let Some((prefix, _outcome)) = line
+        .strip_prefix("  ⎿ ")
+        .map(|o| ("  ⎿ ", o))
+        .or_else(|| line.strip_prefix("  │  ⎿ ").map(|o| ("  │  ⎿ ", o)))
+        .or_else(|| line.strip_prefix("     ⎿ ").map(|o| ("     ⎿ ", o)))
+    {
         if let Some(color) = fg(|theme| theme.chrome, Color::Reset) {
             queue!(out, SetForegroundColor(color))?;
         }
-        write!(out, "  ⎿ ")?;
+        write!(out, "{prefix}")?;
         if colour {
             queue!(out, ResetColor)?;
         }
-        let outcome = line.strip_prefix("  ⎿ ").unwrap_or(line);
+        let outcome = line
+            .strip_prefix("  ⎿ ")
+            .or_else(|| line.strip_prefix("  │  ⎿ "))
+            .or_else(|| line.strip_prefix("     ⎿ "))
+            .unwrap_or(line);
         let matching_entry = state
             .operations
             .iter()
@@ -2126,6 +2168,9 @@ pub struct Surface {
     message_band: bool,
     prose_wrap: bool,
     word_buffer: String,
+    in_fenced_code: bool,
+    fence_line_buf: String,
+    code_line_prefix: String,
     active_code_lang: Option<Language>,
     colour: bool,
     detail_anchor: Option<(u64, usize)>,
@@ -2145,6 +2190,8 @@ pub struct Surface {
     executor_degraded: bool,
     awaiting_approval: bool,
     approval_choice: super::choice::ChoicePrompt,
+    execution_paused: bool,
+    queued_steers: Vec<String>,
     /// The tool call of the decision the choice list shows (Cortex 1.8).
     decision_call: Option<String>,
     response: Markdown,
@@ -2165,6 +2212,9 @@ impl Surface {
             message_band: false,
             prose_wrap: false,
             word_buffer: String::new(),
+            in_fenced_code: false,
+            fence_line_buf: String::new(),
+            code_line_prefix: String::new(),
             active_code_lang: None,
             colour,
             detail_anchor: None,
@@ -2186,6 +2236,8 @@ impl Surface {
             executor_degraded: false,
             awaiting_approval: false,
             approval_choice: super::choice::ChoicePrompt::approval(),
+            execution_paused: false,
+            queued_steers: Vec::new(),
             decision_call: None,
             response: Markdown::default(),
             child_response: Markdown::default(),
@@ -2197,10 +2249,15 @@ impl Surface {
     pub fn reset_conversation_state(&mut self) {
         self.awaiting_approval = false;
         self.approval_choice = super::choice::ChoicePrompt::approval();
+        self.execution_paused = false;
+        self.queued_steers.clear();
         self.decision_call = None;
         self.response = Markdown::default();
         self.child_response = Markdown::default();
         self.word_buffer.clear();
+        self.in_fenced_code = false;
+        self.fence_line_buf.clear();
+        self.code_line_prefix.clear();
         self.active_code_lang = None;
         self.prose_wrap = false;
         self.work = WorkLog::default();
@@ -2323,10 +2380,19 @@ impl Surface {
     }
 
     fn panel_content_width(&self) -> usize {
-        if self.columns >= 100 {
-            96
-        } else if self.columns >= 24 {
-            self.columns.saturating_sub(4).max(16)
+        if self.columns >= 24 {
+            self.columns.saturating_sub(4).min(144).max(16)
+        } else {
+            self.columns.saturating_sub(1).max(1)
+        }
+    }
+
+    fn code_or_diff_width(&self) -> usize {
+        if self.columns >= 24 {
+            self.columns
+                .saturating_sub(self.message_indent.width() + 2)
+                .min(160)
+                .max(1)
         } else {
             self.columns.saturating_sub(1).max(1)
         }
@@ -2413,7 +2479,7 @@ impl Surface {
     ) -> io::Result<()> {
         for (style, text) in chunks {
             self.clear(out)?;
-            let is_inline_code = style == ResponseStyle::Code && self.active_code_lang.is_none();
+            let is_inline_code = style == ResponseStyle::Code && !self.in_fenced_code;
             let want_prose_wrap =
                 matches!(style, ResponseStyle::Body | ResponseStyle::Heading) || is_inline_code;
             if !want_prose_wrap || is_inline_code {
@@ -2421,21 +2487,34 @@ impl Surface {
             }
             self.prose_wrap = want_prose_wrap;
             if style == ResponseStyle::Fence {
-                let tag = text
-                    .trim()
-                    .trim_start_matches('`')
-                    .trim_start_matches('~')
-                    .trim();
-                if self.active_code_lang.is_none() && !tag.is_empty() {
-                    self.active_code_lang = Some(detect_language(tag));
-                } else {
-                    self.active_code_lang = None;
+                for ch in text.chars() {
+                    if ch == '\n' {
+                        let tag = self
+                            .fence_line_buf
+                            .trim()
+                            .trim_start_matches('`')
+                            .trim_start_matches('~')
+                            .trim();
+                        if !self.in_fenced_code {
+                            self.in_fenced_code = true;
+                            self.active_code_lang = Some(if tag.is_empty() {
+                                Language::Plain
+                            } else {
+                                detect_language(tag)
+                            });
+                        } else {
+                            self.in_fenced_code = false;
+                            self.active_code_lang = None;
+                        }
+                        self.fence_line_buf.clear();
+                        self.code_line_prefix.clear();
+                    } else {
+                        self.fence_line_buf.push(ch);
+                    }
                 }
             }
-            if style == ResponseStyle::Code
-                && let Some(lang) = self.active_code_lang
-                && self.colour
-            {
+            if style == ResponseStyle::Code && self.in_fenced_code {
+                let lang = self.active_code_lang.unwrap_or(Language::Plain);
                 self.highlighted_code_text(out, &text, lang)?;
                 continue;
             }
@@ -2479,22 +2558,47 @@ impl Surface {
         text: &str,
         lang: Language,
     ) -> io::Result<()> {
+        let code_width = self.code_or_diff_width();
         let mut parts = text.split('\n').peekable();
         while let Some(part) = parts.next() {
             if !part.is_empty() {
-                if self.line.is_empty() && !self.message_indent.is_empty() {
-                    write!(out, "{}", self.message_indent)?;
-                    self.line.clone_from(&self.message_indent);
+                let used = self.line.width().saturating_sub(self.message_indent.width());
+                let first_remaining = code_width.saturating_sub(used);
+                let wrapped = super::highlight::wrap_highlighted_tokens_with_prefix(
+                    &self.code_line_prefix,
+                    part,
+                    lang,
+                    first_remaining,
+                    code_width,
+                );
+                let mut rows = wrapped.iter().peekable();
+                while let Some(runs) = rows.next() {
+                    if runs.is_empty() && rows.peek().is_some() {
+                        write!(out, "\r\n")?;
+                        self.line.clear();
+                        continue;
+                    }
+                    if self.line.is_empty() && !self.message_indent.is_empty() {
+                        write!(out, "{}", self.message_indent)?;
+                        self.line.clone_from(&self.message_indent);
+                    }
+                    render_token_runs(out, runs, self.colour)?;
+                    for (_, piece) in runs {
+                        self.line.push_str(piece);
+                    }
+                    if rows.peek().is_some() {
+                        write!(out, "\r\n")?;
+                        self.line.clear();
+                    }
                 }
-                let max_width = self.columns.saturating_sub(1).max(1);
-                let available = max_width.saturating_sub(self.line.width()).max(1);
-                let piece = clipped(part, available);
-                render_highlighted(out, &piece, lang, self.colour)?;
-                self.line.push_str(&piece);
+                if self.code_line_prefix.len() + part.len() <= 512 {
+                    self.code_line_prefix.push_str(part);
+                }
             }
             if parts.peek().is_some() {
                 write!(out, "\r\n")?;
                 self.line.clear();
+                self.code_line_prefix.clear();
             }
         }
         out.flush()
@@ -2756,8 +2860,8 @@ impl Surface {
 
     fn footer(&self) -> (String, String, String) {
         let margin = self.panel_margin();
-        let width = if self.columns >= 100 {
-            margin.len() + self.panel_content_width()
+        let width = if self.columns >= 24 {
+            self.columns.saturating_sub(2)
         } else {
             self.columns.saturating_sub(1)
         };
@@ -2865,7 +2969,11 @@ impl Surface {
             operations: vec![entry.clone()],
             ..Default::default()
         };
-        let max_width = self.columns.saturating_sub(1).max(1);
+        let max_width = if self.columns >= 24 {
+            self.columns.saturating_sub(2).min(160)
+        } else {
+            self.columns.saturating_sub(1).max(1)
+        };
         let header = operation_header(entry);
         write!(out, "\r\n")?;
         render_activity_line(
@@ -2875,7 +2983,7 @@ impl Surface {
             theme,
             self.colour,
         )?;
-        let outcome = format!("  ⎿ {}", operation_outcome(entry));
+        let outcome = format!("{}{}", operation_outcome_prefix(entry), operation_outcome(entry));
         for row in wrapped_indented(&outcome, max_width) {
             write!(out, "\r\n")?;
             render_activity_line(out, &row, &render_state, theme, self.colour)?;
@@ -2886,8 +2994,9 @@ impl Surface {
             .iter()
             .take(preview_limit)
             .collect::<Vec<_>>();
+        let detail_prefix = operation_detail_prefix(entry);
         for line in &preview {
-            let formatted = format!("    {}", clean(line));
+            let formatted = format!("{detail_prefix}{}", clean(line));
             for row in wrapped_indented(&formatted, max_width) {
                 write!(out, "\r\n")?;
                 render_activity_line(out, &row, &render_state, theme, self.colour)?;
@@ -2899,7 +3008,7 @@ impl Surface {
                 out,
                 "\r\n{}",
                 clipped(
-                    &format!("    … +{remaining} lines · Ctrl+O to expand"),
+                    &format!("{detail_prefix}… +{remaining} lines · Ctrl+O to expand"),
                     max_width
                 )
             )?;
@@ -2907,6 +3016,53 @@ impl Surface {
         write!(out, "\r\n")?;
         out.flush()?;
         self.has_transcript_block = true;
+        Ok(())
+    }
+
+    pub fn set_execution_paused(&mut self, paused: bool) {
+        self.execution_paused = paused;
+    }
+
+    pub fn push_steer(&mut self, text: String) {
+        let cleaned = clean(&text);
+        if !cleaned.is_empty() {
+            self.queued_steers.push(cleaned);
+        }
+    }
+
+    pub fn clear_steers(&mut self) {
+        self.queued_steers.clear();
+    }
+
+    pub fn commentary(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
+        let cleaned = clean(text).trim().to_owned();
+        if cleaned.is_empty() {
+            return Ok(());
+        }
+        self.work.activity(&format!("● {cleaned}"));
+        self.flush_responses(out)?;
+        self.clear(out)?;
+        self.message_indent.clear();
+        self.line.clear();
+        let max_width = self.prose_column_limit();
+        let mut lines = display_wrap_words(&cleaned, max_width.saturating_sub(4).max(12));
+        if let Some(first) = lines.first() {
+            if self.colour {
+                if let Some(color) = terminal_theme().map(|t| t.chrome) {
+                    queue!(out, SetForegroundColor(color))?;
+                }
+            }
+            write!(out, "\r\n  ● {first}")?;
+            for rest in lines.drain(1..) {
+                write!(out, "\r\n    {rest}")?;
+            }
+            if self.colour {
+                queue!(out, ResetColor)?;
+            }
+            write!(out, "\r\n")?;
+            out.flush()?;
+            self.has_transcript_block = true;
+        }
         Ok(())
     }
 
@@ -3444,11 +3600,24 @@ impl Surface {
         if self.stats_open() && editor.is_some() && elapsed.is_none() {
             return self.paint_stats(out);
         }
-        if state.complete || editor.is_some() {
+        if state.complete || (editor.is_some() && elapsed.is_none()) {
             self.flush_responses(out)?;
         }
         let theme = if self.colour { terminal_theme() } else { None };
-        let mut lines = active_status(state, elapsed, expanded);
+        let mut lines = Vec::new();
+        for steer in &self.queued_steers {
+            lines.push(clipped(
+                &format!("  › [Steer] {steer}"),
+                self.columns.saturating_sub(1),
+            ));
+        }
+        if self.execution_paused {
+            lines.push(clipped(
+                "  Paused - Enter steer note, R to resume, Esc to cancel",
+                self.columns.saturating_sub(1),
+            ));
+        }
+        lines.extend(active_status(state, elapsed, expanded));
         let has_active_status = !lines.is_empty();
         if !expanded {
             for line in &mut lines {
@@ -3536,8 +3705,15 @@ impl Surface {
                 } else {
                     1
                 };
+                let placeholder = if self.execution_paused {
+                    "› Steer Cortex (R to resume, Esc to cancel)"
+                } else if elapsed.is_some() {
+                    "› Steer active turn (Ctrl+P pause, Ctrl+C stop)"
+                } else {
+                    "› Message Cortex"
+                };
                 let (draft, column, row) = if editor.text.is_empty() {
-                    ("› Message Cortex".to_owned(), 4, 0)
+                    (placeholder.to_owned(), 4, 0)
                 } else {
                     editor_view(editor, editor_cols, max_rows)
                 };
@@ -3560,8 +3736,15 @@ impl Surface {
                 } else {
                     1
                 };
+                let placeholder = if self.execution_paused {
+                    "› Steer Cortex (R to resume, Esc to cancel)"
+                } else if elapsed.is_some() {
+                    "› Steer active turn (Ctrl+P pause, Ctrl+C stop)"
+                } else {
+                    "› Message Cortex"
+                };
                 let (draft, column, row) = if editor.text.is_empty() {
-                    ("› Message Cortex".to_owned(), 4, 0)
+                    (placeholder.to_owned(), 4, 0)
                 } else {
                     editor_view(editor, editor_cols, max_rows)
                 };
@@ -3580,6 +3763,10 @@ impl Surface {
                 } else {
                     "    ↑↓ run · Tab · Esc"
                 }
+            } else if self.execution_paused {
+                "    Enter steer · R resume · Esc cancel · Ctrl+O work"
+            } else if elapsed.is_some() {
+                "    Enter steer · Ctrl+P pause · Ctrl+C stop · Ctrl+O work"
             } else if editor.text.contains('\n')
                 || self.columns < 64
                 || cfg!(target_os = "android")
@@ -3590,7 +3777,7 @@ impl Surface {
             } else {
                 "    Enter send   Ctrl+J newline   Hold Space dictate"
             };
-            let hint = if suggestion_count == 0 && !expanded {
+            let hint = if suggestion_count == 0 && !expanded && elapsed.is_none() {
                 if self.columns < 64 {
                     format!("{margin}Enter send · Ctrl+J · Ctrl+O")
                 } else {
@@ -3981,9 +4168,11 @@ impl Surface {
                 queue!(out, MoveUp(prefix_rows.min(u16::MAX as usize) as u16))?;
             }
             // Return to the transcript anchor so the repaint does not add a blank line.
+            if self.panel_rows > 0 || !self.line.is_empty() {
+                queue!(out, MoveUp(1))?;
+            }
             queue!(
                 out,
-                MoveUp(1),
                 MoveToColumn(self.line.width().min(new_columns - 1) as u16),
                 Clear(ClearType::FromCursorDown)
             )?;
@@ -4325,6 +4514,7 @@ mod editor_tests {
                     kind: "Read".into(), target: "src/features/conversation/very_long_context_file_name.rs".into(),
                     status: "Returned".into(), elapsed_ms: 140,
                     output: "1: This is a long line whose detail must not displace the input controls.\n2: สวัสดี olá".into(),
+                    ..Default::default()
                 }],
                 ..Default::default()
             };
@@ -4389,6 +4579,7 @@ mod editor_tests {
                 status: "Denied".into(),
                 elapsed_ms: 0,
                 output: "many wrapped result words ".repeat(100),
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -4484,6 +4675,7 @@ mod editor_tests {
                 status: "Returned".into(),
                 output: "1: first line\n2: second line".into(),
                 elapsed_ms: 1200,
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -4526,10 +4718,10 @@ mod editor_tests {
         );
         surface.set_link(Some(false));
         let (left, right, directory) = surface.footer();
-        assert_eq!(left.width() + right.width(), 39);
+        assert_eq!(left.width() + right.width(), 38);
         assert!(left.contains("First turn"));
         assert!(right.contains("disconnected"));
-        assert!(directory.width() <= 39);
+        assert!(directory.width() <= 38);
         surface.reset_conversation_state();
         assert!(surface.work.lines.is_empty());
     }
@@ -4638,6 +4830,7 @@ mod editor_tests {
                     status: "Returned".into(),
                     elapsed_ms: 140,
                     output: "1: first line\n2: second line".into(),
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -4879,6 +5072,7 @@ mod editor_tests {
             status: "Denied".into(),
             elapsed_ms: 0,
             output: "Not executed: denied by owner".into(),
+            ..Default::default()
         };
         let state = ChatState {
             operations: vec![entry.clone()],
@@ -4898,6 +5092,7 @@ mod editor_tests {
             status: "Denied".into(),
             elapsed_ms: 0,
             output: String::new(),
+            ..Default::default()
         };
         for status in [
             "Denied",
@@ -4920,6 +5115,7 @@ mod editor_tests {
             status: "Returned".into(),
             elapsed_ms: 24,
             output: "1: actual line".into(),
+            ..Default::default()
         };
         let state = ChatState {
             operations: vec![entry.clone()],
@@ -4943,6 +5139,7 @@ mod editor_tests {
             status: "exit code 0".into(),
             elapsed_ms: 125,
             output: "exit code: 0\nstdout:\nfixture.txt\nsecond.txt\nstderr:\n".into(),
+            ..Default::default()
         };
         let mut output = Vec::new();
         surface.operation_result(&mut output, &entry).unwrap();
@@ -4986,6 +5183,7 @@ mod editor_tests {
             kind: "Command".into(), target: "curl -H Authorization: Bearer fixture-target-secret".into(),
             status: "exit code 1".into(), elapsed_ms: 5,
             output: "exit code: 1\nstdout:\nAuthorization: Bearer fixture-bearer-secret\nAPI_KEY=fixture-api-secret\nstderr:\nfailed password=fixture-error-secret".into(),
+            ..Default::default()
         };
         let mut output = Vec::new();
         surface.operation_result(&mut output, &entry).unwrap();
@@ -5059,6 +5257,7 @@ mod editor_tests {
                 .map(|line| format!("{line}: line {line}"))
                 .collect::<Vec<_>>()
                 .join("\n"),
+            ..Default::default()
         };
         let state = ChatState {
             operations: vec![entry],
@@ -5083,6 +5282,7 @@ mod editor_tests {
             elapsed_ms: 25,
             output: "terminated by signal: 15\nstdout:\nexit code: 0\nstderr:\nlast diagnostic"
                 .into(),
+            ..Default::default()
         };
         assert!(operation_outcome(&entry).starts_with("signal 15"));
         assert!(!operation_outcome(&entry).contains("exit unknown"));
@@ -5206,6 +5406,7 @@ mod editor_tests {
             status: "Failed".into(),
             elapsed_ms: 10,
             output: "File not found".into(),
+            ..Default::default()
         };
         assert_eq!(operation_outcome(&failed), "Failed · File not found");
         assert_eq!(operation_outcome_color(&failed, None), Color::Red);
@@ -5442,6 +5643,7 @@ mod recording_row_update_tests {
             status: "Applied".into(),
             elapsed_ms: 42,
             output: "File change applied.\nUpdated src/main.rs +1 -1\n@@ -10,3 +10,3 @@\n  let a = 1;\n- let b = 2;\n+ let b = 3;\n  let c = 4;\n".into(),
+            ..Default::default()
         };
         let mut out = Vec::new();
         surface.operation_result(&mut out, &entry).unwrap();
@@ -5515,11 +5717,12 @@ mod recording_row_update_tests {
     }
 
     #[test]
-    fn wide_terminal_caps_composer_rules_and_footer_at_96_cells() {
-        let mut surface = Surface::new(120, 40, false);
+    fn wide_terminal_scales_composer_footer_and_caps_prose() {
+        let mut surface = Surface::new(160, 45, false);
         let state = ChatState::default();
         let editor = Editor::default();
         surface.set_runtime_metadata("cortex-m0", "high", Some((7, 100)));
+        surface.set_link(Some(true));
         let mut out = Vec::new();
         surface
             .paint(&mut out, &state, false, None, Some(&editor), None)
@@ -5530,8 +5733,24 @@ mod recording_row_update_tests {
             .find(|line| line.contains("────"))
             .expect("rule row present");
         let dashes = rule_row.chars().filter(|c| *c == '─').count();
-        assert_eq!(dashes, 96);
+        assert_eq!(dashes, 144);
+        let (footer_left, footer_status, _) = surface.footer();
+        assert_eq!(footer_left.width() + footer_status.width(), 158);
         assert!(rendered.contains("  cortex-m0 · high · Context 7%"));
+
+        // Long fenced Rust code soft-wraps inside 160-col bound without clipping characters.
+        let mut code_out = Vec::new();
+        surface.begin_assistant_turn(&mut code_out).unwrap();
+        let long_code = format!(
+            "```rust\nlet long_var = \"{}\";\n```\n",
+            "x".repeat(165)
+        );
+        surface.assistant_text(&mut code_out, &long_code).unwrap();
+        surface.flush_responses(&mut code_out).unwrap();
+        let code_text = String::from_utf8(code_out).unwrap();
+        assert_eq!(code_text.matches('x').count(), 165);
+        assert!(!code_text.contains('…'));
+
         let mut stats_out = Vec::new();
         surface
             .stats(
@@ -5542,5 +5761,99 @@ mod recording_row_update_tests {
         let stats_text = String::from_utf8(stats_out).unwrap();
         assert!(stats_text.contains("  Statistics"));
         assert!(stats_text.contains("  Total time: 39s"));
+    }
+
+    #[test]
+    fn nested_child_operations_render_two_level_tree_connectors() {
+        let mut surface = Surface::new(100, 30, false);
+        let first = crate::domain::services::chat::OperationTranscriptEntry {
+            kind: "Read".into(),
+            target: "Cargo.toml".into(),
+            status: "Returned".into(),
+            elapsed_ms: 15,
+            output: "1: [package]".into(),
+            depth: 1,
+            parent_call_id: Some("10000000-0000-4000-8000-000000000001".into()),
+            is_last_child: false,
+        };
+        let last = crate::domain::services::chat::OperationTranscriptEntry {
+            kind: "Command".into(),
+            target: "cargo test".into(),
+            status: "exit code 0".into(),
+            elapsed_ms: 40,
+            output: "exit code: 0\nstdout:\nok".into(),
+            depth: 1,
+            parent_call_id: Some("10000000-0000-4000-8000-000000000001".into()),
+            is_last_child: true,
+        };
+        let mut out = Vec::new();
+        surface.operation_result(&mut out, &first).unwrap();
+        surface.operation_result(&mut out, &last).unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("  ├─ ● Read Cargo.toml"));
+        assert!(rendered.contains("  │  ⎿ 1 line"));
+        assert!(rendered.contains("  └─ ● Ran cargo test"));
+        assert!(rendered.contains("     ⎿ exit 0"));
+    }
+
+    #[test]
+    fn grounded_commentary_and_empty_frame_resize_behave_cleanly() {
+        let mut surface = Surface::new(80, 24, false);
+        let mut out = Vec::new();
+        surface.commentary(&mut out, "Checking src/main.rs before editing.").unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("  ● Checking src/main.rs before editing."));
+
+        // Empty surface resize must not emit cursor-up sequences into committed scrollback.
+        let mut resize_out = Vec::new();
+        surface.resize(&mut resize_out, 100, 30).unwrap();
+        let resize_ansi = String::from_utf8(resize_out).unwrap();
+        assert!(!resize_ansi.contains("\x1b[1A"), "unexpected MoveUp(1): {resize_ansi:?}");
+    }
+
+    #[test]
+    fn streamed_fenced_code_stays_unwrapped_at_160_and_wraps_at_80() {
+        let comment = "// This is a long single-line Rust comment measuring 132 chars so it must remain one unbroken line at 160 columns without wrapping.";
+        assert!(comment.len() >= 130);
+        let chunks = [
+            "```",
+            "rust",
+            "\n",
+            "// This is a long single-line Rust comment ",
+            "measuring 132 chars so it must remain one unbroken ",
+            "line at 160 columns without wrapping.\n",
+            "```",
+            "\n",
+        ];
+
+        // 160-col wide terminal: comment stays on one unbroken line.
+        let mut wide = Surface::new(160, 45, true);
+        let mut wide_out = Vec::new();
+        wide.begin_assistant_turn(&mut wide_out).unwrap();
+        for chunk in chunks {
+            wide.assistant_text(&mut wide_out, chunk).unwrap();
+        }
+        wide.flush_responses(&mut wide_out).unwrap();
+        let wide_plain = crate::core::terminal_text::clean(&String::from_utf8(wide_out).unwrap());
+        assert!(wide_plain.contains(comment), "unexpected wrap in 160 cols: {wide_plain:?}");
+
+        // 80-col terminal: same chunked comment wraps cleanly inside 78 cols and stays Comment-colored.
+        let mut narrow = Surface::new(80, 24, true);
+        let mut narrow_out = Vec::new();
+        narrow.begin_assistant_turn(&mut narrow_out).unwrap();
+        for chunk in chunks {
+            narrow.assistant_text(&mut narrow_out, chunk).unwrap();
+        }
+        narrow.flush_responses(&mut narrow_out).unwrap();
+        let narrow_raw = String::from_utf8(narrow_out).unwrap();
+        let narrow_plain = crate::core::terminal_text::clean(&narrow_raw);
+        let code_rows: Vec<&str> = narrow_plain
+            .lines()
+            .filter(|l| l.contains("This is a long") || l.contains("measuring 132") || l.contains("unbroken") || l.contains("wrapping."))
+            .collect();
+        assert!(code_rows.len() >= 2, "expected wrap in 80 cols: {narrow_plain:?}");
+        for row in code_rows {
+            assert!(row.width() <= 80);
+        }
     }
 }

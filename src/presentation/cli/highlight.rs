@@ -7,6 +7,8 @@ use crossterm::{
     style::{Color, ResetColor, SetBackgroundColor, SetForegroundColor},
 };
 use std::io::{self, Write};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Language {
@@ -415,6 +417,143 @@ fn token_color(kind: TokenKind) -> Option<Color> {
     }
 }
 
+pub fn render_token_runs(
+    out: &mut impl Write,
+    runs: &[(TokenKind, String)],
+    colour: bool,
+) -> io::Result<()> {
+    for (kind, slice) in runs {
+        if !colour {
+            write!(out, "{slice}")?;
+            continue;
+        }
+        if let Some(color) = token_color(*kind) {
+            queue!(out, SetForegroundColor(color))?;
+            write!(out, "{slice}")?;
+            queue!(out, ResetColor)?;
+        } else {
+            write!(out, "{slice}")?;
+        }
+    }
+    Ok(())
+}
+
+/// Soft-wraps a single syntax-tokenized line into display rows up to `max_cols`,
+/// preserving token kinds across wrapped boundaries and breaking at whitespace
+/// when a clean break point exists.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn wrap_highlighted_tokens(
+    line: &str,
+    lang: Language,
+    max_cols: usize,
+) -> Vec<Vec<(TokenKind, String)>> {
+    wrap_highlighted_tokens_with_prefix("", line, lang, max_cols, max_cols)
+}
+
+pub fn wrap_highlighted_tokens_with_prefix(
+    prefix: &str,
+    suffix: &str,
+    lang: Language,
+    first_row_remaining: usize,
+    max_cols: usize,
+) -> Vec<Vec<(TokenKind, String)>> {
+    let cont_limit = max_cols.max(1);
+    let first_limit = first_row_remaining;
+    let combined = if prefix.is_empty() {
+        std::borrow::Cow::Borrowed(suffix)
+    } else {
+        std::borrow::Cow::Owned(format!("{prefix}{suffix}"))
+    };
+    let tokens = tokenize_line(&combined, lang);
+    let prefix_bytes = prefix.len();
+    let mut byte_pos = 0usize;
+    let mut graphemes: Vec<(TokenKind, String, usize, bool)> = Vec::new();
+    for (kind, text) in tokens {
+        let tok_start = byte_pos;
+        let tok_end = byte_pos + text.len();
+        byte_pos = tok_end;
+        if tok_end <= prefix_bytes {
+            continue;
+        }
+        let slice = if tok_start < prefix_bytes {
+            &text[prefix_bytes - tok_start..]
+        } else {
+            &text
+        };
+        for g in slice.graphemes(true) {
+            let w = g.width();
+            let ws = g.chars().all(char::is_whitespace);
+            graphemes.push((kind, g.to_owned(), w, ws));
+        }
+    }
+    if graphemes.is_empty() {
+        return vec![Vec::new()];
+    }
+
+    let push_runs = |slice: &[(TokenKind, String, usize, bool)]| -> Vec<(TokenKind, String)> {
+        let mut runs: Vec<(TokenKind, String)> = Vec::new();
+        for (kind, g, _, _) in slice {
+            if let Some((last_kind, last_text)) = runs.last_mut()
+                && *last_kind == *kind
+            {
+                last_text.push_str(g);
+            } else {
+                runs.push((*kind, g.clone()));
+            }
+        }
+        runs
+    };
+
+    let mut rows = Vec::new();
+    let mut start = 0usize;
+    let first_word_width: usize = graphemes
+        .iter()
+        .take_while(|(_, _, _, ws)| !*ws)
+        .map(|(_, _, w, _)| *w)
+        .sum();
+    if first_limit < first_word_width && first_word_width <= cont_limit && !prefix.is_empty() {
+        // Current row cannot fit the next non-whitespace word; start it on a new line.
+        rows.push(Vec::new());
+    }
+
+    while start < graphemes.len() {
+        let limit = if rows.is_empty() {
+            first_limit.max(1)
+        } else {
+            cont_limit
+        };
+        let mut col = 0usize;
+        let mut end = start;
+        let mut last_ws_end: Option<usize> = None;
+        while end < graphemes.len() {
+            let (_, _, w, ws) = &graphemes[end];
+            if col + *w > limit && end > start {
+                break;
+            }
+            col += *w;
+            end += 1;
+            if *ws {
+                last_ws_end = Some(end);
+            }
+        }
+        let split_at = if end < graphemes.len() {
+            if let Some(ws_end) = last_ws_end
+                && ws_end > start
+            {
+                ws_end
+            } else {
+                end
+            }
+        } else {
+            end
+        };
+        rows.push(push_runs(&graphemes[start..split_at]));
+        start = split_at;
+    }
+    rows
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn render_highlighted(
     out: &mut impl Write,
     line: &str,
@@ -424,16 +563,7 @@ pub fn render_highlighted(
     if !colour {
         return write!(out, "{}", clean(line));
     }
-    for (kind, slice) in tokenize_line(line, lang) {
-        if let Some(color) = token_color(kind) {
-            queue!(out, SetForegroundColor(color))?;
-            write!(out, "{slice}")?;
-            queue!(out, ResetColor)?;
-        } else {
-            write!(out, "{slice}")?;
-        }
-    }
-    Ok(())
+    render_token_runs(out, &tokenize_line(line, lang), true)
 }
 
 pub fn render_diff_code(
@@ -513,5 +643,22 @@ mod tests {
         .unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(!text.contains("\x1b[31m"));
+    }
+
+    #[test]
+    fn soft_wraps_long_highlighted_lines_preserving_token_kinds() {
+        let line = "pub fn very_long_function_name_for_layout_check(alpha: String, beta: usize) -> Result<Vec<String>, usize> { Ok(vec![alpha]) } // trailing comment that wraps across multiple terminal rows cleanly";
+        let rows = wrap_highlighted_tokens(line, Language::Rust, 60);
+        assert!(rows.len() >= 4);
+        let joined: String = rows
+            .iter()
+            .flat_map(|row| row.iter().map(|(_, s)| s.as_str()))
+            .collect();
+        assert_eq!(joined, line);
+        assert!(rows.iter().all(|row| {
+            let width: usize = row.iter().map(|(_, s)| s.width()).sum();
+            width <= 60
+        }));
+        assert!(rows.last().unwrap().iter().all(|(k, _)| *k == TokenKind::Comment));
     }
 }
