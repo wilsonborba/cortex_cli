@@ -1,337 +1,42 @@
-name: CLI release artifacts
-
+name: Actual public macOS installer verification
 on:
-  push:
-    branches:
-      - feature/cli-release-packaging
-    tags:
-      - 'v*'
   workflow_dispatch:
-
 permissions:
-  contents: write
-
-env:
-  CARGO_BUILD_JOBS: '2'
-  CARGO_INCREMENTAL: '0'
-  RUST_TEST_THREADS: '2'
-
+  contents: read
 jobs:
-  resolve-version:
-    runs-on: ubuntu-24.04
-    outputs:
-      version: ${{ steps.version.outputs.version }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Resolve release version
-        id: version
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          GIT_REF: ${{ github.ref }}
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          package_version="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)"
-          if [[ ! "$package_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Cargo.toml must declare a stable X.Y.Z package version." >&2
-            exit 1
-          fi
-          if [[ "$GIT_REF" == refs/tags/* ]]; then
-            if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo "Expected a stable vX.Y.Z tag, got: $RELEASE_TAG" >&2
-              exit 1
-            fi
-            tag_version="${RELEASE_TAG#v}"
-            if [[ "$tag_version" != "$package_version" ]]; then
-              echo "Tag version $tag_version does not match Cargo.toml $package_version" >&2
-              exit 1
-            fi
-          elif [[ "$EVENT_NAME" == push && "$GIT_REF" != refs/heads/feature/cli-release-packaging ]]; then
-            echo "Unexpected push ref: $GIT_REF" >&2
-            exit 1
-          fi
-          echo "version=$package_version" >> "$GITHUB_OUTPUT"
-
-  build:
-    name: ${{ matrix.target }}
-    needs: resolve-version
+  install:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-          - runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
-          - runner: macos-15
+          - os: macos-15
             target: aarch64-apple-darwin
-    runs-on: ${{ matrix.runner }}
+            digest: 0106e32742a2b28cec10ad379560c40c8759055a052729ddad7e9f70aa531c0b
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            digest: 2a5847b5425631b95bd520f51010652817a69c8a72a11575e12211c46cea6b24
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Linux build dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends \
-            libasound2-dev libdbus-1-dev pkg-config
-
-      - name: Install Rust toolchain
-        run: |
-          rustup toolchain install 1.91.1 --profile minimal
-          rustup default 1.91.1
-
-      - name: Verify paired worker source snapshot
-        run: python3 -I scripts/command-safety/verify_bundle.py
-
-      - name: Set portable Whisper CPU baseline
-        run: |
-          python3 -m unittest discover -s scripts/tests -v
-          python3 scripts/portable-voice-build.py --target '${{ matrix.target }}' --env-file "$GITHUB_ENV"
-
-      - name: Build native CLI
-        run: cargo build --locked --release --bin cortex
-
-      - name: Run release installer and CLI fixtures
-        run: >-
-          cargo test --locked --release
-          --lib --test install_script --test package_release --test cli
-          --test tools --test tool_lifecycle
-
-      # Keychain trusts an application by its code signature. One stable
-      # identity keeps "Always Allow" valid after an update, so macOS does
-      # not ask for the login keychain password after each release.
-      - name: Sign macOS binary with the stable Cortex identity
-        if: runner.os == 'macOS'
-        env:
-          MACOS_SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
-          MACOS_SIGNING_P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}
-        run: scripts/sign-macos.sh target/release/cortex
-
-      - name: Verify signed macOS credential survival across upgrade
-        if: runner.os == 'macOS'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TARGET: ${{ matrix.target }}
-        run: |
-          previous="$RUNNER_TEMP/cortex-keychain-previous"
-          mkdir -p "$previous"
-          gh release download v0.9.16 --repo wilsonborba/cortex_cli \
-            --pattern "cortex-v0.9.16-${RELEASE_TARGET}.tar.gz" \
-            --pattern SHA256SUMS --dir "$previous"
-          (cd "$previous" && grep "cortex-v0.9.16-${RELEASE_TARGET}.tar.gz$" SHA256SUMS | shasum -a 256 -c -)
-          tar -xzf "$previous/cortex-v0.9.16-${RELEASE_TARGET}.tar.gz" -C "$previous"
-          python3 scripts/macos-keychain-upgrade.py \
-            --previous "$previous/cortex" --current target/release/cortex \
-            --report "$RUNNER_TEMP/macos-keychain-upgrade.json"
-
-      - name: Upload macOS credential survival receipt
-        if: runner.os == 'macOS'
-        uses: actions/upload-artifact@v4
-        with:
-          name: macos-keychain-upgrade-${{ matrix.target }}
-          path: ${{ runner.temp }}/macos-keychain-upgrade.json
-          if-no-files-found: error
-          retention-days: 30
-
-      - name: Verify actual portable Whisper compiler flags
-        run: >-
-          python3 scripts/portable-voice-build.py --target '${{ matrix.target }}'
-          --check-build-root target/release/build
-          --report "$RUNNER_TEMP/portable-voice-build.json"
-
-      - name: Cache pinned voice QA model
-        uses: actions/cache@v4
-        with:
-          path: |
-            ${{ runner.temp }}/cortex-voice-qa-cache/cortex/voice/ggml-small-q5_1.bin
-            ~/Library/Caches/Cortex/voice/ggml-small-q5_1.bin
-          key: ${{ runner.os }}-whisper-small-q5_1-ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb
-          enableCrossOsArchive: true
-
-      - name: Execute packaged speech worker on synthetic PCM
-        run: >-
-          python3 scripts/smoke-voice-worker.py --binary target/release/cortex
-          --download-model
-          --report "$RUNNER_TEMP/portable-voice-worker.json"
-
-      - name: Upload production speech worker receipts
-        uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: portable-voice-worker-${{ matrix.target }}
-          path: |
-            ${{ runner.temp }}/portable-voice-build.json
-            ${{ runner.temp }}/portable-voice-worker.json
-
-      - name: Check release binary version
-        env:
-          EXPECTED_VERSION: ${{ needs.resolve-version.outputs.version }}
-        run: |
-          actual="$(target/release/cortex --version)"
-          expected="Cortex $EXPECTED_VERSION"
-          if [[ "$actual" != "$expected" ]]; then
-            echo "Expected '$expected', got '$actual'" >&2
-            exit 1
-          fi
-
-      - name: Package archive and checksum
+      - name: Install with Apple system Bash and compare the public release
+        shell: /bin/bash -e -o pipefail {0}
         env:
           RELEASE_TARGET: ${{ matrix.target }}
+          ARCHIVE_SHA256: ${{ matrix.digest }}
         run: |
-          staging="$RUNNER_TEMP/cortex-release"
-          mkdir -p "$staging"
-          scripts/package-release.sh \
-            --version '${{ needs.resolve-version.outputs.version }}' \
-            --target "$RELEASE_TARGET" \
-            --binary target/release/cortex \
-            --output-dir "$staging"
-
-      - name: Upload workflow artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: cortex-${{ matrix.target }}
-          path: ${{ runner.temp }}/cortex-release/*
-          if-no-files-found: error
-          retention-days: 14
-
-  build-android:
-    name: ${{ matrix.target }}
-    needs: resolve-version
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [aarch64-linux-android, x86_64-linux-android]
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install pinned Rust and Android NDK
-        env:
-          RELEASE_TARGET: ${{ matrix.target }}
-        run: |
-          rustup toolchain install 1.91.1 --profile minimal
-          rustup default 1.91.1
-          rustup target add "$RELEASE_TARGET"
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'ndk;28.2.13676358' 'platforms;android-35' 'build-tools;35.0.0'
-      - name: Cross-build native Termux CLI
-        env:
-          RELEASE_TARGET: ${{ matrix.target }}
-        run: |
-          toolchain="$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$toolchain/aarch64-linux-android26-clang"
-          export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$toolchain/x86_64-linux-android26-clang"
-          export CC_aarch64_linux_android="$toolchain/aarch64-linux-android26-clang"
-          export CC_x86_64_linux_android="$toolchain/x86_64-linux-android26-clang"
-          export AR_aarch64_linux_android="$toolchain/llvm-ar"
-          export AR_x86_64_linux_android="$toolchain/llvm-ar"
-          cargo build --locked --release --bin cortex --target "$RELEASE_TARGET"
-          scripts/package-release.sh \
-            --version '${{ needs.resolve-version.outputs.version }}' \
-            --target "$RELEASE_TARGET" \
-            --binary "target/$RELEASE_TARGET/release/cortex" \
-            --output-dir "$RUNNER_TEMP/cortex-release"
-      - name: Upload Android artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: cortex-${{ matrix.target }}
-          path: ${{ runner.temp }}/cortex-release/*
-          if-no-files-found: error
-          retention-days: 14
-
-  assemble-release:
-    needs: [resolve-version, build, build-android, command-model-mac-availability]
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Download all native artifacts
-        uses: actions/download-artifact@v4
-        with:
-          pattern: cortex-*
-          path: ${{ runner.temp }}/cortex-release-input
-          merge-multiple: false
-
-      - name: Assemble and verify complete release bundle
-        env:
-          VERSION: ${{ needs.resolve-version.outputs.version }}
-        run: |
-          set -euo pipefail
-          input="$RUNNER_TEMP/cortex-release-input"
-          output="$RUNNER_TEMP/cortex-release"
-          mkdir -p "$output"
-          : > "$output/SHA256SUMS"
-          for target in \
-            x86_64-unknown-linux-gnu \
-            aarch64-unknown-linux-gnu \
-            x86_64-apple-darwin \
-            aarch64-apple-darwin \
-            aarch64-linux-android \
-            x86_64-linux-android; do
-            artifact="$input/cortex-$target"
-            archive="cortex-v${VERSION}-${target}.tar.gz"
-            checksums="$artifact/SHA256SUMS"
-            [[ -f "$artifact/$archive" && -f "$checksums" ]]
-            mapfile -t entries < "$checksums"
-            [[ "${#entries[@]}" -eq 1 ]]
-            read -r digest name extra <<< "${entries[0]}"
-            [[ "$digest" =~ ^[[:xdigit:]]{64}$ ]]
-            [[ "$name" == "$archive" && -z "${extra:-}" ]]
-            cp "$artifact/$archive" "$output/$archive"
-            printf '%s  %s\n' "$digest" "$name" >> "$output/SHA256SUMS"
-          done
-          [[ "$(wc -l < "$output/SHA256SUMS")" -eq 6 ]]
-          (cd "$output" && sha256sum --check SHA256SUMS)
-
-      - name: Upload complete release candidate
-        uses: actions/upload-artifact@v4
-        with:
-          name: cortex-release-v${{ needs.resolve-version.outputs.version }}
-          path: ${{ runner.temp }}/cortex-release/*
-          if-no-files-found: error
-          retention-days: 14
-
-  publish-release:
-    needs: [resolve-version, assemble-release]
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Download assembled release bundle
-        uses: actions/download-artifact@v4
-        with:
-          name: cortex-release-v${{ needs.resolve-version.outputs.version }}
-          path: ${{ runner.temp }}/cortex-release
-
-      - name: Create or update GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-          VERSION: ${{ needs.resolve-version.outputs.version }}
-        run: |
-          cd "${{ runner.temp }}/cortex-release"
-          sha256sum --check SHA256SUMS
-          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload "$TAG" --repo "${{ github.repository }}" --clobber *
-          else
-            gh release create "$TAG" --repo "${{ github.repository }}" --latest --title "Cortex CLI $VERSION" --notes "Cortex CLI $VERSION" *
-          fi
-          # A failed create can leave a draft even when a retry uploads every
-          # asset successfully. Publication and latest status are explicit.
-          gh release edit "$TAG" --repo "${{ github.repository }}" --draft=false --latest --title "Cortex CLI $VERSION" --target "${{ github.sha }}"
-          test "$(gh release view "$TAG" --repo "${{ github.repository }}" --json isDraft --jq '.isDraft')" = false
-
-  command-model-mac-availability:
-    runs-on: macos-15
-    timeout-minutes: 6
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Verify source and hosted Mac availability (no inference)
-        run: |
-          python3 -I scripts/command-safety/verify_bundle.py
-          python3 -I scripts/command-safety/mac_smoke.py --report "$RUNNER_TEMP/command-safety-mac-availability.json"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: command-safety-mac-availability
-          path: ${{ runner.temp }}/command-safety-mac-availability.json
+          set -u
+          export CORTEX_INSTALL_DIR="$RUNNER_TEMP/public-cortex-install"
+          /bin/bash --version | head -1
+          curl -fsSL https://cortex.asodya.com/install.sh | /bin/bash
+          version="$("$CORTEX_INSTALL_DIR/cortex" --version)"
+          test "$version" = "Cortex 0.9.17"
+          archive="$RUNNER_TEMP/cortex-release.tar.gz"
+          curl -fsSL --retry 3 "https://github.com/wilsonborba/cortex_cli/releases/download/v0.9.17/cortex-v0.9.17-$RELEASE_TARGET.tar.gz" -o "$archive"
+          actual="$(shasum -a 256 "$archive" | cut -d ' ' -f 1)"
+          test "$actual" = "$ARCHIVE_SHA256"
+          tar -xzOf "$archive" cortex | cmp - "$CORTEX_INSTALL_DIR/cortex"
+          codesign --verify --strict "$CORTEX_INSTALL_DIR/cortex"
+          "$CORTEX_INSTALL_DIR/cortex" --help >"$RUNNER_TEMP/help.txt"
+          test -s "$RUNNER_TEMP/help.txt"
+          executable_sha="$(shasum -a 256 "$CORTEX_INSTALL_DIR/cortex" | cut -d ' ' -f 1)"
+          printf 'Verified public installer on %s (%s). Archive %s. Installed binary %s.\n' "$(uname -m)" "$version" "$actual" "$executable_sha"
