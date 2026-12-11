@@ -124,43 +124,175 @@ fn prepare_action_at(request: &ToolRequest, root: &Path) -> Result<ActionPreimag
     }
 }
 
-fn applied_change_result(path: &str, before: &str, after: &str) -> String {
-    let old = before.split_inclusive('\n').collect::<Vec<_>>();
-    let new = after.split_inclusive('\n').collect::<Vec<_>>();
-    let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiffOp<'a> {
+    Equal(&'a str),
+    Delete(&'a str),
+    Insert(&'a str),
+}
+
+fn line_diff_ops<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<DiffOp<'a>> {
+    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
     let suffix = old[prefix..]
         .iter()
         .rev()
         .zip(new[prefix..].iter().rev())
         .take_while(|(a, b)| a == b)
         .count();
-    let removed = &old[prefix..old.len() - suffix];
-    let added = &new[prefix..new.len() - suffix];
-    let old_start = if removed.is_empty() {
-        prefix
+    let mid_old = &old[prefix..old.len() - suffix];
+    let mid_new = &new[prefix..new.len() - suffix];
+
+    let mut ops = Vec::with_capacity(old.len().max(new.len()) + 8);
+    for &line in &old[..prefix] {
+        ops.push(DiffOp::Equal(line));
+    }
+
+    if !mid_old.is_empty() && !mid_new.is_empty() && mid_old.len().saturating_mul(mid_new.len()) <= 262_144 {
+        let rows = mid_old.len() + 1;
+        let cols = mid_new.len() + 1;
+        let mut lcs = vec![0usize; rows * cols];
+        for i in (0..mid_old.len()).rev() {
+            for j in (0..mid_new.len()).rev() {
+                lcs[i * cols + j] = if mid_old[i] == mid_new[j] {
+                    lcs[(i + 1) * cols + (j + 1)] + 1
+                } else {
+                    lcs[(i + 1) * cols + j].max(lcs[i * cols + (j + 1)])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < mid_old.len() && j < mid_new.len() {
+            if mid_old[i] == mid_new[j] {
+                ops.push(DiffOp::Equal(mid_old[i]));
+                i += 1;
+                j += 1;
+            } else if lcs[(i + 1) * cols + j] >= lcs[i * cols + (j + 1)] {
+                ops.push(DiffOp::Delete(mid_old[i]));
+                i += 1;
+            } else {
+                ops.push(DiffOp::Insert(mid_new[j]));
+                j += 1;
+            }
+        }
+        while i < mid_old.len() {
+            ops.push(DiffOp::Delete(mid_old[i]));
+            i += 1;
+        }
+        while j < mid_new.len() {
+            ops.push(DiffOp::Insert(mid_new[j]));
+            j += 1;
+        }
     } else {
-        prefix + 1
-    };
-    let new_start = if added.is_empty() { prefix } else { prefix + 1 };
+        for &line in mid_old {
+            ops.push(DiffOp::Delete(line));
+        }
+        for &line in mid_new {
+            ops.push(DiffOp::Insert(line));
+        }
+    }
+
+    for &line in &old[old.len() - suffix..] {
+        ops.push(DiffOp::Equal(line));
+    }
+    ops
+}
+
+fn push_diff_line(out: &mut String, marker: char, line: &str) {
+    out.push(marker);
+    out.push(' ');
+    out.push_str(line.strip_suffix('\n').unwrap_or(line));
+    out.push('\n');
+    if !line.ends_with('\n') {
+        out.push_str("\\ No newline at end of file\n");
+    }
+}
+
+fn applied_change_result(path: &str, before: &str, after: &str) -> String {
+    const CONTEXT: usize = 3;
+    let old = before.split_inclusive('\n').collect::<Vec<_>>();
+    let new = after.split_inclusive('\n').collect::<Vec<_>>();
+    let ops = line_diff_ops(&old, &new);
+
+    let total_added = ops
+        .iter()
+        .filter(|op| matches!(op, DiffOp::Insert(_)))
+        .count();
+    let total_removed = ops
+        .iter()
+        .filter(|op| matches!(op, DiffOp::Delete(_)))
+        .count();
     let path = path.escape_debug().to_string();
-    let mut result = format!(
-        "File change applied.\nUpdated {path} +{} -{}\n@@ -{old_start},{} +{new_start},{} @@\n",
-        added.len(),
-        removed.len(),
-        removed.len(),
-        added.len()
-    );
-    for (marker, lines) in [('-', removed), ('+', added)] {
-        for line in lines {
-            result.push(marker);
-            result.push(' ');
-            result.push_str(line.strip_suffix('\n').unwrap_or(line));
-            result.push('\n');
-            if !line.ends_with('\n') {
-                result.push_str("\\ No newline at end of file\n");
+    let mut result = format!("File change applied.\nUpdated {path} +{total_added} -{total_removed}\n");
+
+    let mut old_lines_before = Vec::with_capacity(ops.len());
+    let mut new_lines_before = Vec::with_capacity(ops.len());
+    let (mut old_pos, mut new_pos) = (0usize, 0usize);
+    for op in &ops {
+        old_lines_before.push(old_pos);
+        new_lines_before.push(new_pos);
+        match op {
+            DiffOp::Equal(_) => {
+                old_pos += 1;
+                new_pos += 1;
+            }
+            DiffOp::Delete(_) => old_pos += 1,
+            DiffOp::Insert(_) => new_pos += 1,
+        }
+    }
+
+    let change_indices = ops
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, op)| (!matches!(op, DiffOp::Equal(_))).then_some(idx))
+        .collect::<Vec<_>>();
+
+    if !change_indices.is_empty() {
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for idx in change_indices {
+            let start = idx.saturating_sub(CONTEXT);
+            let end = (idx + CONTEXT + 1).min(ops.len());
+            if let Some((_, prev_end)) = ranges.last_mut()
+                && start <= *prev_end
+            {
+                *prev_end = (*prev_end).max(end);
+            } else {
+                ranges.push((start, end));
+            }
+        }
+
+        for (start, end) in ranges {
+            let hunk_ops = &ops[start..end];
+            let hunk_old_len = hunk_ops
+                .iter()
+                .filter(|op| matches!(op, DiffOp::Equal(_) | DiffOp::Delete(_)))
+                .count();
+            let hunk_new_len = hunk_ops
+                .iter()
+                .filter(|op| matches!(op, DiffOp::Equal(_) | DiffOp::Insert(_)))
+                .count();
+            let old_base = old_lines_before[start];
+            let new_base = new_lines_before[start];
+            let old_start = if hunk_old_len == 0 { old_base } else { old_base + 1 };
+            let new_start = if hunk_new_len == 0 { new_base } else { new_base + 1 };
+            result.push_str(&format!(
+                "@@ -{old_start},{hunk_old_len} +{new_start},{hunk_new_len} @@\n"
+            ));
+            for op in hunk_ops {
+                match op {
+                    DiffOp::Equal(line) => push_diff_line(&mut result, ' ', line),
+                    DiffOp::Delete(line) => push_diff_line(&mut result, '-', line),
+                    DiffOp::Insert(line) => push_diff_line(&mut result, '+', line),
+                }
+                if result.len() > MAX_TOOL_RESULT_BYTES {
+                    break;
+                }
+            }
+            if result.len() > MAX_TOOL_RESULT_BYTES {
+                break;
             }
         }
     }
+
     if result.len() > MAX_TOOL_RESULT_BYTES {
         let mut keep = MAX_TOOL_RESULT_BYTES.saturating_sub(160);
         while !result.is_char_boundary(keep) {
@@ -1267,6 +1399,22 @@ mod tests {
         assert!(large.len() <= MAX_TOOL_RESULT_BYTES);
         assert!(large.starts_with("File change applied."));
         assert!(large.contains("Diff preview omitted"));
+
+        let multi_before = (1..=20)
+            .map(|n| format!("line {n}\n"))
+            .collect::<String>();
+        let multi_after = (1..=20)
+            .map(|n| match n {
+                2 => "line 2 edited\n".to_string(),
+                18 => "line 18 edited\n".to_string(),
+                _ => format!("line {n}\n"),
+            })
+            .collect::<String>();
+        let multi = applied_change_result("multi.rs", &multi_before, &multi_after);
+        assert!(multi.contains("Updated multi.rs +2 -2"));
+        assert_eq!(multi.matches("@@ ").count(), 2);
+        assert!(multi.contains("  line 1\n- line 2\n+ line 2 edited\n  line 3\n"));
+        assert!(!multi.contains("line 10"));
     }
 
     #[test]
@@ -1290,7 +1438,7 @@ mod tests {
             "heading\nafter\nsecond\nending\n"
         );
         assert!(result.contains("Updated fixture.txt +2 -1"));
-        assert!(result.contains("@@ -2,1 +2,2 @@\n- before\n+ after\n+ second"));
+        assert!(result.contains("@@ -1,3 +1,4 @@\n  heading\n- before\n+ after\n+ second\n  ending"));
         let literal = ToolRequest::from_event(&json!({"call_id":"30000000-0000-4000-8000-000000000003", "name":"run_command", "arguments":{"cwd":".","argv":["printf","%s", "*.txt ; touch unapproved-marker"]}})).unwrap();
         let preimage = prepare_action_at(&literal, &root).unwrap();
         let result =
