@@ -1,15 +1,21 @@
-//! Facts about the computer that runs the CLI tools. The CLI reads them once
-//! and sends them with each tool turn, so the model knows the computer, its
-//! hardware and its main directories before it plans a tool call.
+//! Facts about the computer that runs the CLI tools. Collects a structured
+//! `execution_environment` v2 payload in pure Rust (< 5 ms, zero blocking
+//! subprocesses on startup) and caches it by `(executor_kind, cwd, mode)`.
 
+use serde::Serialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs,
-    io::Read,
-    path::Path,
-    process::{Command, Stdio},
-    sync::OnceLock,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
     thread,
+};
+#[cfg(any(target_os = "macos", target_os = "android", target_os = "linux", test))]
+use std::{
+    io::Read,
+    process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -18,19 +24,318 @@ use std::{
 const MAX_VALUE_CHARS: usize = 200;
 const MAX_ENTRY_CHARS: usize = 100;
 const MAX_DIR_ENTRIES: usize = 32;
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_AVAILABLE_BINS: usize = 32;
+#[cfg(any(target_os = "macos", target_os = "android", target_os = "linux", test))]
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Commands that tell the model which tools it can use. The CLI only looks
 /// for them in PATH; it does not run them.
 const KNOWN_COMMANDS: &[&str] = &[
     "git", "python3", "pip3", "cargo", "rustc", "go", "java", "gcc", "clang", "make", "cmake",
     "docker", "podman", "flutter", "dart", "node", "npm", "curl", "wget", "ssh", "rg", "jq",
-    "sqlite3", "psql", "adb", "brew", "apt", "dnf", "pacman", "pkg",
+    "sqlite3", "psql", "adb", "brew", "apt", "dnf", "pacman", "pkg", "stat", "du", "df", "find",
 ];
 
-/// The profile of this computer, read once per CLI process.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct RuntimeCacheKey {
+    executor_kind: String,
+    canonical_cwd: PathBuf,
+    home: Option<PathBuf>,
+    permissions_mode: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ExecutionEnvironment {
+    pub schema_version: u8,
+    pub profile_digest: String,
+    pub executor: ExecutorInfo,
+    pub backend_host: BackendHostInfo,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hardware_summary: Option<HardwareSummary>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ExecutorInfo {
+    pub kind: String,
+    pub os: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub distro: Option<String>,
+    pub arch: String,
+    pub cwd: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub home: Option<String>,
+    pub temp_dir: String,
+    pub shell_family: String,
+    pub path_separator: String,
+    pub userland: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package_manager: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub available_bins: Vec<String>,
+    pub permissions_mode: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BackendHostInfo {
+    pub role: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    pub same_machine_as_executor: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct HardwareSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_threads: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ram_total_mib: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_summary: Option<String>,
+}
+
+fn runtime_cache() -> &'static Mutex<HashMap<RuntimeCacheKey, ExecutionEnvironment>> {
+    static CACHE: OnceLock<Mutex<HashMap<RuntimeCacheKey, ExecutionEnvironment>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+type LegacyProfileCache = HashMap<(PathBuf, Option<PathBuf>), Value>;
+
+fn legacy_profile_cache() -> &'static Mutex<LegacyProfileCache> {
+    static CACHE: OnceLock<Mutex<LegacyProfileCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn canonical_or_owned(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+pub fn default_executor_kind() -> &'static str {
+    if cfg!(target_os = "android") || std::env::var_os("TERMUX_VERSION").is_some() {
+        "android_termux"
+    } else {
+        "local_cli"
+    }
+}
+
+/// Structured `execution_environment` v2 profile cached by
+/// `(executor_kind, canonical_cwd, permissions_mode)`. Never spawns blocking
+/// subprocesses and omits `hardware_summary` lazily.
+pub fn execution_environment(
+    executor_kind: Option<&str>,
+    cwd: &Path,
+    home: Option<&Path>,
+    permissions_mode: Option<&str>,
+) -> ExecutionEnvironment {
+    let kind = executor_kind.unwrap_or(default_executor_kind());
+    let mode = normalize_permissions_mode(permissions_mode);
+    let canonical_cwd = canonical_or_owned(cwd);
+    let canonical_home = home.map(canonical_or_owned);
+    let key = RuntimeCacheKey {
+        executor_kind: kind.to_string(),
+        canonical_cwd: canonical_cwd.clone(),
+        home: canonical_home.clone(),
+        permissions_mode: mode.to_string(),
+    };
+    if let Ok(guard) = runtime_cache().lock()
+        && let Some(cached) = guard.get(&key)
+    {
+        return cached.clone();
+    }
+    let collected = collect_execution_environment(kind, cwd, home, mode);
+    if let Ok(mut guard) = runtime_cache().lock() {
+        if guard.len() >= 32 {
+            guard.clear();
+        }
+        guard.insert(key, collected.clone());
+    }
+    collected
+}
+
+fn normalize_permissions_mode(mode: Option<&str>) -> &'static str {
+    match mode {
+        Some("read-only") => "read-only",
+        Some("project") => "project",
+        Some("full") | Some("full access") => "full",
+        _ => "ask",
+    }
+}
+
+fn detect_os() -> &'static str {
+    if cfg!(target_os = "android") || std::env::var_os("TERMUX_VERSION").is_some() {
+        "android"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "linux"
+    }
+}
+
+fn detect_userland(os: &str) -> &'static str {
+    match os {
+        "macos" => "bsd",
+        "android" => "toybox_busybox",
+        "linux" => {
+            if Path::new("/system/bin/toybox").exists() {
+                "toybox_busybox"
+            } else {
+                "gnu"
+            }
+        }
+        _ => "unknown",
+    }
+}
+
+fn detect_shell_family(os: &str) -> &'static str {
+    let shell = std::env::var("SHELL").unwrap_or_default();
+    let base = Path::new(&shell)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if os == "android" && (base == "sh" || base == "bash") {
+        return "termux_sh";
+    }
+    match base {
+        "bash" => "bash",
+        "zsh" => "zsh",
+        "fish" => "fish",
+        "sh" | "dash" | "ash" => "posix_sh",
+        _ => "unknown",
+    }
+}
+
+fn detect_package_manager(os: &str, available_bins: &[String]) -> Option<String> {
+    if os == "android" {
+        return Some("pkg".to_string());
+    }
+    if os == "macos" && available_bins.iter().any(|b| b == "brew") {
+        return Some("brew".to_string());
+    }
+    for candidate in ["apt", "dnf", "pacman", "brew", "pkg"] {
+        if available_bins.iter().any(|b| b == candidate) {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+fn collect_execution_environment(
+    executor_kind: &str,
+    cwd: &Path,
+    home: Option<&Path>,
+    permissions_mode: &str,
+) -> ExecutionEnvironment {
+    let os = detect_os().to_string();
+    let distro = os_release().and_then(|d| clean(&d, 64));
+    let arch = std::env::consts::ARCH.chars().take(24).collect::<String>();
+    let cwd_str = clean(&cwd.display().to_string(), 512)
+        .unwrap_or_else(|| "/".to_string());
+    let home_str = home
+        .map(|h| h.display().to_string())
+        .and_then(|h| clean(&h, 512));
+    let temp_dir = clean(&std::env::temp_dir().display().to_string(), 256)
+        .unwrap_or_else(|| "/tmp".to_string());
+    let shell_family = detect_shell_family(&os).to_string();
+    let path_separator = std::path::MAIN_SEPARATOR.to_string();
+    let userland = detect_userland(&os).to_string();
+    let available_bins = available_command_list();
+    let package_manager = detect_package_manager(&os, &available_bins);
+
+    let executor = ExecutorInfo {
+        kind: executor_kind.to_string(),
+        os: os.clone(),
+        distro,
+        arch,
+        cwd: cwd_str,
+        home: home_str,
+        temp_dir,
+        shell_family,
+        path_separator,
+        userland,
+        package_manager,
+        available_bins,
+        permissions_mode: permissions_mode.to_string(),
+    };
+
+    let same_machine = executor_kind == "local_cli";
+    let note = (!same_machine).then(|| {
+        format!(
+            "Tools execute on {executor_kind} ({os}/{}), not the inference backend.",
+            executor.userland
+        )
+    });
+    let backend_host = BackendHostInfo {
+        role: "cortex_api_inference_host",
+        os: Some("linux".to_string()),
+        same_machine_as_executor: same_machine,
+        note: note.and_then(|n| clean(&n, 160)),
+    };
+
+    let digest_input = serde_json::to_string(&executor).unwrap_or_default();
+    let hash = Sha256::digest(digest_input.as_bytes());
+    let mut profile_digest = String::with_capacity(16);
+    for byte in &hash[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(profile_digest, "{byte:02x}");
+    }
+
+    ExecutionEnvironment {
+        schema_version: 2,
+        profile_digest,
+        executor,
+        backend_host,
+        hardware_summary: None,
+    }
+}
+
+/// Optional lazy hardware collection. Never called on startup or default turns.
+#[allow(dead_code)]
+pub fn lazy_hardware_summary() -> HardwareSummary {
+    let cpu_threads = thread::available_parallelism().ok().map(|t| t.get());
+    let ram_total_mib = read("/proc/meminfo").and_then(|text| {
+        text.lines().find_map(|line| {
+            line.strip_prefix("MemTotal")?
+                .strip_prefix(':')?
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+                .map(|kib| kib / 1024)
+        })
+    });
+    #[cfg(target_os = "linux")]
+    let gpu_summary = output("lspci", &[])
+        .and_then(|text| parse_lspci(&text))
+        .and_then(|g| clean(&g, 120));
+    #[cfg(not(target_os = "linux"))]
+    let gpu_summary = None;
+    HardwareSummary {
+        cpu_threads,
+        ram_total_mib,
+        gpu_summary,
+    }
+}
+
+/// Lightweight legacy computer profile keyed by `(canonical_cwd, home)`,
+/// collected in pure Rust without blocking subprocesses.
 pub fn system_profile(cwd: &Path, home: Option<&Path>) -> Value {
-    static PROFILE: OnceLock<Value> = OnceLock::new();
-    PROFILE.get_or_init(|| collect(cwd, home)).clone()
+    let key = (canonical_or_owned(cwd), home.map(canonical_or_owned));
+    if let Ok(guard) = legacy_profile_cache().lock()
+        && let Some(cached) = guard.get(&key)
+    {
+        return cached.clone();
+    }
+    let profile = collect(cwd, home);
+    if let Ok(mut guard) = legacy_profile_cache().lock() {
+        if guard.len() >= 16 {
+            guard.clear();
+        }
+        guard.insert(key, profile.clone());
+    }
+    profile
 }
 
 fn collect(cwd: &Path, home: Option<&Path>) -> Value {
@@ -53,8 +358,6 @@ fn collect(cwd: &Path, home: Option<&Path>) -> Value {
             .map(|threads| threads.to_string()),
     );
     fact("memory", memory());
-    fact("gpu", gpu());
-    fact("disks", disks());
     fact("shell", std::env::var("SHELL").ok());
     fact(
         "user",
@@ -93,6 +396,8 @@ fn clean(value: &str, max: usize) -> Option<String> {
 }
 
 /// The output of a short command, or `None` when it fails or takes too long.
+#[cfg(any(target_os = "macos", target_os = "android", target_os = "linux", test))]
+#[allow(dead_code)]
 fn output(program: &str, args: &[&str]) -> Option<String> {
     let mut child = Command::new(program)
         .args(args)
@@ -124,68 +429,52 @@ fn read(path: &str) -> Option<String> {
 
 fn host() -> Option<String> {
     read("/proc/sys/kernel/hostname")
-        .or_else(|| output("hostname", &[]))
+        .or_else(|| std::env::var("HOSTNAME").ok())
         .map(|host| host.trim().to_string())
+        .filter(|host| !host.is_empty())
 }
 
 fn os_release() -> Option<String> {
-    if cfg!(target_os = "android") {
-        return output("getprop", &["ro.build.version.release"])
-            .map(|version| format!("Android {}", version.trim()));
+    if cfg!(target_os = "android") || std::env::var_os("TERMUX_VERSION").is_some() {
+        return Some(
+            std::env::var("TERMUX_VERSION")
+                .map(|v| format!("Android Termux {v}"))
+                .unwrap_or_else(|_| "Android".to_string()),
+        );
     }
     if cfg!(target_os = "macos") {
-        let name = output("sw_vers", &["-productName"])?;
-        let version = output("sw_vers", &["-productVersion"])?;
-        return Some(format!("{} {}", name.trim(), version.trim()));
+        return Some("macOS".to_string());
     }
     read("/etc/os-release").and_then(|text| parse_os_release(&text))
 }
 
 fn kernel() -> Option<String> {
-    read("/proc/sys/kernel/osrelease")
-        .or_else(|| output("uname", &["-r"]))
-        .map(|kernel| kernel.trim().to_string())
+    read("/proc/sys/kernel/osrelease").map(|kernel| kernel.trim().to_string())
 }
 
 fn cpu() -> Option<String> {
-    if cfg!(target_os = "macos") {
-        return output("sysctl", &["-n", "machdep.cpu.brand_string"]);
-    }
-    read("/proc/cpuinfo")
-        .and_then(|text| parse_cpuinfo(&text))
-        .or_else(|| output("getprop", &["ro.soc.model"]))
+    read("/proc/cpuinfo").and_then(|text| parse_cpuinfo(&text))
 }
 
 fn memory() -> Option<String> {
-    if cfg!(target_os = "macos") {
-        let bytes = output("sysctl", &["-n", "hw.memsize"])?
-            .trim()
-            .parse::<u64>()
-            .ok()?;
-        return Some(format!("{} total", gib(bytes)));
-    }
     read("/proc/meminfo").and_then(|text| parse_meminfo(&text))
 }
 
-fn gpu() -> Option<String> {
-    if !cfg!(target_os = "linux") {
-        return None;
-    }
-    output("lspci", &[]).and_then(|text| parse_lspci(&text))
-}
-
-fn disks() -> Option<String> {
-    output("df", &["-kP"]).and_then(|text| parse_df(&text))
+fn available_command_list() -> Vec<String> {
+    let Some(path) = std::env::var_os("PATH") else {
+        return Vec::new();
+    };
+    let dirs = std::env::split_paths(&path).collect::<Vec<_>>();
+    KNOWN_COMMANDS
+        .iter()
+        .filter(|name| dirs.iter().any(|dir| dir.join(name).is_file()))
+        .take(MAX_AVAILABLE_BINS)
+        .map(|name| (*name).to_string())
+        .collect()
 }
 
 fn commands() -> Option<String> {
-    let path = std::env::var_os("PATH")?;
-    let dirs = std::env::split_paths(&path).collect::<Vec<_>>();
-    let found = KNOWN_COMMANDS
-        .iter()
-        .filter(|name| dirs.iter().any(|dir| dir.join(name).is_file()))
-        .copied()
-        .collect::<Vec<_>>();
+    let found = available_command_list();
     (!found.is_empty()).then(|| found.join(" "))
 }
 
@@ -236,6 +525,7 @@ fn parse_meminfo(text: &str) -> Option<String> {
     })
 }
 
+#[allow(dead_code)]
 fn parse_lspci(text: &str) -> Option<String> {
     let gpus = text
         .lines()
@@ -255,6 +545,7 @@ fn parse_lspci(text: &str) -> Option<String> {
 }
 
 /// A GPU name without the words that do not help the model.
+#[allow(dead_code)]
 fn compact_gpu(name: &str) -> String {
     let name = name.trim();
     let name = match name.rfind(" (rev ") {
@@ -266,6 +557,7 @@ fn compact_gpu(name: &str) -> String {
 }
 
 /// Mounted devices with size and free space, from `df -kP`.
+#[allow(dead_code)]
 fn parse_df(text: &str) -> Option<String> {
     let mut seen = Vec::new();
     let disks = text
@@ -399,6 +691,27 @@ mod tests {
             MAX_VALUE_CHARS
         );
         assert_eq!(clean(" \n ", 10), None);
+    }
+
+    #[test]
+    fn execution_environment_v2_is_fast_cached_and_omits_hardware_by_default() {
+        let cwd = std::env::current_dir().unwrap();
+        let started = std::time::Instant::now();
+        let env = execution_environment(None, &cwd, None, Some("ask"));
+        assert!(started.elapsed() < std::time::Duration::from_millis(50));
+        assert_eq!(env.schema_version, 2);
+        assert_eq!(env.profile_digest.len(), 16);
+        assert!(env.profile_digest.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(env.hardware_summary.is_none());
+        assert_eq!(env.executor.permissions_mode, "ask");
+        assert!(env.backend_host.same_machine_as_executor);
+
+        let same = execution_environment(None, &cwd, None, Some("ask"));
+        assert_eq!(env, same);
+
+        let changed_mode = execution_environment(None, &cwd, None, Some("project"));
+        assert_ne!(env.profile_digest, changed_mode.profile_digest);
+        assert_eq!(changed_mode.executor.permissions_mode, "project");
     }
 
     #[test]

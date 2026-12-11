@@ -5,7 +5,12 @@ use reqwest::{
     redirect::Policy,
 };
 use serde_json::{Value, json};
-use std::{io::Read, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    io::Read,
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
+};
 
 use crate::domain::{
     models::{
@@ -534,6 +539,12 @@ impl CortexClient {
         if tools && let Some(runtime) = client_runtime() {
             input["client_runtime"] = runtime;
         }
+        if tools
+            && !execution_env_unsupported(&self.base)
+            && let Some(env) = execution_environment_payload(agent.as_ref())
+        {
+            input["execution_environment"] = env;
+        }
         let selected_model = agent
             .as_ref()
             .and_then(|agent| agent.options.model_id.as_deref())
@@ -561,31 +572,26 @@ impl CortexClient {
                 ("/chats".into(), input)
             }
         };
-        let request = self
-            .client
-            .post(format!("{}{path}", self.base))
-            .json(&body)
-            .header("Accept", "text/event-stream");
-        let request = if tools {
-            request.header("x-cortex-tools", protocol)
-        } else {
-            request
+        let response = match self.post_stream_request(&path, &body, tools, protocol, external_model) {
+            Ok(response) => response,
+            Err(ChatFailure::Rejected(Some(1003)) | ChatFailure::HttpStatus(400))
+                if body.get("execution_environment").is_some() => {
+                let mut fallback = body.clone();
+                if let Some(obj) = fallback.as_object_mut() {
+                    obj.remove("execution_environment");
+                }
+                let retried = self.post_stream_request(
+                    &path,
+                    &fallback,
+                    tools,
+                    protocol,
+                    external_model,
+                )?;
+                mark_execution_env_unsupported(&self.base);
+                retried
+            }
+            Err(err) => return Err(err),
         };
-        let request = if let Some(model) = external_model {
-            let key = crate::dal::local::provider_key::read(
-                crate::domain::models::provider::Provider::OpenRouter,
-            )
-            .map_err(|_| ChatFailure::ProviderKeyUnavailable)?
-            .ok_or(ChatFailure::ProviderKeyUnavailable)?;
-            openrouter_headers(request, model, key.as_str())?
-        } else {
-            request
-        };
-        let response = self
-            .authenticated(request, true)
-            .send()
-            .map_err(|_| ChatFailure::Connection)?;
-        let response = Self::checked(response)?;
         if external_model.is_some()
             && response
                 .headers()
@@ -617,6 +623,58 @@ impl CortexClient {
             return Err(ChatFailure::InvalidResponse);
         }
         Ok(Box::new(response))
+    }
+
+    fn post_stream_request(
+        &self,
+        path: &str,
+        body: &Value,
+        tools: bool,
+        protocol: &str,
+        external_model: Option<&str>,
+    ) -> Result<Response, ChatFailure> {
+        let request = self
+            .client
+            .post(format!("{}{path}", self.base))
+            .json(body)
+            .header("Accept", "text/event-stream");
+        let request = if tools {
+            request.header("x-cortex-tools", protocol)
+        } else {
+            request
+        };
+        let request = if let Some(model) = external_model {
+            let key = crate::dal::local::provider_key::read(
+                crate::domain::models::provider::Provider::OpenRouter,
+            )
+            .map_err(|_| ChatFailure::ProviderKeyUnavailable)?
+            .ok_or(ChatFailure::ProviderKeyUnavailable)?;
+            openrouter_headers(request, model, key.as_str())?
+        } else {
+            request
+        };
+        let response = self
+            .authenticated(request, true)
+            .send()
+            .map_err(|_| ChatFailure::Connection)?;
+        Self::checked(response)
+    }
+}
+
+fn unsupported_exec_env_bases() -> &'static Mutex<HashSet<String>> {
+    static BASES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    BASES.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn execution_env_unsupported(base: &str) -> bool {
+    unsupported_exec_env_bases()
+        .lock()
+        .is_ok_and(|bases| bases.contains(base))
+}
+
+fn mark_execution_env_unsupported(base: &str) {
+    if let Ok(mut bases) = unsupported_exec_env_bases().lock() {
+        bases.insert(base.to_owned());
     }
 }
 
@@ -1544,6 +1602,30 @@ fn valid_sha256(value: &str) -> bool {
 /// directory. The API gives these facts to the model, so the model does not
 /// guess a path such as /home/ubuntu (Cortex 1.6). The API refuses control
 /// characters and paths longer than 512 bytes, so such a value is not sent.
+fn execution_environment_payload(agent: Option<&AgentRequest>) -> Option<Value> {
+    let usable = |path: &str| {
+        !path.trim().is_empty() && path.len() <= 512 && !path.chars().any(char::is_control)
+    };
+    let cwd = std::env::current_dir().ok()?;
+    let cwd_text = cwd.display().to_string();
+    if !usable(&cwd_text) {
+        return None;
+    }
+    let home = std::env::var_os("HOME")
+        .map(|home| home.to_string_lossy().into_owned())
+        .filter(|home| usable(home))
+        .map(std::path::PathBuf::from);
+    let executor_kind = agent.and_then(|a| a.options.executor_kind);
+    let permissions_mode = agent.and_then(|a| a.options.permissions_mode);
+    let env = crate::dal::local::system_profile::execution_environment(
+        executor_kind,
+        &cwd,
+        home.as_deref(),
+        permissions_mode,
+    );
+    serde_json::to_value(env).ok()
+}
+
 fn client_runtime() -> Option<Value> {
     let usable = |path: &str| {
         !path.trim().is_empty() && path.len() <= 512 && !path.chars().any(char::is_control)
@@ -1824,7 +1906,15 @@ mod tests {
         let dirs = runtime["system"]["dirs"].as_array().unwrap();
         assert_eq!(dirs[0]["path"], runtime["cwd"]);
         assert_eq!(dirs.last().unwrap()["path"], "/");
+        let exec_env = body["execution_environment"].take();
+        assert_eq!(exec_env["schema_version"], 2);
+        assert_eq!(exec_env["executor"]["os"], std::env::consts::OS);
+        assert_eq!(exec_env["executor"]["cwd"], runtime["cwd"]);
+        assert!(exec_env.get("hardware_summary").is_none());
         body.as_object_mut().unwrap().remove("client_runtime");
+        body.as_object_mut()
+            .unwrap()
+            .remove("execution_environment");
         assert_eq!(
             body,
             json!({"app_id":"cortex","chat_origin":"cli","text":"inspect","stream":true,"use_memory":true,"needs_web":false})
@@ -2733,5 +2823,63 @@ mod progress_retry_header_tests {
             .parse()
             .unwrap();
         assert!((8000..=10000).contains(&progress_retry_after_ms(Some(&date))));
+    }
+
+    #[test]
+    fn legacy_backend_1003_on_execution_environment_retries_and_caches_fallback() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let seen_worker = seen.clone();
+        let worker = std::thread::spawn(move || {
+            for idx in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut byte = [0u8; 1];
+                while !raw.ends_with(b"\r\n\r\n") {
+                    stream.read_exact(&mut byte).unwrap();
+                    raw.push(byte[0]);
+                }
+                let head = String::from_utf8(raw).unwrap();
+                let size = head
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                let mut payload = vec![0u8; size];
+                stream.read_exact(&mut payload).unwrap();
+                let json_body: Value = serde_json::from_slice(&payload).unwrap();
+                seen_worker.lock().unwrap().push(json_body);
+                if idx == 0 {
+                    let body = r#"{"data":{"error_number":1003}}"#;
+                    let reply = format!(
+                        "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(reply.as_bytes()).unwrap();
+                } else {
+                    let reply = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nx-cortex-tools-accepted: mapped-v2\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+                    stream.write_all(reply.as_bytes()).unwrap();
+                }
+            }
+        });
+        let session = Arc::new(Session {
+            session_id: "fixture-session".into(),
+            csrf_token: "fixture-csrf".into(),
+        });
+        let client =
+            CortexClient::with_base(&format!("http://{addr}/apps/cortex/v1"), session).unwrap();
+        drop(client.send_tools_with_files(None, "first", &[]).unwrap());
+        drop(client.send_tools_with_files(None, "second", &[]).unwrap());
+        worker.join().unwrap();
+        let recorded = seen.lock().unwrap();
+        assert_eq!(recorded.len(), 3);
+        assert!(recorded[0].get("execution_environment").is_some());
+        assert!(recorded[1].get("execution_environment").is_none());
+        assert!(recorded[2].get("execution_environment").is_none());
     }
 }

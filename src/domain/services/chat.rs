@@ -332,6 +332,8 @@ pub struct AgentOptions {
     /// request_decision tool (Cortex 1.8). Only typed prompts in a
     /// supervised mode set it.
     pub decisions: bool,
+    pub permissions_mode: Option<&'static str>,
+    pub executor_kind: Option<&'static str>,
 }
 
 impl Default for AgentOptions {
@@ -346,6 +348,8 @@ impl Default for AgentOptions {
             effort: None,
             thinking: false,
             decisions: false,
+            permissions_mode: None,
+            executor_kind: None,
         }
     }
 }
