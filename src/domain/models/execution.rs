@@ -18,6 +18,15 @@ impl ExecutionMode {
             Self::Full => "full access",
         }
     }
+
+    pub fn env_mode(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::Supervised => "ask",
+            Self::Project => "project",
+            Self::Full => "full",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

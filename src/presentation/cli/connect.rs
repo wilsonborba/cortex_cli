@@ -1,7 +1,7 @@
 //! Interactive provider configuration uses existing catalogs, account settings
 //! and the device keyring. Secret input never enters the composer or a prompt.
 use super::{
-    choice::{ChoiceOutcome, ChoicePrompt},
+    picker::{PickerConfig, PickerItem, PickerOutcome, PickerState, run_inline_picker},
     providers, terminal,
 };
 use crate::{
@@ -11,7 +11,6 @@ use crate::{
 };
 use crossterm::{
     cursor::MoveTo,
-    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     terminal::{Clear, ClearType},
 };
 use std::io::{self, Write};
@@ -23,29 +22,40 @@ pub enum Outcome {
     Disconnected,
 }
 
+fn picker_colour() -> bool {
+    std::env::var_os("NO_COLOR").is_none()
+}
+
 fn choose(out: &mut impl Write, title: &str, labels: &[String]) -> io::Result<Option<usize>> {
-    let mut prompt = ChoicePrompt::new(labels.to_vec(), None);
-    let mut frame = terminal::ModalFrame::default();
-    loop {
-        let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
-        let mut lines = vec![title.into()];
-        lines.extend(prompt.lines(width as usize, height as usize));
-        lines.push("  Esc cancels".into());
-        frame.paint(out, lines, width, height)?;
-        match event::read()? {
-            Event::Key(key) if key.kind != KeyEventKind::Release => {
-                if key.code == KeyCode::Esc
-                    || (key.modifiers.contains(KeyModifiers::CONTROL)
-                        && key.code == KeyCode::Char('c'))
-                {
-                    return Ok(None);
-                }
-                if let Some(ChoiceOutcome::Chosen(index)) = prompt.key(key) {
-                    return Ok(Some(index));
-                }
-            }
-            _ => {}
-        }
+    let items = labels
+        .iter()
+        .enumerate()
+        .map(|(idx, label)| PickerItem {
+            title: label.clone(),
+            right_label: String::new(),
+            preview: String::new(),
+            search_text: label.clone(),
+            section: None,
+            active: false,
+            value: idx,
+        })
+        .collect();
+    let state = PickerState::new(
+        PickerConfig {
+            title: title.to_owned(),
+            count_label: None,
+            searchable: false,
+            pinned_first: None,
+            empty_message: "No options available.".to_owned(),
+            hint_wide: "↑↓ choose · Enter confirm · Esc cancel".to_owned(),
+            hint_narrow: "↑↓ · Enter · Esc".to_owned(),
+            colour: picker_colour(),
+        },
+        items,
+    );
+    match run_inline_picker(out, state)? {
+        PickerOutcome::Selected(idx) => Ok(Some(idx)),
+        PickerOutcome::Secondary(_, _) | PickerOutcome::Cancelled => Ok(None),
     }
 }
 
@@ -59,189 +69,167 @@ fn models(out: &mut impl Write, api: &dyn ChatApi, external: bool) -> io::Result
     let all = value["data"]["models"].as_array().ok_or_else(|| {
         io::Error::other("Cortex returned an invalid model catalog; no selection changed.")
     })?;
+    let default_id = value["data"]["default_model_id"].as_str();
     let items = all
         .iter()
         .filter_map(|v| {
-            Some((
-                v["id"].as_str()?.to_owned(),
-                v["name"].as_str().unwrap_or(v["id"].as_str()?).to_owned(),
-            ))
+            let id = v["id"].as_str()?.to_owned();
+            let name = v["name"].as_str().unwrap_or(&id).to_owned();
+            let ctx = v["context_tokens"]
+                .as_u64()
+                .map(|t| format!("{t} ctx"))
+                .unwrap_or_default();
+            let caps = v["capabilities"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|c| c.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                })
+                .unwrap_or_default();
+            let preview = [clean(&name), caps]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            Some(PickerItem {
+                title: id.clone(),
+                right_label: ctx,
+                preview,
+                search_text: format!("{id} {name}"),
+                section: None,
+                active: default_id == Some(id.as_str()),
+                value: id,
+            })
         })
         .collect::<Vec<_>>();
-    let mut query = String::new();
-    let mut selected = 0usize;
-    let mut frame = terminal::ModalFrame::default();
-    loop {
-        let filtered = items
-            .iter()
-            .filter(|(id, name)| {
-                format!("{id} {name}")
-                    .to_lowercase()
-                    .contains(&query.to_lowercase())
-            })
-            .collect::<Vec<_>>();
-        selected = selected.min(filtered.len().saturating_sub(1));
-        let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
-        let rows = usize::from(height.saturating_sub(5)).max(1);
-        let start = selected.saturating_sub(rows - 1);
-        let mut lines = vec![
-            format!(
+    let state = PickerState::new(
+        PickerConfig {
+            title: format!(
                 "Choose {} model",
                 if external { "OpenRouter" } else { "Cortex" }
             ),
-            format!("Search: {}", clean(&query)),
-        ];
-        for (index, (id, _)) in filtered.iter().enumerate().skip(start).take(rows) {
-            lines.push(format!(
-                "{} {id}",
-                if index == selected { ">" } else { " " }
-            ));
-        }
-        if filtered.is_empty() {
-            lines.push("No matching models. Edit search.".into());
-        }
-        lines.push("↑↓ / PgUp PgDn · Enter choose · Esc cancel".into());
-        frame.paint(out, lines, width, height)?;
-        if let Event::Key(key) = event::read()? {
-            if key.kind == KeyEventKind::Release {
-                continue;
-            }
-            if key.modifiers.contains(KeyModifiers::CONTROL) {
-                if key.code == KeyCode::Char('c') {
-                    return Ok(None);
-                }
-                continue;
-            }
-            match key.code {
-                KeyCode::Esc => return Ok(None),
-                KeyCode::Enter => {
-                    if let Some((id, _)) = filtered.get(selected) {
-                        return Ok(Some(id.clone()));
-                    }
-                }
-                KeyCode::Up => selected = selected.saturating_sub(1),
-                KeyCode::Down => selected = (selected + 1).min(filtered.len().saturating_sub(1)),
-                KeyCode::PageUp => selected = selected.saturating_sub(rows),
-                KeyCode::PageDown => {
-                    selected = (selected + rows).min(filtered.len().saturating_sub(1))
-                }
-                KeyCode::Home => selected = 0,
-                KeyCode::End => selected = filtered.len().saturating_sub(1),
-                KeyCode::Backspace => {
-                    query.pop();
-                    selected = 0
-                }
-                KeyCode::Char(c) if !c.is_control() && query.len() < 200 => {
-                    query.push(c);
-                    selected = 0
-                }
-                _ => {}
-            }
-        }
+            count_label: None,
+            searchable: true,
+            pinned_first: None,
+            empty_message: "No matching models. Edit search.".to_owned(),
+            hint_wide: "Type to filter · ↑↓ choose · Enter select · Esc cancel".to_owned(),
+            hint_narrow: "Filter · ↑↓ · Enter · Esc".to_owned(),
+            colour: picker_colour(),
+        },
+        items,
+    );
+    match run_inline_picker(out, state)? {
+        PickerOutcome::Selected(id) => Ok(Some(id)),
+        PickerOutcome::Secondary(_, _) | PickerOutcome::Cancelled => Ok(None),
     }
 }
 
 pub fn run(out: &mut impl Write, api: &dyn ChatApi, shortcut: bool) -> io::Result<Outcome> {
-    terminal::modal(out, |out| {
-        let external = if shortcut {
-            true
-        } else {
+    let external = if shortcut {
+        true
+    } else {
+        match choose(
+            out,
+            "Connect a model provider",
+            &[
+                "Cortex · hosted models".into(),
+                "OpenRouter · your device API key".into(),
+                "Clear default model for new chats".into(),
+            ],
+        )? {
+            Some(0) => false,
+            Some(1) => true,
+            Some(2) => {
+                api.update_account_settings(&serde_json::json!({"model_id":null}))
+                    .map_err(|error| io::Error::other(error.to_string()))?;
+                return Ok(Outcome::DefaultSaved("server default".into()));
+            }
+            _ => return Ok(Outcome::Cancelled),
+        }
+    };
+    if external {
+        let configured = provider_key::configured(Provider::OpenRouter)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let replace = if configured {
             match choose(
                 out,
-                "Connect a model provider",
+                "OpenRouter · key saved on this device",
                 &[
-                    "Cortex · hosted models".into(),
-                    "OpenRouter · your device API key".into(),
-                    "Clear default model for new chats".into(),
+                    "Use saved key and choose a model".into(),
+                    "Replace device key".into(),
+                    "Disconnect device key".into(),
                 ],
             )? {
                 Some(0) => false,
                 Some(1) => true,
                 Some(2) => {
-                    api.update_account_settings(&serde_json::json!({"model_id":null}))
+                    if choose(
+                        out,
+                        "Remove the OpenRouter key from this device?",
+                        &["Keep key".into(), "Remove key".into()],
+                    )? != Some(1)
+                    {
+                        return Ok(Outcome::Cancelled);
+                    }
+                    provider_key::delete(Provider::OpenRouter)
                         .map_err(|error| io::Error::other(error.to_string()))?;
-                    return Ok(Outcome::DefaultSaved("server default".into()));
+                    return Ok(Outcome::Disconnected);
                 }
                 _ => return Ok(Outcome::Cancelled),
             }
+        } else {
+            true
         };
-        if external {
-            let configured = provider_key::configured(Provider::OpenRouter)
-                .map_err(|error| io::Error::other(error.to_string()))?;
-            let replace = if configured {
-                match choose(
-                    out,
-                    "OpenRouter · key saved on this device",
-                    &[
-                        "Use saved key and choose a model".into(),
-                        "Replace device key".into(),
-                        "Disconnect device key".into(),
-                    ],
-                )? {
-                    Some(0) => false,
-                    Some(1) => true,
-                    Some(2) => {
-                        if choose(
-                            out,
-                            "Remove the OpenRouter key from this device?",
-                            &["Keep key".into(), "Remove key".into()],
-                        )? != Some(1)
-                        {
-                            return Ok(Outcome::Cancelled);
-                        }
-                        provider_key::delete(Provider::OpenRouter)
-                            .map_err(|error| io::Error::other(error.to_string()))?;
-                        return Ok(Outcome::Disconnected);
-                    }
-                    _ => return Ok(Outcome::Cancelled),
-                }
-            } else {
-                true
-            };
-            if replace {
+        if replace {
+            let key = terminal::modal(out, |out| {
                 crossterm::execute!(out, MoveTo(0, 0), Clear(ClearType::All))?;
                 writeln!(
                     out,
                     "OpenRouter API key · hidden input\r\nSaved only in this device's OS keyring. Esc cancels.\r\nNever put a key in a slash command.\r"
                 )?;
                 out.flush()?;
-                let key = match providers::read_key_into(out)? {
-                    Some(key) => key,
-                    None => return Ok(Outcome::Cancelled),
+                let Some(key) = providers::read_key_into(out)? else {
+                    return Ok(None);
                 };
                 writeln!(
                     out,
                     "\r\nVerifying key through Cortex; no model is started...\r"
                 )?;
                 out.flush()?;
-                // Commit only a verified replacement; the old working credential
-                // survives cancellation, network failures and rejected input.
-                api.validate_provider_key(key.as_str())
-                    .map_err(|error| io::Error::other(error.to_string()))?;
-                provider_key::write(Provider::OpenRouter, key.as_str())
-                    .map_err(|error| io::Error::other(error.to_string()))?;
-            }
+                Ok(Some(key))
+            })?;
+            let Some(key) = key else {
+                return Ok(Outcome::Cancelled);
+            };
+            // Commit only a verified replacement; the old working credential
+            // survives cancellation, network failures and rejected input.
+            api.validate_provider_key(key.as_str())
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            provider_key::write(Provider::OpenRouter, key.as_str())
+                .map_err(|error| io::Error::other(error.to_string()))?;
         }
-        let Some(model) = models(out, api, external)? else {
-            return Ok(Outcome::Cancelled);
-        };
-        match choose(
-            out,
-            "Where should this model apply?",
-            &[
-                "Use in this chat".into(),
-                "Default for new chats · account preference".into(),
-            ],
-        )? {
-            Some(0) => Ok(Outcome::Selected(model)),
-            Some(1) => {
-                api.update_account_settings(&serde_json::json!({"model_id":model}))
-                    .map_err(|error| io::Error::other(error.to_string()))?;
-                Ok(Outcome::DefaultSaved(model))
-            }
-            _ => Ok(Outcome::Cancelled),
+    }
+    let Some(model) = models(out, api, external)? else {
+        return Ok(Outcome::Cancelled);
+    };
+    match choose(
+        out,
+        "Where should this model apply?",
+        &[
+            "Use in this chat".into(),
+            "Default for new chats · account preference".into(),
+        ],
+    )? {
+        Some(0) => Ok(Outcome::Selected(model)),
+        Some(1) => {
+            api.update_account_settings(&serde_json::json!({"model_id":model}))
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            Ok(Outcome::DefaultSaved(model))
         }
-    })
+        _ => Ok(Outcome::Cancelled),
+    }
 }
 
 #[cfg(test)]
