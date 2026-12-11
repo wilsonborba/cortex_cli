@@ -1,5 +1,6 @@
 //! Inline terminal rendering. No alternate screen and no mouse capture.
 
+use super::highlight::{Language, detect_language, render_diff_code, render_highlighted};
 use super::markdown::{Markdown, Style as ResponseStyle};
 use super::slash::CommandSuggestion;
 use crate::{core::terminal_text::clean, domain::services::chat::ChatState};
@@ -13,7 +14,9 @@ use crossterm::{
     style::{Attribute, Color, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor},
     terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode},
 };
+use std::collections::hash_map::DefaultHasher;
 use std::env;
+use std::hash::{Hash, Hasher};
 use std::{
     io::{self, Write},
     time::Duration,
@@ -21,11 +24,13 @@ use std::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+#[allow(dead_code)]
 #[derive(Default)]
 pub(crate) struct ModalFrame {
     rows: Vec<String>,
     geometry: (u16, u16),
 }
+#[allow(dead_code)]
 impl ModalFrame {
     pub(crate) fn paint(
         &mut self,
@@ -727,11 +732,77 @@ pub(super) fn visible_literal(text: &str) -> String {
 fn wrapped_indented(text: &str, cells: usize) -> Vec<String> {
     let indent_len = text.chars().take_while(|c| *c == ' ').count();
     let indent = &text[..indent_len];
-    let width = cells.saturating_sub(indent_len).max(1);
-    wrapped(&text[indent_len..], width)
-        .into_iter()
-        .map(|line| format!("{indent}{line}"))
-        .collect()
+    let body = &text[indent_len..];
+    // For numbered diff lines like `  12 + code` or `  12 - code`, align
+    // wrapped continuation rows cleanly under the code column.
+    let continuation_indent = if let Some((num, rest)) = body.split_once(' ')
+        && !num.is_empty()
+        && num.bytes().all(|b| b.is_ascii_digit())
+        && (rest.starts_with("+ ") || rest.starts_with("- ") || rest.starts_with("  "))
+    {
+        format!("{indent}{}   ", " ".repeat(num.len()))
+    } else {
+        indent.to_owned()
+    };
+
+    let first_width = cells.saturating_sub(indent_len).max(1);
+    let cont_width = cells.saturating_sub(continuation_indent.width()).max(1);
+    if body.is_empty() {
+        return vec![indent.to_owned()];
+    }
+    if !body.contains(' ') {
+        return wrapped(body, first_width)
+            .into_iter()
+            .enumerate()
+            .map(|(i, line)| {
+                if i == 0 {
+                    format!("{indent}{line}")
+                } else {
+                    format!("{continuation_indent}{line}")
+                }
+            })
+            .collect();
+    }
+
+    let mut rows = Vec::new();
+    let mut current = String::new();
+    let mut limit = first_width;
+    let mut active_indent = indent;
+    for token in body.split_inclusive(' ') {
+        let trimmed = token.trim_end_matches(' ');
+        if trimmed.width() > limit {
+            if !current.is_empty() {
+                rows.push(format!("{active_indent}{}", current.trim_end()));
+                current.clear();
+                limit = cont_width;
+                active_indent = &continuation_indent;
+            }
+            for part in wrapped(trimmed, limit) {
+                if part.width() >= limit {
+                    rows.push(format!("{active_indent}{part}"));
+                    limit = cont_width;
+                    active_indent = &continuation_indent;
+                } else {
+                    current = part;
+                }
+            }
+            if token.ends_with(' ') && current.width() < limit {
+                current.push(' ');
+            }
+            continue;
+        }
+        if !current.is_empty() && current.width() + trimmed.width() > limit {
+            rows.push(format!("{active_indent}{}", current.trim_end()));
+            current.clear();
+            limit = cont_width;
+            active_indent = &continuation_indent;
+        }
+        current.push_str(token);
+    }
+    if !current.is_empty() || rows.is_empty() {
+        rows.push(format!("{active_indent}{}", current.trim_end()));
+    }
+    rows
 }
 
 /// POSIX argument quoting for printable argv. Controls retain the
@@ -857,18 +928,16 @@ fn operation_outcome(entry: &crate::domain::services::chat::OperationTranscriptE
             }
             outcome
         }
-        "File change" => format!(
-            "{} · {}",
-            entry.status,
-            clipped(
-                entry
-                    .output
-                    .lines()
-                    .find(|line| line.starts_with("Updated "))
-                    .unwrap_or(first),
-                64
-            )
-        ),
+        "File change" => {
+            let summary = entry
+                .output
+                .lines()
+                .find(|line| line.starts_with("Updated "))
+                .and_then(|line| line.rsplit_once(" +"))
+                .map(|(_, counts)| format!("+{counts}"))
+                .unwrap_or_else(|| clipped(first, 48));
+            format!("{} · {}", entry.status, summary)
+        }
         _ => format!("{} · {}", entry.status, clipped(first, 48)),
     }
 }
@@ -997,10 +1066,32 @@ pub fn saved_tool_proposal(request: &crate::domain::models::tools::ToolRequest) 
         .collect()
 }
 
+fn spinner_glyph(elapsed: Duration) -> &'static str {
+    if env::var_os("CORTEX_SCREEN_READER").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        return "•";
+    }
+    let step = (elapsed.as_millis() / 125) as usize;
+    if env::var("TERM").is_ok_and(|term| term == "dumb") {
+        const ASCII: [&str; 4] = ["-", "\\", "|", "/"];
+        return ASCII[step % ASCII.len()];
+    }
+    const BRAILLE: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    BRAILLE[step % BRAILLE.len()]
+}
+
+fn format_spinner_elapsed(duration: Duration) -> String {
+    if duration < Duration::from_secs(10) && duration.subsec_millis() > 0 {
+        format!("{:.1}s", duration.as_secs_f64())
+    } else {
+        crate::core::duration::elapsed(duration)
+    }
+}
+
 fn active_status(state: &ChatState, elapsed: Option<Duration>, expanded: bool) -> Vec<String> {
     if elapsed.is_none() || state.complete {
         return Vec::new();
     }
+    let spinner = elapsed.map(spinner_glyph).unwrap_or("•");
     if let Some(action) = state.pending_action.as_ref() {
         let (verb, target) = action_task_description(&action.request);
         let status = if action
@@ -1017,9 +1108,9 @@ fn active_status(state: &ChatState, elapsed: Option<Duration>, expanded: bool) -
             }
         };
         let elapsed = elapsed
-            .map(|duration| format!(" · {}", crate::core::duration::elapsed(duration)))
+            .map(|duration| format!(" · {}", format_spinner_elapsed(duration)))
             .unwrap_or_default();
-        vec![format!("  • {status} · {verb} {target}{elapsed}")]
+        vec![format!("  {spinner} {status} · {verb} {target}{elapsed}")]
     } else if state.complete {
         Vec::new()
     } else if let Some(time) = elapsed {
@@ -1037,12 +1128,13 @@ fn active_status(state: &ChatState, elapsed: Option<Duration>, expanded: bool) -
             match state.stage.as_str() {
                 "answer" => "Generating response",
                 "gather" | "assemble" => "Loading context",
+                "model_load" | "loading_model" => "Loading model",
                 "think" => "Reasoning",
                 "save" => "Saving conversation",
                 _ => "Contacting Cortex",
             }
         };
-        let mut line = format!("  • {task} · {}", crate::core::duration::elapsed(time));
+        let mut line = format!("  {spinner} {task} · {}", format_spinner_elapsed(time));
         if expanded && let Some(expected) = state.expected_ms.filter(|n| *n > 0) {
             line.push_str(&format!(
                 "  recent average {}",
@@ -1090,9 +1182,9 @@ impl WorkLog {
             self.add(&format!("Exact command: {}", entry.target), true);
         }
         self.push(&operation_header(entry));
-        self.push(&format!("    └ {}", operation_outcome(entry)));
+        self.push(&format!("  ⎿ {}", operation_outcome(entry)));
         for line in operation_output_lines(entry) {
-            self.push(&format!("      {line}"));
+            self.push(&format!("    {line}"));
         }
     }
 
@@ -1498,6 +1590,10 @@ fn operation_output_lines(
     entry
         .output
         .lines()
+        .filter(|line| {
+            entry.kind != "File change"
+                || (*line != "File change applied." && !line.starts_with("Updated "))
+        })
         .map(|line| {
             if entry.kind == "File change" {
                 if line.starts_with("@@ -") {
@@ -1515,11 +1611,18 @@ fn operation_output_lines(
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(0);
                 } else if line.starts_with("- ") && removed_line > 0 {
-                    let result = format!("{removed_line:>5} {line}");
+                    let result = format!("{removed_line:>4} {line}");
                     removed_line += 1;
                     return result;
                 } else if line.starts_with("+ ") && added_line > 0 {
-                    let result = format!("{added_line:>5} {line}");
+                    let result = format!("{added_line:>4} {line}");
+                    added_line += 1;
+                    return result;
+                } else if line.starts_with("  ") && added_line > 0 {
+                    let result = format!("{added_line:>4} {line}");
+                    if removed_line > 0 {
+                        removed_line += 1;
+                    }
                     added_line += 1;
                     return result;
                 }
@@ -1532,7 +1635,7 @@ fn operation_output_lines(
 fn operation_header(entry: &crate::domain::services::chat::OperationTranscriptEntry) -> String {
     if let Some(data) = directory_measurement(entry) {
         return format!(
-            "  • Inspected directory {} · {}",
+            "  ● Inspected directory {} · {}",
             visible_literal(data["requested_path"].as_str().unwrap_or("")),
             crate::core::duration::milliseconds(entry.elapsed_ms)
         );
@@ -1546,10 +1649,55 @@ fn operation_header(entry: &crate::domain::services::chat::OperationTranscriptEn
         String::new()
     };
     format!(
-        "  • {} {}{elapsed}",
+        "  ● {} {}{elapsed}",
         operation_verb(entry),
         clean(&entry.target)
     )
+}
+
+fn parse_diff_line(trimmed: &str) -> Option<(Option<&str>, bool, &str)> {
+    let (gutter, rest) = trimmed
+        .split_once(' ')
+        .filter(|(number, _)| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+        .map(|(number, rest)| (Some(number), rest))
+        .unwrap_or((None, trimmed));
+    if let Some(code) = rest.strip_prefix("+ ") {
+        Some((gutter, true, code))
+    } else if let Some(code) = rest.strip_prefix("- ") {
+        Some((gutter, false, code))
+    } else {
+        None
+    }
+}
+
+fn is_spinner_activity_line(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.strip_prefix("  ")?;
+    let first = trimmed.chars().next()?;
+    let rest = &trimmed[first.len_utf8()..];
+    let is_spinner = matches!(
+        first,
+        '•' | '⠋' | '⠙' | '⠹' | '⠸' | '⠼' | '⠴' | '⠦' | '⠧' | '⠇' | '⠏' | '-' | '\\' | '|' | '/'
+    );
+    if !is_spinner || !rest.starts_with(' ') {
+        return None;
+    }
+    let matches_stage = [
+        " Answering",
+        " Working",
+        " Generating response",
+        " Loading context",
+        " Loading model",
+        " Reasoning",
+        " Saving conversation",
+        " Returning tool result",
+        " Contacting Cortex",
+        " Waiting for",
+        " Running",
+        " Assessing",
+    ]
+    .iter()
+    .any(|prefix| rest.starts_with(prefix));
+    matches_stage.then_some((&trimmed[..first.len_utf8()], rest))
 }
 
 fn render_activity_line(
@@ -1585,7 +1733,7 @@ fn render_activity_line(
         if let Some(color) = marker_color {
             queue!(out, SetForegroundColor(color))?;
         }
-        write!(out, "•")?;
+        write!(out, "●")?;
         if colour {
             queue!(out, ResetColor)?;
             queue!(out, SetAttribute(Attribute::Bold))?;
@@ -1617,15 +1765,15 @@ fn render_activity_line(
         }
         return Ok(());
     }
-    if line.starts_with("    └ ") {
+    if line.starts_with("  ⎿ ") {
         if let Some(color) = fg(|theme| theme.chrome, Color::Reset) {
             queue!(out, SetForegroundColor(color))?;
         }
-        write!(out, "    └ ")?;
+        write!(out, "  ⎿ ")?;
         if colour {
             queue!(out, ResetColor)?;
         }
-        let outcome = line.strip_prefix("    └ ").unwrap_or(line);
+        let outcome = line.strip_prefix("  ⎿ ").unwrap_or(line);
         let matching_entry = state
             .operations
             .iter()
@@ -1647,28 +1795,10 @@ fn render_activity_line(
         }
         return Ok(());
     }
-    let diff = line
-        .trim_start()
-        .split_once(' ')
-        .filter(|(number, _)| number.parse::<usize>().is_ok())
-        .map(|(_, rest)| rest)
-        .unwrap_or(line.trim_start());
-    if diff.starts_with("+ ") || diff.starts_with("- ") {
-        let added = diff.starts_with("+ ");
-        if let Some(theme) = theme.filter(|_| colour) {
-            queue!(
-                out,
-                SetBackgroundColor(if added { theme.added } else { theme.removed })
-            )?;
-            queue!(
-                out,
-                SetForegroundColor(if added { theme.success } else { theme.failure })
-            )?;
-        } else if colour {
-            queue!(
-                out,
-                SetForegroundColor(if added { Color::Green } else { Color::Red })
-            )?;
+    let trimmed = line.trim_start();
+    if trimmed.starts_with("@@ -") {
+        if let Some(color) = fg(|theme| theme.chrome, Color::DarkGrey) {
+            queue!(out, SetForegroundColor(color))?;
         }
         write!(out, "{line}")?;
         if colour {
@@ -1676,61 +1806,82 @@ fn render_activity_line(
         }
         return Ok(());
     }
-    if line.starts_with("  • Waiting for approval") || line.starts_with("  ! Notice") {
-        let marker = if line.starts_with("  !") { "!" } else { "•" };
+    if let Some((_gutter, added, _code)) = parse_diff_line(trimmed) {
+        let lang = state
+            .operations
+            .iter()
+            .rev()
+            .find(|op| op.kind == "File change")
+            .map(|op| detect_language(&op.target))
+            .unwrap_or(Language::Plain);
+        let leading_len = line.len() - trimmed.len();
+        let leading = &line[..leading_len];
+        let gutter_part = trimmed
+            .split_once(' ')
+            .filter(|(number, _)| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+            .map(|(number, _)| format!("{leading}{number} "))
+            .unwrap_or_else(|| leading.to_string());
+        let sign = if added { "+ " } else { "- " };
+        let code = parse_diff_line(trimmed).map_or("", |(_, _, c)| c);
+        if colour {
+            if let Some(muted) = fg(|theme| theme.chrome, Color::DarkGrey) {
+                queue!(out, SetForegroundColor(muted))?;
+            }
+            write!(out, "{gutter_part}")?;
+            let (fg_color, bg_color) = if let Some(theme) = theme {
+                (
+                    if added { theme.success } else { theme.failure },
+                    Some(if added { theme.added } else { theme.removed }),
+                )
+            } else {
+                (if added { Color::Green } else { Color::Red }, None)
+            };
+            if let Some(bg) = bg_color {
+                queue!(out, SetBackgroundColor(bg))?;
+            }
+            queue!(out, SetForegroundColor(fg_color))?;
+            write!(out, "{sign}")?;
+            render_diff_code(out, code, lang, true, Some(fg_color), bg_color)?;
+        } else {
+            write!(out, "{line}")?;
+        }
+        return Ok(());
+    }
+    if line.starts_with("  ! Notice") {
         if let Some(color) = fg(|theme| theme.pending, Color::Yellow) {
             queue!(out, SetForegroundColor(color))?;
         }
-        write!(out, "  {marker}")?;
+        write!(out, "  !")?;
         if colour {
             queue!(out, ResetColor)?;
         }
-        let remainder = line
-            .strip_prefix("  !")
-            .or_else(|| line.strip_prefix("  •"))
-            .unwrap_or(line);
+        let remainder = line.strip_prefix("  !").unwrap_or(line);
         write!(out, "{remainder}")?;
         return Ok(());
     }
-    if [
-        "  • Answering",
-        "  • Working",
-        "  • Generating response",
-        "  • Loading context",
-        "  • Reasoning",
-        "  • Saving conversation",
-        "  • Returning tool result",
-        "  • Contacting Cortex",
-    ]
-    .iter()
-    .any(|prefix| line.starts_with(prefix))
-    {
+    if let Some((glyph, remainder)) = is_spinner_activity_line(line) {
         if let Some(color) = fg(|theme| theme.pending, Color::Yellow) {
             queue!(out, SetForegroundColor(color))?;
         }
-        write!(out, "  •")?;
+        write!(out, "  {glyph}")?;
         if colour {
-            queue!(out, ResetColor)?;
+            queue!(out, ResetColor, SetAttribute(Attribute::Bold))?;
         }
-        if colour {
-            queue!(out, SetAttribute(Attribute::Bold))?;
-        }
-        write!(out, "{}", line.strip_prefix("  •").unwrap_or(line))?;
+        write!(out, "{remainder}")?;
         if colour {
             queue!(out, SetAttribute(Attribute::Reset))?;
         }
         return Ok(());
     }
-    if line.starts_with("  • Complete") {
+    if line.starts_with("  ✓ Completed") {
         if let Some(color) = fg(|theme| theme.success, Color::Green) {
             queue!(out, SetForegroundColor(color))?;
         }
-        write!(out, "  •")?;
+        write!(out, "  ✓")?;
         if colour {
-            queue!(out, ResetColor)?;
-            queue!(out, SetAttribute(Attribute::Bold))?;
+            queue!(out, ResetColor, SetAttribute(Attribute::Bold))?;
         }
-        write!(out, "{}", line.strip_prefix("  •").unwrap_or(line))?;
+        write!(out, "{}", line.strip_prefix("  ✓").unwrap_or(line))?;
         if colour {
             queue!(out, SetAttribute(Attribute::Reset))?;
         }
@@ -1955,6 +2106,13 @@ fn stats_rows(lines: &[StatsDisplayLine], width: usize) -> Vec<(String, Option<C
     out
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RenderStamp {
+    hash: u64,
+    layout_hash: u64,
+    status_row: Option<usize>,
+}
+
 pub struct Surface {
     columns: usize,
     height: usize,
@@ -1966,9 +2124,12 @@ pub struct Surface {
     message_indent: String,
     has_transcript_block: bool,
     message_band: bool,
+    prose_wrap: bool,
+    word_buffer: String,
+    active_code_lang: Option<Language>,
     colour: bool,
     detail_anchor: Option<(u64, usize)>,
-    last_panel_signature: Option<String>,
+    last_panel_stamp: Option<RenderStamp>,
     last_voice_layout: Option<String>,
     last_voice_row: Option<usize>,
     detail_capacity: usize,
@@ -1979,6 +2140,7 @@ pub struct Surface {
     title: String,
     directory: String,
     runtime_metadata: Option<String>,
+    permission_badge: Option<&'static str>,
     link: Option<bool>,
     executor_degraded: bool,
     awaiting_approval: bool,
@@ -2001,9 +2163,12 @@ impl Surface {
             message_indent: String::new(),
             has_transcript_block: false,
             message_band: false,
+            prose_wrap: false,
+            word_buffer: String::new(),
+            active_code_lang: None,
             colour,
             detail_anchor: None,
-            last_panel_signature: None,
+            last_panel_stamp: None,
             last_voice_layout: None,
             last_voice_row: None,
             detail_capacity: 1,
@@ -2016,6 +2181,7 @@ impl Surface {
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
             runtime_metadata: None,
+            permission_badge: None,
             link: None,
             executor_degraded: false,
             awaiting_approval: false,
@@ -2034,6 +2200,9 @@ impl Surface {
         self.decision_call = None;
         self.response = Markdown::default();
         self.child_response = Markdown::default();
+        self.word_buffer.clear();
+        self.active_code_lang = None;
+        self.prose_wrap = false;
         self.work = WorkLog::default();
         self.title.clear();
         self.diagnostics = false;
@@ -2084,14 +2253,20 @@ impl Surface {
     }
     fn paint_stats(&mut self, out: &mut impl Write) -> io::Result<()> {
         self.clear(out)?;
-        let width = self.columns.saturating_sub(1);
+        let margin = self.panel_margin();
+        let width = self.panel_content_width();
         let rows = stats_rows(self.stats_view.as_deref().unwrap_or_default(), width);
         let cap = self.height.saturating_sub(5).max(1);
         self.stats_offset = self.stats_offset.min(rows.len().saturating_sub(cap));
-        let mut shown = vec![("Statistics".to_string(), Some(Color::Cyan))];
-        shown.extend(rows.iter().skip(self.stats_offset).take(cap).cloned());
+        let mut shown = vec![(format!("{margin}Statistics"), Some(Color::Cyan))];
+        shown.extend(
+            rows.iter()
+                .skip(self.stats_offset)
+                .take(cap)
+                .map(|(text, color)| (format!("{margin}{text}"), *color)),
+        );
         shown.push((
-            clipped("/stats session · usage · runs · timing", width),
+            format!("{margin}{}", clipped("/stats session · usage · runs · timing", width)),
             None,
         ));
         let help = if rows.len() > cap {
@@ -2099,7 +2274,7 @@ impl Surface {
         } else {
             "Esc close"
         };
-        shown.push((clipped(help, width), None));
+        shown.push((format!("{margin}{}", clipped(help, width)), None));
         for (text, color) in shown {
             write!(out, "\r\n")?;
             if self.colour
@@ -2120,7 +2295,7 @@ impl Surface {
     }
 
     pub fn clear(&mut self, out: &mut impl Write) -> io::Result<()> {
-        self.last_panel_signature = None;
+        self.last_panel_stamp = None;
         self.last_voice_layout = None;
         self.last_voice_row = None;
         if self.panel_rows > 0 {
@@ -2143,11 +2318,34 @@ impl Surface {
         }
         Ok(())
     }
+    fn panel_margin(&self) -> &'static str {
+        if self.columns >= 24 { "  " } else { "" }
+    }
+
+    fn panel_content_width(&self) -> usize {
+        if self.columns >= 100 {
+            96
+        } else if self.columns >= 24 {
+            self.columns.saturating_sub(4).max(16)
+        } else {
+            self.columns.saturating_sub(1).max(1)
+        }
+    }
+
+    fn prose_column_limit(&self) -> usize {
+        if self.columns > 96 {
+            (self.message_indent.width() + 92).min(self.columns.saturating_sub(1))
+        } else {
+            self.columns.saturating_sub(1)
+        }
+        .max(1)
+    }
+
     /// Word-wrap human settings/help prose only. Tool argv, paths, code and
     /// diffs keep their existing literal renderers and underlying payloads.
     pub fn prose(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
         self.flush_responses(out)?;
-        let width = self.columns.saturating_sub(1).max(1);
+        let width = self.prose_column_limit();
         let mut rows = Vec::new();
         for line in clean(text).split('\n') {
             let indent = line
@@ -2167,7 +2365,19 @@ impl Surface {
 
     pub fn text(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
         self.flush_responses(out)?;
+        self.flush_word_buffer(out)?;
+        self.prose_wrap = false;
         self.raw_text(out, text)
+    }
+
+    pub fn user_prompt_text(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
+        self.flush_responses(out)?;
+        self.prose_wrap = true;
+        let cleaned = format!("{}\n", clean(text));
+        let res = self.raw_text(out, &cleaned);
+        self.flush_word_buffer(out)?;
+        self.prose_wrap = false;
+        res
     }
 
     pub fn assistant_text(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
@@ -2182,6 +2392,7 @@ impl Surface {
 
     pub fn flush_for_menu(&mut self, out: &mut impl Write) -> io::Result<()> {
         self.flush_responses(out)?;
+        self.flush_word_buffer(out)?;
         self.clear(out)
     }
 
@@ -2189,7 +2400,10 @@ impl Surface {
         let chunks = self.response.flush();
         self.response_chunks(out, chunks)?;
         let chunks = self.child_response.flush();
-        self.response_chunks(out, chunks)
+        self.response_chunks(out, chunks)?;
+        self.flush_word_buffer(out)?;
+        self.prose_wrap = false;
+        Ok(())
     }
 
     fn response_chunks(
@@ -2199,6 +2413,32 @@ impl Surface {
     ) -> io::Result<()> {
         for (style, text) in chunks {
             self.clear(out)?;
+            let is_inline_code = style == ResponseStyle::Code && self.active_code_lang.is_none();
+            let want_prose_wrap =
+                matches!(style, ResponseStyle::Body | ResponseStyle::Heading) || is_inline_code;
+            if !want_prose_wrap || is_inline_code {
+                self.flush_word_buffer(out)?;
+            }
+            self.prose_wrap = want_prose_wrap;
+            if style == ResponseStyle::Fence {
+                let tag = text
+                    .trim()
+                    .trim_start_matches('`')
+                    .trim_start_matches('~')
+                    .trim();
+                if self.active_code_lang.is_none() && !tag.is_empty() {
+                    self.active_code_lang = Some(detect_language(tag));
+                } else {
+                    self.active_code_lang = None;
+                }
+            }
+            if style == ResponseStyle::Code
+                && let Some(lang) = self.active_code_lang
+                && self.colour
+            {
+                self.highlighted_code_text(out, &text, lang)?;
+                continue;
+            }
             if self.colour {
                 queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
                 match style {
@@ -2223,11 +2463,41 @@ impl Surface {
                 }
             }
             self.raw_text(out, &text)?;
+            if is_inline_code {
+                self.flush_word_buffer(out)?;
+            }
             if self.colour {
                 queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
             }
         }
         Ok(())
+    }
+
+    fn highlighted_code_text(
+        &mut self,
+        out: &mut impl Write,
+        text: &str,
+        lang: Language,
+    ) -> io::Result<()> {
+        let mut parts = text.split('\n').peekable();
+        while let Some(part) = parts.next() {
+            if !part.is_empty() {
+                if self.line.is_empty() && !self.message_indent.is_empty() {
+                    write!(out, "{}", self.message_indent)?;
+                    self.line.clone_from(&self.message_indent);
+                }
+                let max_width = self.columns.saturating_sub(1).max(1);
+                let available = max_width.saturating_sub(self.line.width()).max(1);
+                let piece = clipped(part, available);
+                render_highlighted(out, &piece, lang, self.colour)?;
+                self.line.push_str(&piece);
+            }
+            if parts.peek().is_some() {
+                write!(out, "\r\n")?;
+                self.line.clear();
+            }
+        }
+        out.flush()
     }
 
     pub fn error(&mut self, out: &mut impl Write, message: &str) -> io::Result<()> {
@@ -2262,9 +2532,96 @@ impl Surface {
         result
     }
 
+    fn write_newline(&mut self, out: &mut impl Write, is_end: bool) -> io::Result<()> {
+        if self.message_band
+            && let Some((background, foreground)) = user_band_style(true, terminal_theme())
+        {
+            if is_end {
+                write!(out, "\r\n")?;
+                self.line.clear();
+            } else {
+                self.begin_user_band_row(out, background, foreground, true)?;
+                self.line.clone_from(&self.message_indent);
+            }
+        } else {
+            write!(out, "\r\n")?;
+            self.line.clear();
+        }
+        Ok(())
+    }
+
+    fn write_literal_char(&mut self, out: &mut impl Write, c: char) -> io::Result<()> {
+        if self.line.is_empty() && !self.message_indent.is_empty() {
+            write!(out, "{}", self.message_indent)?;
+            self.line.clone_from(&self.message_indent);
+        }
+        let mut next = self.line.clone();
+        next.push(c);
+        if next.width() >= self.columns {
+            if self.message_band
+                && let Some((background, foreground)) = user_band_style(true, terminal_theme())
+            {
+                self.begin_user_band_row(out, background, foreground, true)?;
+                self.line.clone_from(&self.message_indent);
+            } else {
+                write!(out, "\r\n{}", self.message_indent)?;
+                self.line.clone_from(&self.message_indent);
+            }
+            next = c.to_string();
+            if !self.message_indent.is_empty() {
+                next.insert_str(0, &self.message_indent);
+            }
+        }
+        write!(out, "{c}")?;
+        self.line = next;
+        Ok(())
+    }
+
+    fn flush_word_buffer(&mut self, out: &mut impl Write) -> io::Result<()> {
+        if self.word_buffer.is_empty() {
+            return Ok(());
+        }
+        let word = std::mem::take(&mut self.word_buffer);
+        let limit = self.prose_column_limit();
+        if self.line.is_empty() && !self.message_indent.is_empty() {
+            write!(out, "{}", self.message_indent)?;
+            self.line.clone_from(&self.message_indent);
+        }
+        let content_width = limit.saturating_sub(self.message_indent.width()).max(1);
+        if word.width() <= content_width {
+            if self.line.width() + word.width() > limit
+                && self.line.width() > self.message_indent.width()
+            {
+                write!(out, "\r\n{}", self.message_indent)?;
+                self.line.clone_from(&self.message_indent);
+            }
+            write!(out, "{word}")?;
+            self.line.push_str(&word);
+        } else {
+            for c in word.chars() {
+                self.write_literal_char(out, c)?;
+            }
+        }
+        Ok(())
+    }
+
     fn raw_text(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
         self.clear(out)?;
         for (offset, c) in text.char_indices() {
+            if self.prose_wrap && !matches!(c, ' ' | '\t' | '\n') {
+                self.word_buffer.push(c);
+                let content_limit = self
+                    .prose_column_limit()
+                    .saturating_sub(self.message_indent.width())
+                    .max(1);
+                if self.word_buffer.width() >= content_limit {
+                    self.flush_word_buffer(out)?;
+                }
+                continue;
+            }
+            if self.prose_wrap {
+                self.flush_word_buffer(out)?;
+            }
             if c == '\t' {
                 let spaces = 8 - self.line.width() % 8;
                 for _ in 0..spaces {
@@ -2278,45 +2635,25 @@ impl Surface {
                 continue;
             }
             if c == '\n' {
-                if self.message_band
-                    && let Some((background, foreground)) = user_band_style(true, terminal_theme())
-                {
-                    if offset + c.len_utf8() == text.len() {
-                        write!(out, "\r\n")?;
-                        self.line.clear();
-                    } else {
-                        self.begin_user_band_row(out, background, foreground, true)?;
-                        self.line.clone_from(&self.message_indent);
-                    }
-                } else {
-                    write!(out, "\r\n")?;
-                    self.line.clear();
+                self.write_newline(out, offset + c.len_utf8() == text.len())?;
+                continue;
+            }
+            if self.prose_wrap && c == ' ' {
+                let limit = self.prose_column_limit();
+                if self.line.is_empty() && !self.message_indent.is_empty() {
+                    write!(out, "{}", self.message_indent)?;
+                    self.line.clone_from(&self.message_indent);
+                }
+                if self.line.width() >= limit {
+                    write!(out, "\r\n{}", self.message_indent)?;
+                    self.line.clone_from(&self.message_indent);
+                } else if self.line.width() > self.message_indent.width() {
+                    write!(out, " ")?;
+                    self.line.push(' ');
                 }
                 continue;
             }
-            if self.line.is_empty() && !self.message_indent.is_empty() {
-                write!(out, "{}", self.message_indent)?;
-                self.line.clone_from(&self.message_indent);
-            }
-            let mut next = self.line.clone();
-            next.push(c);
-            if next.width() >= self.columns {
-                if self.message_band
-                    && let Some((background, foreground)) = user_band_style(true, terminal_theme())
-                {
-                    self.begin_user_band_row(out, background, foreground, true)?;
-                    self.line.clone_from(&self.message_indent);
-                } else {
-                    write!(out, "\r\n{}", self.message_indent)?;
-                    self.line.clone_from(&self.message_indent);
-                }
-                next = c.to_string();
-                if !self.message_indent.is_empty() {
-                    next.insert_str(0, &self.message_indent);
-                }
-            }
-            write!(out, "{c}")?;
-            self.line = next;
+            self.write_literal_char(out, c)?;
         }
         if self.message_band && text.ends_with('\n') {
             self.message_indent.clear();
@@ -2352,7 +2689,7 @@ impl Surface {
             "done" => {
                 if let Some(ms) = state.total_ms {
                     self.work.push(&format!(
-                        "  • Complete · {}",
+                        "  ✓ Completed · {}",
                         crate::core::duration::milliseconds(ms)
                     ));
                 }
@@ -2385,38 +2722,67 @@ impl Surface {
         self.work.add(text, true);
     }
 
+    pub fn set_permission_mode(
+        &mut self,
+        mode: crate::domain::models::execution::ExecutionMode,
+    ) {
+        use crate::domain::models::execution::ExecutionMode;
+        self.permission_badge = match mode {
+            ExecutionMode::Supervised => None,
+            other => Some(other.label()),
+        };
+    }
+
     pub fn set_runtime_metadata(&mut self, model: &str, effort: &str, context: Option<(u64, u64)>) {
         let context = context
-            .map(|(used, limit)| format!(" · Base context ~{used}/{limit}"))
+            .filter(|(_, limit)| *limit > 0)
+            .map(|(used, limit)| {
+                let pct = (used.saturating_mul(100) / limit).min(100);
+                format!(" · Context {pct}%")
+            })
+            .unwrap_or_default();
+        let mode = self
+            .permission_badge
+            .map(|label| format!(" · {label}"))
             .unwrap_or_default();
         self.runtime_metadata = Some(format!(
-            "{} · {}{} · {}",
+            "{} · {}{}{}",
             clean(model),
             clean(effort),
             context,
-            clean(&self.directory)
+            mode,
         ));
     }
 
     fn footer(&self) -> (String, String, String) {
-        let width = self.columns.saturating_sub(1);
+        let margin = self.panel_margin();
+        let width = if self.columns >= 100 {
+            margin.len() + self.panel_content_width()
+        } else {
+            self.columns.saturating_sub(1)
+        };
         let compact = width < 38;
         let status = match (self.link, compact) {
-            (Some(true), true) => "● Remote",
+            (Some(true), true) => "● Phone",
             (Some(false), true) => "● Offline",
-            (None, true) => "○ Local",
-            (Some(true), false) => "● Remote connected",
-            (Some(false), false) => "● Remote disconnected",
-            (None, false) => "○ Remote off",
+            (None, true) => "",
+            (Some(true), false) => "● Phone connected",
+            (Some(false), false) => "● Phone disconnected",
+            (None, false) => "",
         };
         let status = if self.executor_degraded {
-            format!("Local actions paused · {status}")
+            if status.is_empty() {
+                "Local actions paused".to_owned()
+            } else {
+                format!("Local actions paused · {status}")
+            }
         } else {
             status.to_owned()
         };
 
-        let status = clipped(&status, width);
-        let left_width = width.saturating_sub(status.width() + 1);
+        let status = clipped(&status, width.saturating_sub(margin.len()));
+        let gap = usize::from(!status.is_empty());
+        let left_width = width.saturating_sub(margin.len() + status.width() + gap);
         let title = if let Some(metadata) = self.runtime_metadata.as_deref() {
             metadata
         } else if self.title.is_empty() {
@@ -2425,22 +2791,21 @@ impl Surface {
             &self.title
         };
         let title = clipped(title, left_width);
-        let left = format!(
-            "{title}{}",
-            " ".repeat(width.saturating_sub(title.width() + status.width()))
-        );
+        let pad = width.saturating_sub(margin.len() + title.width() + status.width());
+        let left = format!("{margin}{title}{}", " ".repeat(pad));
+        let path_budget = width.saturating_sub(margin.len());
         let path = clean(&self.directory);
-        let path = if path.width() > width {
+        let path = if path.width() > path_budget {
             let mut tail = String::new();
             for g in path.graphemes(true).rev() {
-                if tail.width() + g.width() + 1 > width {
+                if tail.width() + g.width() + 1 > path_budget {
                     break;
                 }
                 tail.insert_str(0, g);
             }
-            format!("…{tail}")
+            format!("{margin}…{tail}")
         } else {
-            path
+            format!("{margin}{path}")
         };
         (left, status, path)
     }
@@ -2451,7 +2816,7 @@ impl Surface {
             self.title(prompt.lines().next().unwrap_or_default());
         }
         self.work
-            .push(&format!("› {}", clipped(&visible_literal(prompt), 160)));
+            .push(&format!("  › {}", clipped(&visible_literal(prompt), 160)));
     }
 
     pub fn work(&mut self, text: &str) {
@@ -2465,7 +2830,7 @@ impl Surface {
         target: &str,
     ) -> io::Result<()> {
         let label = format!(
-            "  • {verb} {}",
+            "  ● {verb} {}",
             visible_literal(&crate::core::terminal_text::tool_display(target))
         );
         // A synchronous local read may finish before the next event-loop paint.
@@ -2493,59 +2858,54 @@ impl Surface {
         self.work.result(entry);
         self.flush_responses(out)?;
         self.clear(out)?;
-        self.raw_text(
+        self.message_indent.clear();
+        self.line.clear();
+        let theme = if self.colour { terminal_theme() } else { None };
+        let render_state = ChatState {
+            operations: vec![entry.clone()],
+            ..Default::default()
+        };
+        let max_width = self.columns.saturating_sub(1).max(1);
+        let header = operation_header(entry);
+        write!(out, "\r\n")?;
+        render_activity_line(
             out,
-            &format!(
-                "\n{}\n    └ {}\n",
-                operation_header(entry),
-                operation_outcome(entry)
-            ),
+            &clipped(&header, max_width),
+            &render_state,
+            theme,
+            self.colour,
         )?;
+        let outcome = format!("  ⎿ {}", operation_outcome(entry));
+        for row in wrapped_indented(&outcome, max_width) {
+            write!(out, "\r\n")?;
+            render_activity_line(out, &row, &render_state, theme, self.colour)?;
+        }
         let output_lines = operation_output_lines(entry);
+        let preview_limit = if entry.kind == "File change" { 7 } else { 3 };
         let preview = output_lines
             .iter()
-            .take(if entry.kind == "File change" { 7 } else { 3 })
+            .take(preview_limit)
             .collect::<Vec<_>>();
         for line in &preview {
-            self.raw_text(out, "      ")?;
-            if self.colour && entry.kind == "File change" {
-                let color = if line
-                    .trim_start()
-                    .split_once(' ')
-                    .is_some_and(|(_, rest)| rest.starts_with("- "))
-                {
-                    Some(Color::Red)
-                } else if line
-                    .trim_start()
-                    .split_once(' ')
-                    .is_some_and(|(_, rest)| rest.starts_with("+ "))
-                {
-                    Some(Color::Green)
-                } else {
-                    None
-                };
-                if let Some(color) = color {
-                    queue!(out, SetForegroundColor(color))?;
-                }
-            }
-            self.raw_text(
-                out,
-                &format!(
-                    "{}\n",
-                    clipped(&clean(line), self.columns.saturating_sub(8))
-                ),
-            )?;
-            if self.colour {
-                queue!(out, ResetColor)?;
+            let formatted = format!("    {}", clean(line));
+            for row in wrapped_indented(&formatted, max_width) {
+                write!(out, "\r\n")?;
+                render_activity_line(out, &row, &render_state, theme, self.colour)?;
             }
         }
         let remaining = output_lines.len().saturating_sub(preview.len());
         if remaining > 0 {
-            self.raw_text(
+            write!(
                 out,
-                &format!("      … +{remaining} lines · Ctrl+O to expand\n"),
+                "\r\n{}",
+                clipped(
+                    &format!("    … +{remaining} lines · Ctrl+O to expand"),
+                    max_width
+                )
             )?;
         }
+        write!(out, "\r\n")?;
+        out.flush()?;
         self.has_transcript_block = true;
         Ok(())
     }
@@ -2896,17 +3256,23 @@ impl Surface {
     pub fn begin_assistant_turn(&mut self, out: &mut impl Write) -> io::Result<()> {
         self.flush_responses(out)?;
         self.response = Markdown::default();
-        self.begin_turn(out, "•", false, false)
+        self.active_code_lang = None;
+        self.begin_turn(out, "●", false, false)
     }
 
     pub fn begin_input_turn(&mut self, out: &mut impl Write, source: &str) -> io::Result<()> {
-        self.begin_turn(out, source, true, true)
+        let marker = match source {
+            "CLI" => "›".to_owned(),
+            other => format!("{other} ›"),
+        };
+        self.begin_turn(out, &marker, true, false)
     }
 
     pub fn begin_child_turn(&mut self, out: &mut impl Write) -> io::Result<()> {
         self.flush_responses(out)?;
         self.child_response = Markdown::default();
-        self.begin_turn(out, "• Child", false, true)
+        self.active_code_lang = None;
+        self.begin_turn(out, "● Child", false, true)
     }
 
     fn begin_turn(
@@ -2940,7 +3306,7 @@ impl Surface {
             if let Some(theme) = theme {
                 queue!(out, SetForegroundColor(theme.prompt))?;
             }
-        } else if self.colour && marker.starts_with('•') {
+        } else if self.colour && (marker.starts_with('•') || marker.starts_with('●')) {
             queue!(out, SetAttribute(Attribute::Bold))?;
         }
         write!(out, "{marker}")?;
@@ -3083,6 +3449,7 @@ impl Surface {
         }
         let theme = if self.colour { terminal_theme() } else { None };
         let mut lines = active_status(state, elapsed, expanded);
+        let has_active_status = !lines.is_empty();
         if !expanded {
             for line in &mut lines {
                 *line = clipped(line, self.columns.saturating_sub(1));
@@ -3152,12 +3519,15 @@ impl Surface {
             ));
         }
         if let Some(editor) = editor {
+            let margin = self.panel_margin();
+            let content_width = self.panel_content_width();
+            let editor_cols = (margin.len() + content_width + 2).min(self.columns);
             let tinted = theme.is_some();
             let spacious_empty = editor.text.is_empty() && self.height >= 18 && tinted;
             if tinted {
                 let start = lines.len();
                 if spacious_empty {
-                    lines.push("  ".to_owned());
+                    lines.push(margin.to_owned());
                 }
                 let max_rows = if self.height >= 18 {
                     6
@@ -3169,20 +3539,20 @@ impl Surface {
                 let (draft, column, row) = if editor.text.is_empty() {
                     ("› Message Cortex".to_owned(), 4, 0)
                 } else {
-                    editor_view(editor, self.columns, max_rows)
+                    editor_view(editor, editor_cols, max_rows)
                 };
                 let draft_lines = draft.lines().collect::<Vec<_>>();
                 let draft_start = lines.len();
-                lines.extend(draft_lines.iter().map(|line| format!("  {line}")));
+                lines.extend(draft_lines.iter().map(|line| format!("{margin}{line}")));
                 composer_draft = Some(draft_start..lines.len());
                 if spacious_empty {
-                    lines.push("  ".to_owned());
+                    lines.push(margin.to_owned());
                 }
                 composer_band = Some(start..lines.len());
                 cursor = Some((column, row + start as u16 + u16::from(spacious_empty)));
             } else {
-                let rule_width = self.columns.saturating_sub(4).max(1);
-                lines.push(format!("  {}", "─".repeat(rule_width)));
+                let rule_width = content_width.max(1);
+                lines.push(format!("{margin}{}", "─".repeat(rule_width)));
                 let max_rows = if self.height >= 18 {
                     6
                 } else if self.height >= 12 {
@@ -3193,14 +3563,14 @@ impl Surface {
                 let (draft, column, row) = if editor.text.is_empty() {
                     ("› Message Cortex".to_owned(), 4, 0)
                 } else {
-                    editor_view(editor, self.columns, max_rows)
+                    editor_view(editor, editor_cols, max_rows)
                 };
                 let draft_lines = draft.lines().collect::<Vec<_>>();
                 let draft_start = lines.len();
-                lines.extend(draft_lines.iter().map(|line| format!("  {line}")));
+                lines.extend(draft_lines.iter().map(|line| format!("{margin}{line}")));
                 composer_draft = Some(draft_start..lines.len());
                 cursor = Some((column, row + draft_start as u16));
-                lines.push(format!("  {}", "─".repeat(rule_width)));
+                lines.push(format!("{margin}{}", "─".repeat(rule_width)));
             }
             let hint = if suggestion_count > 0 {
                 if self.columns >= 64 {
@@ -3222,14 +3592,17 @@ impl Surface {
             };
             let hint = if suggestion_count == 0 && !expanded {
                 if self.columns < 64 {
-                    "Enter send · Ctrl+J newline · Ctrl+O".to_owned()
+                    format!("{margin}Enter send · Ctrl+J · Ctrl+O")
                 } else {
                     format!("    Ctrl+O work · {}", hint.trim_start())
                 }
             } else {
                 hint.to_owned()
             };
-            lines.push(clipped(&hint, self.columns.saturating_sub(1)));
+            lines.push(clipped(
+                &hint,
+                (margin.len() + content_width).min(self.columns.saturating_sub(1)),
+            ));
         }
         let (footer_left, footer_status, footer_path) = self.footer();
         let status_row = lines.len();
@@ -3297,30 +3670,76 @@ impl Surface {
                 history_rows.push("  No work recorded yet.".into());
             }
         }
-        let signature = format!(
-            "{:?}",
-            (
-                self.columns,
-                self.height,
-                expanded,
-                self.diagnostics,
-                &history_rows,
-                keep.iter()
-                    .map(|index| &physical[*index])
-                    .collect::<Vec<_>>(),
-                cursor,
-                self.link,
-                &self.line
-            )
-        );
-        if self.last_panel_signature.as_ref() == Some(&signature) {
-            return Ok(());
-        }
+        let spinner_row = has_active_status
+            .then(|| keep.iter().position(|index| physical[*index].2 == 0))
+            .flatten()
+            .map(|index| history_rows.len() + index);
         let voice_row = voice_logical_row
             .and_then(|row| keep.iter().position(|index| physical[*index].2 == row))
             .map(|index| history_rows.len() + index);
         let mut shown = history_rows.clone();
         shown.extend(keep.iter().map(|index| physical[*index].0.clone()));
+        let mut layout_hasher = DefaultHasher::new();
+        self.columns.hash(&mut layout_hasher);
+        self.height.hash(&mut layout_hasher);
+        expanded.hash(&mut layout_hasher);
+        self.diagnostics.hash(&mut layout_hasher);
+        self.link.hash(&mut layout_hasher);
+        self.executor_degraded.hash(&mut layout_hasher);
+        self.line.hash(&mut layout_hasher);
+        cursor.hash(&mut layout_hasher);
+        spinner_row.hash(&mut layout_hasher);
+        history_rows.hash(&mut layout_hasher);
+        for (idx, item_idx) in keep.iter().enumerate() {
+            let item = &physical[*item_idx];
+            if spinner_row == Some(history_rows.len() + idx) {
+                "".hash(&mut layout_hasher);
+            } else {
+                item.0.hash(&mut layout_hasher);
+            }
+            item.1.hash(&mut layout_hasher);
+            item.2.hash(&mut layout_hasher);
+        }
+        let layout_hash = layout_hasher.finish();
+        let mut full_hasher = DefaultHasher::new();
+        layout_hash.hash(&mut full_hasher);
+        if let Some(row) = spinner_row {
+            shown[row].hash(&mut full_hasher);
+        }
+        let stamp = RenderStamp {
+            hash: full_hasher.finish(),
+            layout_hash,
+            status_row: spinner_row,
+        };
+        if self.last_panel_stamp == Some(stamp) {
+            return Ok(());
+        }
+        if let Some(prev) = self.last_panel_stamp
+            && prev.layout_hash == stamp.layout_hash
+            && prev.status_row == stamp.status_row
+            && let Some(row) = stamp.status_row
+            && self.panel_rows > 0
+        {
+            let old = self.panel_cursor_row as usize;
+            if row < old {
+                queue!(out, MoveUp((old - row) as u16))?;
+            } else if row > old {
+                queue!(out, crossterm::cursor::MoveDown((row - old) as u16))?;
+            }
+            queue!(out, MoveToColumn(0), Clear(ClearType::CurrentLine))?;
+            render_activity_line(out, &shown[row], state, theme, self.colour)?;
+            if row < old {
+                queue!(out, crossterm::cursor::MoveDown((old - row) as u16))?;
+            } else if row > old {
+                queue!(out, MoveUp((row - old) as u16))?;
+            }
+            queue!(out, MoveToColumn(self.panel_cursor_column))?;
+            if let Some(width) = self.panel_line_widths.get_mut(row) {
+                *width = shown[row].width();
+            }
+            self.last_panel_stamp = Some(stamp);
+            return out.flush();
+        }
         let voice_layout = voice_row.map(|row| {
             let mut base = shown.clone();
             base[row] = "<live recording meter>".into();
@@ -3359,7 +3778,7 @@ impl Surface {
             if let Some(width) = self.panel_line_widths.get_mut(row) {
                 *width = shown[row].width();
             }
-            self.last_panel_signature = Some(signature);
+            self.last_panel_stamp = Some(stamp);
             return out.flush();
         }
         self.clear(out)?;
@@ -3434,7 +3853,7 @@ impl Surface {
             self.panel_cursor_column = physical_widths.last().copied().unwrap_or(0) as u16;
         }
         self.panel_line_widths = physical_widths;
-        self.last_panel_signature = Some(signature);
+        self.last_panel_stamp = Some(stamp);
         self.last_voice_layout = voice_layout;
         self.last_voice_row = voice_row;
         out.flush()
@@ -3447,7 +3866,7 @@ impl Surface {
         theme: Option<ThemeColors>,
         command_token: Option<&str>,
     ) -> io::Result<()> {
-        let width = self.columns.saturating_sub(5);
+        let width = self.panel_content_width().saturating_sub(1);
         let body = line.strip_prefix("  ").unwrap_or(line);
         let body = clipped(body, width);
         write!(out, "\r\n  ")?;
@@ -3575,7 +3994,7 @@ impl Surface {
         self.panel_cursor_column = 0;
         self.panel_line_widths.clear();
 
-        self.last_panel_signature = None;
+        self.last_panel_stamp = None;
         self.last_voice_layout = None;
         self.last_voice_row = None;
         if let Some((_, part)) = self.detail_anchor.as_mut() {
@@ -4069,12 +4488,12 @@ mod editor_tests {
             ..Default::default()
         };
         let collapsed = activity_lines(&state, false, Some(Duration::from_secs(2)), 24).join("\n");
-        assert!(!collapsed.contains("• Read example.txt · 1s"));
-        assert!(!collapsed.contains("└ 2 lines"));
+        assert!(!collapsed.contains("● Read example.txt · 1s"));
+        assert!(!collapsed.contains("⎿ 2 lines"));
         assert!(!collapsed.contains("2: second line"));
         let expanded = activity_lines(&state, true, Some(Duration::from_secs(2)), 24).join("\n");
-        assert!(expanded.contains("• Read example.txt · 1s"));
-        assert!(expanded.contains("└ 2 lines"));
+        assert!(expanded.contains("● Read example.txt · 1s"));
+        assert!(expanded.contains("⎿ 2 lines"));
         assert!(expanded.contains("1: first line"));
         assert!(expanded.contains("2: second line"));
         assert!(!expanded.contains("1: 1: first line"));
@@ -4123,7 +4542,7 @@ mod editor_tests {
         user.text(&mut user_output, "\nCortex\n is literal user content\n")
             .unwrap();
         let user_output = String::from_utf8(user_output).unwrap();
-        assert!(user_output.contains("CLI\r\n"));
+        assert!(user_output.contains("› "));
         assert!(user_output.contains("Cortex"));
         assert_eq!(user_output.matches("  •").count(), 0);
 
@@ -4153,10 +4572,10 @@ mod editor_tests {
                 .unwrap();
             let rendered = String::from_utf8(output).unwrap();
             let user = rendered
-                .find("CLI\r\n    What changed?")
+                .find("› What changed?")
                 .unwrap_or_else(|| panic!("{width}x{height}: {rendered:?}"));
             let answer = rendered
-                .find("• The file was")
+                .find("● The file was")
                 .unwrap_or_else(|| panic!("{width}x{height}: {rendered:?}"));
             assert!(user < answer, "{width}x{height}: {rendered:?}");
             assert!(rendered[user..answer].contains("\r\n\r\n"));
@@ -4185,8 +4604,8 @@ mod editor_tests {
         no_color.begin_assistant_turn(&mut output).unwrap();
         no_color.assistant_text(&mut output, "Answer\n").unwrap();
         let output = String::from_utf8(output).unwrap();
-        assert!(output.contains("CLI\r\n    Question"));
-        assert!(output.contains("• Answer"));
+        assert!(output.contains("› Question"));
+        assert!(output.contains("● Answer"));
         assert!(!output.contains('\u{1b}'));
     }
 
@@ -4224,11 +4643,11 @@ mod editor_tests {
             .unwrap();
         let output = String::from_utf8(output).unwrap();
         // The raw stream contains the cleared live indicator and committed result.
-        assert_eq!(output.matches("• Read").count(), 2);
-        assert!(output.contains("└ 2 lines"));
+        assert_eq!(output.matches("● Read").count(), 2);
+        assert!(output.contains("⎿ 2 lines"));
         let work = surface.work.page(0, 20, 80, false).join("\n");
         assert!(work.contains(target));
-        assert_eq!(work.matches("└ 2 lines").count(), 1);
+        assert_eq!(work.matches("⎿ 2 lines").count(), 1);
         assert!(surface.line.is_empty());
     }
 
@@ -4465,7 +4884,7 @@ mod editor_tests {
             operations: vec![entry.clone()],
             ..Default::default()
         };
-        let line = format!("    └ {}", operation_outcome(&entry));
+        let line = format!("  ⎿ {}", operation_outcome(&entry));
         let mut output = Vec::new();
         render_activity_line(&mut output, &line, &state, None, false).unwrap();
         assert_eq!(String::from_utf8(output).unwrap(), line);
@@ -4651,7 +5070,7 @@ mod editor_tests {
         assert!(newest.contains("8: line 8"));
         let oldest = work.page(99, 3, 36, false).join("\n");
         assert!(oldest.contains("Read src/main.rs"));
-        assert!(oldest.contains("└ 8 lines"));
+        assert!(oldest.contains("⎿ 8 lines"));
         assert!(!oldest.contains("8: line 8"));
     }
 
@@ -4982,5 +5401,146 @@ mod recording_row_update_tests {
             (surface.panel_cursor_row, surface.panel_cursor_column),
             cursor
         );
+    }
+
+    #[test]
+    fn streaming_prose_never_splits_mid_word_and_caps_wide_columns_at_92() {
+        for (cols, rows) in [(40, 16), (80, 24), (120, 40)] {
+            let mut surface = Surface::new(cols, rows, false);
+            let mut out = Vec::new();
+            surface.begin_assistant_turn(&mut out).unwrap();
+            let text = "Cortex models evaluate independent subagents while streaming prose without splitting words mid-word across terminal boundaries.\n";
+            for chunk in text.as_bytes().chunks(3) {
+                surface
+                    .assistant_text(&mut out, std::str::from_utf8(chunk).unwrap())
+                    .unwrap();
+            }
+            surface.flush_responses(&mut out).unwrap();
+            let rendered = String::from_utf8(out).unwrap();
+            for word in ["models", "independent", "subagents", "while", "boundaries"] {
+                assert!(rendered.contains(word), "{cols}x{rows} split {word}: {rendered:?}");
+            }
+            if cols == 120 {
+                for line in rendered.lines() {
+                    let trimmed = line.trim_end_matches('\r');
+                    assert!(
+                        trimmed.width() <= 96,
+                        "wide prose exceeded 96 cols ({}): {trimmed:?}",
+                        trimmed.width()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unified_diff_renders_line_numbers_and_no_color_is_clean() {
+        let mut surface = Surface::new(80, 24, false);
+        let entry = crate::domain::services::chat::OperationTranscriptEntry {
+            kind: "File change".into(),
+            target: "src/main.rs".into(),
+            status: "Applied".into(),
+            elapsed_ms: 42,
+            output: "File change applied.\nUpdated src/main.rs +1 -1\n@@ -10,3 +10,3 @@\n  let a = 1;\n- let b = 2;\n+ let b = 3;\n  let c = 4;\n".into(),
+        };
+        let mut out = Vec::new();
+        surface.operation_result(&mut out, &entry).unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(!rendered.contains('\u{1b}'));
+        assert!(rendered.contains("● Updated src/main.rs"));
+        assert!(rendered.contains("⎿ Applied · +1 -1"));
+        assert!(!rendered.contains("File change applied."));
+        assert_eq!(rendered.matches("Updated src/main.rs").count(), 1);
+        assert!(rendered.contains("  11 - let b = 2;"));
+        assert!(rendered.contains("  11 + let b = 3;"));
+    }
+
+    #[test]
+    fn render_stamp_suppresses_noop_ticks_and_patches_spinner_single_line() {
+        let mut surface = Surface::new(80, 24, false);
+        let state = ChatState {
+            stage: "think".into(),
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        surface
+            .paint(&mut out, &state, false, Some(Duration::from_millis(125)), None, None)
+            .unwrap();
+        let after_first = out.len();
+        surface
+            .paint(&mut out, &state, false, Some(Duration::from_millis(125)), None, None)
+            .unwrap();
+        assert_eq!(out.len(), after_first);
+        surface
+            .paint(&mut out, &state, false, Some(Duration::from_millis(250)), None, None)
+            .unwrap();
+        let patch = String::from_utf8_lossy(&out[after_first..]);
+        assert!(patch.contains("Reasoning"));
+        assert!(!patch.contains("\x1b[J"));
+    }
+
+    #[test]
+    fn compact_footer_omits_remote_off_and_none_context() {
+        let mut surface = Surface::new(80, 24, false);
+        surface.set_runtime_metadata("cortex-m0", "high", None);
+        let (left, status, _) = surface.footer();
+        assert!(left.contains("cortex-m0 · high"));
+        assert!(!left.contains("Context"));
+        assert!(status.is_empty());
+        assert!(!status.contains("Remote off"));
+
+        surface.set_runtime_metadata("cortex-m0", "high", Some((18, 100)));
+        surface.set_link(Some(true));
+        let (left, status, _) = surface.footer();
+        assert!(left.starts_with("  cortex-m0 · high"));
+        assert!(left.contains("Context 18%"));
+        assert_eq!(status, "● Phone connected");
+    }
+
+    #[test]
+    fn inline_code_never_splits_mid_word_across_boundaries() {
+        let mut surface = Surface::new(80, 24, false);
+        let mut out = Vec::new();
+        surface.begin_assistant_turn(&mut out).unwrap();
+        surface
+            .assistant_text(
+                &mut out,
+                "sample.rs updated: the single line `let prefix = \"Hello\";` is now `let prefix = \"Hi\";` (1 line changed).\n",
+            )
+            .unwrap();
+        surface.flush_responses(&mut out).unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(!rendered.contains("pref\r\n"), "inline code split mid-word: {rendered:?}");
+        assert!(rendered.contains("prefix"));
+    }
+
+    #[test]
+    fn wide_terminal_caps_composer_rules_and_footer_at_96_cells() {
+        let mut surface = Surface::new(120, 40, false);
+        let state = ChatState::default();
+        let editor = Editor::default();
+        surface.set_runtime_metadata("cortex-m0", "high", Some((7, 100)));
+        let mut out = Vec::new();
+        surface
+            .paint(&mut out, &state, false, None, Some(&editor), None)
+            .unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        let rule_row = rendered
+            .lines()
+            .find(|line| line.contains("────"))
+            .expect("rule row present");
+        let dashes = rule_row.chars().filter(|c| *c == '─').count();
+        assert_eq!(dashes, 96);
+        assert!(rendered.contains("  cortex-m0 · high · Context 7%"));
+        let mut stats_out = Vec::new();
+        surface
+            .stats(
+                &mut stats_out,
+                &[StatsDisplayLine::Text("Total time: 39s".into())],
+            )
+            .unwrap();
+        let stats_text = String::from_utf8(stats_out).unwrap();
+        assert!(stats_text.contains("  Statistics"));
+        assert!(stats_text.contains("  Total time: 39s"));
     }
 }
