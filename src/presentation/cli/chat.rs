@@ -5266,18 +5266,9 @@ fn show_permission_notice(
 ) -> io::Result<()> {
     if let Some(request) = request {
         let (verb, target) = match request.name {
-            ToolName::ViewFile => (
-                "Read",
-                request.arguments["path"].as_str().unwrap_or("").to_owned(),
-            ),
-            ToolName::GrepSearch => (
-                "Search",
-                format!(
-                    "{} for {:?}",
-                    request.arguments["paths"],
-                    request.arguments["query"].as_str().unwrap_or("")
-                ),
-            ),
+            ToolName::ViewFile | ToolName::GrepSearch | ToolName::RequestDecision => {
+                return Ok(());
+            }
             ToolName::RunCommand => (
                 "Run",
                 format!(
@@ -5294,8 +5285,6 @@ fn show_permission_notice(
                 "Delegate",
                 request.arguments["role"].as_str().unwrap_or("").to_owned(),
             ),
-            // The decision card shows the question.
-            ToolName::RequestDecision => return Ok(()),
         };
         surface.operation_start(out, verb, &target)?;
 
@@ -6370,6 +6359,58 @@ fn parse_active_steer_input(raw: &str) -> Result<Option<(String, &'static str)>,
     Ok(Some((trimmed.to_owned(), "inject_next_step")))
 }
 
+fn is_redundant_tool_commentary(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.starts_with("Observed ") && trimmed.contains(" result on ") {
+        return true;
+    }
+    [
+        "Running view_file on ",
+        "Running grep_search on ",
+        "Running replace_file_content on ",
+        "Running run_command on ",
+        "Running invoke_subagent on ",
+    ]
+    .iter()
+    .any(|prefix| trimmed.starts_with(prefix))
+}
+
+fn send_steer_and_resume_if_paused(
+    api: &dyn ChatApi,
+    chat: &str,
+    output: &str,
+    steer_text: &str,
+    steer_mode: &str,
+    controls: &mut TurnControl,
+    surface: &mut Surface,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    match api.steer_output(chat, output, steer_text, steer_mode) {
+        Ok(()) => {
+            surface.clear_steers();
+            if controls.paused {
+                match api.patch_execution(chat, output, false) {
+                    Ok(()) => {
+                        controls.paused = false;
+                        surface.set_execution_paused(false);
+                        surface.commentary(out, "Resumed with steering.")?;
+                    }
+                    Err(err) => {
+                        surface.error(
+                            out,
+                            &format!("Steer queued, but could not resume turn: {err}"),
+                        )?;
+                    }
+                }
+            }
+        }
+        Err(error) => {
+            surface.error(out, &format!("Could not send steer note: {error}"))?;
+        }
+    }
+    Ok(())
+}
+
 fn dispatch_pending_steers(
     api: &dyn ChatApi,
     state: &ChatState,
@@ -6382,18 +6423,7 @@ fn dispatch_pending_steers(
         return Ok(());
     };
     while let Some((text, mode)) = pending.pop_front() {
-        match api.steer_output(chat, output, &text, mode) {
-            Ok(()) => {
-                if controls.paused {
-                    controls.paused = false;
-                    surface.set_execution_paused(false);
-                }
-                surface.clear_steers();
-            }
-            Err(error) => {
-                surface.error(out, &format!("Could not send steer note: {error}"))?;
-            }
-        }
+        send_steer_and_resume_if_paused(api, chat, output, &text, mode, controls, surface, out)?;
     }
     Ok(())
 }
@@ -7566,8 +7596,12 @@ fn interactive<G: ChatApi + 'static>(
                                 if event.name == "commentary"
                                     && let Some(commentary) = state.commentary.last().cloned()
                                 {
-                                    assistant_started = false;
-                                    surface.commentary(out, &commentary)?;
+                                    if is_redundant_tool_commentary(&commentary) {
+                                        surface.work(&format!("● {commentary}"));
+                                    } else {
+                                        assistant_started = false;
+                                        surface.commentary(out, &commentary)?;
+                                    }
                                 }
                                 if !pending_steers.is_empty() {
                                     dispatch_pending_steers(
@@ -8512,25 +8546,16 @@ fn interactive<G: ChatApi + 'static>(
                                     if let (Some(chat), Some(output)) =
                                         (state.chat_id.as_deref(), state.output_id.as_deref())
                                     {
-                                        match api.steer_output(
+                                        send_steer_and_resume_if_paused(
+                                            api.as_ref(),
                                             chat,
                                             output,
                                             &expanded_steer,
                                             steer_mode,
-                                        ) {
-                                            Ok(()) => {
-                                                if controls.paused {
-                                                    controls.paused = false;
-                                                    surface.set_execution_paused(false);
-                                                }
-                                            }
-                                            Err(err) => {
-                                                surface.error(
-                                                    out,
-                                                    &format!("Could not send steer note: {err}"),
-                                                )?;
-                                            }
-                                        }
+                                            &mut controls,
+                                            &mut surface,
+                                            out,
+                                        )?;
                                     } else {
                                         surface.push_steer(expanded_steer.clone());
                                         pending_steers.push_back((expanded_steer, steer_mode));
@@ -15259,11 +15284,20 @@ mod remote_off_disconnect_tests {
         assert!(!controls.paused);
         assert!(pending.is_empty());
         let recorded = api.calls.lock().unwrap().clone();
-        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded.len(), 4);
         assert_eq!(recorded[0].0, "pause");
         assert_eq!(recorded[0].3, "true");
         assert_eq!(recorded[1].2, "20000000-0000-4000-8000-000000000002:inject_next_step");
-        assert_eq!(recorded[2].2, "20000000-0000-4000-8000-000000000002:replan_abort_pending");
+        assert_eq!(recorded[2].0, "pause");
+        assert_eq!(recorded[2].3, "false");
+        assert_eq!(recorded[3].2, "20000000-0000-4000-8000-000000000002:replan_abort_pending");
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("  ● Resumed with steering."));
+
+        assert!(is_redundant_tool_commentary("Running view_file on src/main.rs."));
+        assert!(is_redundant_tool_commentary("Observed view_file result on src/main.rs (42 bytes)."));
+        assert!(!is_redundant_tool_commentary("Execution steering queued for next step."));
+        assert!(!is_redundant_tool_commentary("Checking tests after refactor."));
     }
 
     #[test]
