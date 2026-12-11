@@ -50,15 +50,7 @@ fn latest(timeout: Duration) -> io::Result<String> {
 }
 
 pub(super) fn cortex_config_root() -> Option<PathBuf> {
-    env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| {
-            env::var_os("HOME")
-                .map(|h| PathBuf::from(h).join(".config"))
-                .filter(|p| p.is_absolute())
-        })
-        .map(|p| p.join("cortex"))
+    crate::core::settings::cortex_config_root()
 }
 
 fn config_dir() -> Option<PathBuf> {

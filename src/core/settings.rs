@@ -11,3 +11,15 @@ pub const CORTEX_API_PATH: &str = "/apps/cortex/v1";
 // Enable only after the owner notes API is released and the gateway forwards it.
 pub const ANNOTATIONS_SOURCE_ENABLED: bool = true;
 pub const LOGIN_URL: &str = "https://auth.asodya.com/login";
+
+pub fn cortex_config_root() -> Option<std::path::PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|home| std::path::PathBuf::from(home).join(".config"))
+                .filter(|path| path.is_absolute())
+        })
+        .map(|path| path.join("cortex"))
+}

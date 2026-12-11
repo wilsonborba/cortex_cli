@@ -63,15 +63,32 @@ if [[ -z "$hashes" || "$hashes" == *$'\n'* ]]; then
   exit 1
 fi
 
-codesign --force --sign "$hashes" --keychain "$keychain" \
-  --identifier "$IDENTIFIER" --timestamp=none "$binary"
+is_developer_id=0
+cert_info="$(security find-certificate -p -Z "$keychain" | openssl x509 -noout -issuer -subject 2>/dev/null || true)"
+if [[ "$cert_info" == *"Apple Worldwide Developer Relations"* || "$cert_info" == *"Developer ID Application"* ]]; then
+  is_developer_id=1
+fi
+
+if [[ "$is_developer_id" -eq 1 ]]; then
+  codesign --force --sign "$hashes" --keychain "$keychain" \
+    --identifier "$IDENTIFIER" --options runtime --timestamp "$binary"
+else
+  codesign --force --sign "$hashes" --keychain "$keychain" \
+    --identifier "$IDENTIFIER" --timestamp=none "$binary"
+fi
 codesign --verify --strict "$binary"
 
-# The requirement must name the identifier and the certificate, never the
-# hash of this one binary.
+# The requirement must name the identifier and a trusted anchor or certificate,
+# never the hash of this one binary.
 requirement="$(codesign --display --requirements - "$binary" 2>&1 | tr '[:upper:]' '[:lower:]')"
 hash_lower="$(printf '%s' "$hashes" | tr '[:upper:]' '[:lower:]')"
-if [[ "$requirement" == *cdhash* || "$requirement" != *"identifier \"$IDENTIFIER\""* || "$requirement" != *"$hash_lower"* ]]; then
+if [[ "$is_developer_id" -eq 1 ]]; then
+  if [[ "$requirement" == *cdhash* || "$requirement" != *"identifier \"$IDENTIFIER\""* || "$requirement" != *"anchor apple generic"* ]]; then
+    echo "The Developer ID signed binary does not have a stable anchored requirement:" >&2
+    printf '%s\n' "$requirement" >&2
+    exit 1
+  fi
+elif [[ "$requirement" == *cdhash* || "$requirement" != *"identifier \"$IDENTIFIER\""* || "$requirement" != *"$hash_lower"* ]]; then
   echo "The signed binary does not have a stable designated requirement:" >&2
   printf '%s\n' "$requirement" >&2
   exit 1

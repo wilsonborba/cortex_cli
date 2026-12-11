@@ -1,6 +1,6 @@
 [package]
 name = "cortex-cli"
-version = "0.9.20"
+version = "0.10.0"
 edition = "2024"
 rust-version = "1.91.1"
 description = "Cortex command-line client for macOS and Linux"
