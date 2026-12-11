@@ -199,6 +199,13 @@ impl StreamEvent {
     }
 }
 
+/// Permanent Hippocampus resources use canonical hex32 identities; temporary
+/// Cortex uploads use hyphenated UUIDs. Chat/output/session identities keep
+/// their separate, stricter UUID validation.
+pub fn valid_file_id(value: &str) -> bool {
+    valid_id(value) || (value.len()==32 && value.bytes().all(|byte|byte.is_ascii_hexdigit()))
+}
+
 pub fn valid_id(value: &str) -> bool {
     value.len() == 36
         && value.bytes().enumerate().all(|(index, byte)| {
