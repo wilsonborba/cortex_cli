@@ -900,6 +900,7 @@ struct TurnControl {
     active: bool,
     stop_requested: bool,
     cancel_pending: bool,
+    paused: bool,
 }
 
 struct ActionWorker {
@@ -3852,6 +3853,7 @@ fn execute_slash(
                 return Ok(SlashAction::Quit);
             }
             SlashCommand::Tasks(_) => ("Background task controls are available in the local interactive terminal.".into(), "unsupported"),
+            SlashCommand::Steer { .. } => ("Steer instructions apply while a turn is active.".into(), "failed"),
             SlashCommand::Resume(_) => unreachable!("resume handled before command dispatch"),
         };
     if !remote_request {
@@ -5547,6 +5549,7 @@ fn record_cli_operation_with_target(
             status: status.clone(),
             elapsed_ms,
             output: output.clone(),
+            ..Default::default()
         });
     let preview = output
         .lines()
@@ -6280,6 +6283,20 @@ pub fn execute(mut options: ChatOptions, out: &mut impl Write) -> io::Result<()>
         })
         .map_err(failure)?;
         files.extend(attachments.into_iter().map(|f| f.file_id));
+        if options.format == super::commands::OutputFormat::Json {
+            let action_api = api.clone();
+            return run_headless_print_json(
+                api,
+                Some(action_api),
+                chat,
+                &prompt,
+                &files,
+                options.execution_mode,
+                options.web,
+                telemetry,
+                out,
+            );
+        }
         let mut state = ChatState {
             chat_id: chat.clone(),
             ..Default::default()
@@ -6323,6 +6340,303 @@ pub fn execute(mut options: ChatOptions, out: &mut impl Write) -> io::Result<()>
         },
         context,
     )
+}
+
+fn parse_active_steer_input(raw: &str) -> Result<Option<(String, &'static str)>, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.starts_with('/') {
+        return match slash::parse(trimmed) {
+            Ok(Some(SlashCommand::Steer { replan, text })) => {
+                let text = text.trim();
+                if text.is_empty() {
+                    Err("Use /steer <message> or /steer --replan <message>.")
+                } else {
+                    Ok(Some((
+                        text.to_owned(),
+                        if replan {
+                            "replan_abort_pending"
+                        } else {
+                            "inject_next_step"
+                        },
+                    )))
+                }
+            }
+            _ => Err("Finish the active turn before running other slash commands, or use /steer <note>."),
+        };
+    }
+    Ok(Some((trimmed.to_owned(), "inject_next_step")))
+}
+
+fn dispatch_pending_steers(
+    api: &dyn ChatApi,
+    state: &ChatState,
+    controls: &mut TurnControl,
+    pending: &mut std::collections::VecDeque<(String, &'static str)>,
+    surface: &mut Surface,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let (Some(chat), Some(output)) = (state.chat_id.as_deref(), state.output_id.as_deref()) else {
+        return Ok(());
+    };
+    while let Some((text, mode)) = pending.pop_front() {
+        match api.steer_output(chat, output, &text, mode) {
+            Ok(()) => {
+                if controls.paused {
+                    controls.paused = false;
+                    surface.set_execution_paused(false);
+                }
+                surface.clear_steers();
+            }
+            Err(error) => {
+                surface.error(out, &format!("Could not send steer note: {error}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_headless_print_json<G: ChatApi + 'static>(
+    api: Arc<G>,
+    action_api: Option<Arc<CortexClient>>,
+    chat: Option<String>,
+    prompt: &str,
+    files: &[String],
+    mode: ExecutionMode,
+    web: bool,
+    telemetry: Option<Arc<Telemetry>>,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    if mode != ExecutionMode::Full {
+        return Err(failure(
+            "--format json requires --dangerously-skip-permissions.",
+        ));
+    }
+    let started = Instant::now();
+    let prepared_context = match prepare_workspace_context_for_turn(api.as_ref()) {
+        Ok(ctx) => Some(ctx),
+        Err(error) => {
+            let payload = json!({
+                "session_id": chat,
+                "output_id": Value::Null,
+                "model_id": api.preferred_model(),
+                "answer": "",
+                "tool_calls": [],
+                "errors": [clean(&error.to_string())],
+                "input_tokens": Value::Null,
+                "output_tokens": Value::Null,
+                "total_ms": started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+                "exit_status": "error",
+            });
+            serde_json::to_writer(&mut *out, &payload).map_err(|_| failure(ChatFailure::Connection))?;
+            writeln!(out)?;
+            return Err(failure(error));
+        }
+    };
+    let mut agent_options = AgentOptions {
+        decisions: false,
+        needs_web: web,
+        permissions_mode: Some(mode.env_mode()),
+        ..AgentOptions::default()
+    };
+    if let Some(selected) = api.preferred_model() {
+        agent_options.model_id = Some(selected);
+    }
+    let mut state = ChatState {
+        chat_id: chat.clone(),
+        human_messages: vec![prompt.to_owned()],
+        command_assessor: Some(Arc::new(crate::dal::local::command_safety::Supervisor::default())),
+        command_safety_first_party: super::safety::first_party_allowed(),
+        workspace_root: prepared_context.as_ref().map(|c| c.root.clone()),
+        workspace_instructions: prepared_context
+            .as_ref()
+            .map(|c| c.instructions.clone())
+            .unwrap_or_default(),
+        workspace_context_file_id: prepared_context.as_ref().and_then(|c| c.file_id.clone()),
+        workspace_context_required: true,
+        workspace_context_known: true,
+        ..Default::default()
+    };
+    let mut local_actions = LocalActionSession::new(action_api);
+    let mut action_worker = ActionWorker::default();
+    let mut text = TerminalText::default();
+    let mut answer = String::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut exit_status = "complete";
+
+    let receiver = begin_agent_turn(
+        api.clone(),
+        chat,
+        AgentInput {
+            text: prompt.to_owned(),
+            file_ids: files.to_vec(),
+            workspace_context_file_id: prepared_context.and_then(|c| c.file_id),
+            options: agent_options.clone(),
+        },
+        None,
+        None,
+        telemetry,
+    );
+    let mut pump = ParentEventPump::default();
+    let mut failure_out: Option<ChatFailure> = None;
+
+    loop {
+        sync_approval_progress(api.as_ref(), &state, None, &mut action_worker);
+        let turn_id = state.output_id.clone();
+        poll_action_worker(
+            api.as_ref(),
+            &mut state,
+            &mut action_worker,
+            turn_id.as_deref(),
+            None,
+        );
+        if let Some(gate) = state
+            .pending_action
+            .as_ref()
+            .and_then(|action| action.assessment.as_ref())
+            && let Some(result) = gate.take_notice()
+            && let Some(action) = state.pending_action.as_mut()
+        {
+            action.decision = crate::domain::services::command_safety_policy::tighten(
+                action.decision,
+                result.assessment.as_ref(),
+            );
+        }
+        let session = local_actions.session_id.clone();
+        if let Err(err) = auto_run_pending_action(api.as_ref(), &mut state, session.as_deref(), &mut action_worker) {
+            errors.push(clean(&err.to_string()));
+            exit_status = "error";
+            failure_out = Some(err);
+            break;
+        }
+        if awaiting_action_approval(&state) && action_worker.thread.is_none() && action_worker.result.is_none() {
+            if let Some(session_id) = local_actions.session_id.clone() {
+                let _ = answer_pending_action(
+                    api.as_ref(),
+                    &mut state,
+                    &session_id,
+                    false,
+                    Some("Headless JSON runner cannot prompt interactively for confirmation."),
+                    &mut action_worker,
+                );
+            }
+            errors.push("Headless JSON runner cannot prompt interactively for confirmation.".to_owned());
+            exit_status = "error";
+        }
+
+        match pump.poll(&receiver, false) {
+            ParentEventPoll::Event(Ok(event)) => {
+                if let Err(err) = state.apply(&event) {
+                    errors.push(clean(&err.to_string()));
+                    exit_status = "error";
+                    failure_out = Some(err);
+                    break;
+                }
+                if event.name == "token" {
+                    answer.push_str(&text.push(event.data["text"].as_str().unwrap_or("")));
+                }
+                if state.tool_request.is_some() && state.replay_through.is_none() {
+                    let req = state.tool_request.clone();
+                    let session_id = match action_session_for(None, &mut local_actions, req.as_ref(), mode) {
+                        Ok(id) => id,
+                        Err(err) => {
+                            errors.push(clean(&err.to_string()));
+                            exit_status = "error";
+                            failure_out = Some(err);
+                            break;
+                        }
+                    };
+                    if let Err(err) = submit_tool_call(
+                        api.as_ref(),
+                        &mut state,
+                        session_id.as_deref(),
+                        false,
+                        mode,
+                        true,
+                    ) {
+                        errors.push(clean(&err.to_string()));
+                        exit_status = "error";
+                        failure_out = Some(err);
+                        break;
+                    }
+                    if let Err(err) = auto_run_pending_action(
+                        api.as_ref(),
+                        &mut state,
+                        session_id.as_deref(),
+                        &mut action_worker,
+                    ) {
+                        errors.push(clean(&err.to_string()));
+                        exit_status = "error";
+                        failure_out = Some(err);
+                        break;
+                    }
+                }
+                if state.complete {
+                    break;
+                }
+            }
+            ParentEventPoll::Event(Err(err)) => {
+                errors.push(clean(&err.to_string()));
+                exit_status = "error";
+                failure_out = Some(err);
+                break;
+            }
+            ParentEventPoll::Disconnected => {
+                if !state.complete {
+                    errors.push(clean(&ChatFailure::IncompleteStream.to_string()));
+                    exit_status = "error";
+                    failure_out = Some(ChatFailure::IncompleteStream);
+                }
+                break;
+            }
+            ParentEventPoll::Empty | ParentEventPoll::WaitingForChild => {
+                thread::sleep(Duration::from_millis(15));
+            }
+            ParentEventPoll::Failed => {
+                if !state.complete {
+                    errors.push(clean(&ChatFailure::IncompleteStream.to_string()));
+                    exit_status = "error";
+                    failure_out.get_or_insert(ChatFailure::IncompleteStream);
+                }
+                break;
+            }
+        }
+    }
+    action_worker.cancel();
+
+    let tool_calls: Vec<Value> = state
+        .operations
+        .iter()
+        .map(|entry| {
+            json!({
+                "kind": clean(&entry.kind),
+                "target": clean(&entry.target),
+                "status": clean(&entry.status),
+                "elapsed_ms": entry.elapsed_ms,
+            })
+        })
+        .collect();
+    let payload = json!({
+        "session_id": state.chat_id,
+        "output_id": state.output_id,
+        "model_id": state.model_id.or(agent_options.model_id).map(|m| clean(&m)),
+        "answer": clean(&answer),
+        "tool_calls": tool_calls,
+        "errors": errors,
+        "input_tokens": state.input_tokens,
+        "output_tokens": state.output_tokens,
+        "total_ms": started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+        "exit_status": exit_status,
+    });
+    serde_json::to_writer(&mut *out, &payload).map_err(|_| failure(ChatFailure::Connection))?;
+    writeln!(out)?;
+    if let Some(err) = failure_out {
+        return Err(failure(err));
+    }
+    Ok(())
 }
 
 fn selected_context_files_for_submission(
@@ -6611,6 +6925,8 @@ fn interactive<G: ChatApi + 'static>(
     let mut assistant_started = false;
     let mut child_answer_started = false;
     let mut controls = TurnControl::default();
+    let mut pending_steers: std::collections::VecDeque<(String, &'static str)> =
+        std::collections::VecDeque::new();
     let mut remote_commands = RemoteCommandQueue::default();
     let mut action_worker = ActionWorker::default();
     let mut remote_online = true;
@@ -6856,7 +7172,9 @@ fn interactive<G: ChatApi + 'static>(
                 active_turn_id.as_deref(),
                 remote.as_ref().map(|remote| &remote.publisher),
             );
-            if child_result_recorded && let Some(entry) = child_state.operations.last() {
+            if child_result_recorded && let Some(entry) = child_state.operations.last_mut() {
+                entry.depth = 1;
+                entry.parent_call_id = state.child_call_id.clone();
                 surface.operation_result(out, entry)?;
             }
         }
@@ -6980,7 +7298,9 @@ fn interactive<G: ChatApi + 'static>(
                             );
                             match result {
                                 Ok(Some(_)) => {
-                                    if let Some(entry) = child_state.operations.last() {
+                                    if let Some(entry) = child_state.operations.last_mut() {
+                                        entry.depth = 1;
+                                        entry.parent_call_id = state.child_call_id.clone();
                                         surface.operation_result(out, entry)?;
                                     }
                                 }
@@ -7243,6 +7563,22 @@ fn interactive<G: ChatApi + 'static>(
                                         }
                                     }
                                 }
+                                if event.name == "commentary"
+                                    && let Some(commentary) = state.commentary.last().cloned()
+                                {
+                                    assistant_started = false;
+                                    surface.commentary(out, &commentary)?;
+                                }
+                                if !pending_steers.is_empty() {
+                                    dispatch_pending_steers(
+                                        api.as_ref(),
+                                        &state,
+                                        &mut controls,
+                                        &mut pending_steers,
+                                        &mut surface,
+                                        out,
+                                    )?;
+                                }
                                 if event.name == "token" {
                                     if !assistant_started {
                                         surface.begin_assistant_turn(out)?;
@@ -7481,6 +7817,10 @@ fn interactive<G: ChatApi + 'static>(
                 parent_done_pending = false;
                 parent_pump = ParentEventPump::default();
                 controls.stop_requested = false;
+                controls.paused = false;
+                surface.set_execution_paused(false);
+                surface.clear_steers();
+                pending_steers.clear();
                 dirty = true;
             }
         }
@@ -7726,12 +8066,17 @@ fn interactive<G: ChatApi + 'static>(
                 state.context_usage,
             );
             let background_status = background_tasks.indicator();
+            let awaiting_modal = receiver.is_some()
+                && (state.pending_decision.is_some()
+                    || state.pending_delegation.is_some()
+                    || state.pending_action.is_some()
+                    || child_state.as_ref().is_some_and(|child| child.pending_action.is_some()));
             surface.paint_with_commands(
                 out,
                 &state,
                 expanded,
                 started.map(|t| t.elapsed()),
-                if receiver.is_none() {
+                if !awaiting_modal && !controls.stop_requested {
                     Some(&editor)
                 } else {
                     None
@@ -7769,7 +8114,15 @@ fn interactive<G: ChatApi + 'static>(
                 surface.sync_size(out, width, new_height)?;
                 height = new_height;
             }
-            Event::Paste(text) if receiver.is_none() => {
+            Event::Paste(text)
+                if !(receiver.is_some()
+                    && (state.pending_decision.is_some()
+                        || state.pending_delegation.is_some()
+                        || state.pending_action.is_some()
+                        || child_state
+                            .as_ref()
+                            .is_some_and(|child| child.pending_action.is_some()))) =>
+            {
                 surface.close_stats();
                 let inserted = paste_store.add(&text);
                 if inserted != text {
@@ -8082,6 +8435,130 @@ fn interactive<G: ChatApi + 'static>(
                     continue;
                 }
                 if receiver.is_some() {
+                    if (control && matches!(key.code, KeyCode::Char('p' | 'P')))
+                        || (key.code == KeyCode::Esc && editor.text.is_empty())
+                    {
+                        if controls.paused && key.code == KeyCode::Esc {
+                            if let (Some(chat), Some(output)) =
+                                (state.chat_id.as_deref(), state.output_id.as_deref())
+                            {
+                                action_worker.cancel();
+                                api.cancel(chat, output).map_err(failure)?;
+                                controls.stop_requested = true;
+                                controls.paused = false;
+                                surface.set_execution_paused(false);
+                                surface.text(out, "\nCancellation requested.\n")?;
+                            }
+                        } else if !controls.paused {
+                            if let (Some(chat), Some(output)) =
+                                (state.chat_id.as_deref(), state.output_id.as_deref())
+                            {
+                                match api.patch_execution(chat, output, true) {
+                                    Ok(()) => {
+                                        controls.paused = true;
+                                        surface.set_execution_paused(true);
+                                    }
+                                    Err(err) => {
+                                        surface.error(out, &format!("Could not pause turn: {err}"))?;
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if controls.paused
+                        && editor.text.is_empty()
+                        && !control
+                        && !key.modifiers.contains(KeyModifiers::ALT)
+                        && matches!(key.code, KeyCode::Char('r' | 'R'))
+                    {
+                        if let (Some(chat), Some(output)) =
+                            (state.chat_id.as_deref(), state.output_id.as_deref())
+                        {
+                            match api.patch_execution(chat, output, false) {
+                                Ok(()) => {
+                                    controls.paused = false;
+                                    surface.set_execution_paused(false);
+                                }
+                                Err(err) => {
+                                    surface.error(out, &format!("Could not resume turn: {err}"))?;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    match key.code {
+                        KeyCode::Char('j' | 'J') if control => editor.insert("\n"),
+                        KeyCode::Enter
+                            if key.modifiers.contains(KeyModifiers::ALT)
+                                || (reports_key_releases
+                                    && key.modifiers.contains(KeyModifiers::SHIFT)) =>
+                        {
+                            editor.insert("\n");
+                        }
+                        KeyCode::Enter => {
+                            let raw = editor.text.clone();
+                            match parse_active_steer_input(&raw) {
+                                Ok(None) => {}
+                                Err(msg) => surface.error(out, msg)?,
+                                Ok(Some((steer_text, steer_mode))) => {
+                                    editor.take();
+                                    let (_display, expanded_steer) = paste_store.expand(&steer_text);
+                                    surface.begin_user_turn(out)?;
+                                    surface.user_prompt_text(
+                                        out,
+                                        &format!("[Steer] {expanded_steer}"),
+                                    )?;
+                                    if let (Some(chat), Some(output)) =
+                                        (state.chat_id.as_deref(), state.output_id.as_deref())
+                                    {
+                                        match api.steer_output(
+                                            chat,
+                                            output,
+                                            &expanded_steer,
+                                            steer_mode,
+                                        ) {
+                                            Ok(()) => {
+                                                if controls.paused {
+                                                    controls.paused = false;
+                                                    surface.set_execution_paused(false);
+                                                }
+                                            }
+                                            Err(err) => {
+                                                surface.error(
+                                                    out,
+                                                    &format!("Could not send steer note: {err}"),
+                                                )?;
+                                            }
+                                        }
+                                    } else {
+                                        surface.push_steer(expanded_steer.clone());
+                                        pending_steers.push_back((expanded_steer, steer_mode));
+                                    }
+                                }
+                            }
+                        }
+                        KeyCode::Char(c)
+                            if !control && !key.modifiers.contains(KeyModifiers::ALT) =>
+                        {
+                            editor.insert(&c.to_string());
+                        }
+                        KeyCode::Backspace => editor.backspace(),
+                        KeyCode::Delete => editor.delete(),
+                        KeyCode::Left => editor.left(),
+                        KeyCode::Right => editor.right(),
+                        KeyCode::Up => {
+                            let width = crossterm::terminal::size()?.0.saturating_sub(4) as usize;
+                            editor.up(width);
+                        }
+                        KeyCode::Down => {
+                            let width = crossterm::terminal::size()?.0.saturating_sub(4) as usize;
+                            editor.down(width);
+                        }
+                        KeyCode::Home => editor.home(),
+                        KeyCode::End => editor.end(),
+                        _ => {}
+                    }
                     continue;
                 }
                 match key.code {
@@ -13626,6 +14103,7 @@ mod tests {
                     status: "Denied".into(),
                     elapsed_ms: 0,
                     output: "Not executed: command was rejected.".into(),
+                    ..Default::default()
                 }],
                 ..Default::default()
             };
@@ -14687,5 +15165,210 @@ mod remote_off_disconnect_tests {
         state.query = "schema".into();
         let filtered = state.filtered_indices();
         assert_eq!(filtered, vec![1]);
+    }
+
+    #[test]
+    fn steer_and_pause_requests_patch_output() {
+        use crate::domain::models::chat::{ChatPage, ChatSummary};
+
+        struct SteerApi {
+            calls: Mutex<Vec<(String, String, String, String)>>,
+        }
+        impl ChatApi for SteerApi {
+            fn send(&self, _: Option<&str>, _: &str) -> Result<Box<dyn Read + Send>, ChatFailure> {
+                Err(ChatFailure::InvalidInput)
+            }
+            fn chats(&self) -> Result<Vec<ChatSummary>, ChatFailure> {
+                Ok(Vec::new())
+            }
+            fn history(&self, _: &str) -> Result<ChatPage, ChatFailure> {
+                Err(ChatFailure::InvalidInput)
+            }
+            fn reconnect(&self, _: &str, _: &str, _: u64) -> Result<Box<dyn Read + Send>, ChatFailure> {
+                Err(ChatFailure::InvalidInput)
+            }
+            fn cancel(&self, _: &str, _: &str) -> Result<(), ChatFailure> {
+                Ok(())
+            }
+            fn patch_execution(&self, chat: &str, output: &str, paused: bool) -> Result<(), ChatFailure> {
+                self.calls.lock().unwrap().push((
+                    "pause".into(),
+                    chat.into(),
+                    output.into(),
+                    paused.to_string(),
+                ));
+                Ok(())
+            }
+            fn steer_output(
+                &self,
+                chat: &str,
+                output: &str,
+                text: &str,
+                mode: &str,
+            ) -> Result<(), ChatFailure> {
+                self.calls.lock().unwrap().push((
+                    "steer".into(),
+                    chat.into(),
+                    format!("{output}:{mode}"),
+                    text.into(),
+                ));
+                Ok(())
+            }
+        }
+
+        assert_eq!(
+            parse_active_steer_input("skip tests"),
+            Ok(Some(("skip tests".to_owned(), "inject_next_step")))
+        );
+        assert_eq!(
+            parse_active_steer_input("/steer focus on src"),
+            Ok(Some(("focus on src".to_owned(), "inject_next_step")))
+        );
+        assert_eq!(
+            parse_active_steer_input("/steer --replan switch to sql"),
+            Ok(Some(("switch to sql".to_owned(), "replan_abort_pending")))
+        );
+        assert!(parse_active_steer_input("/help").is_err());
+
+        let api = SteerApi {
+            calls: Mutex::new(Vec::new()),
+        };
+        let state = ChatState {
+            chat_id: Some("10000000-0000-4000-8000-000000000001".into()),
+            output_id: Some("20000000-0000-4000-8000-000000000002".into()),
+            ..Default::default()
+        };
+        let mut controls = TurnControl {
+            paused: true,
+            ..Default::default()
+        };
+        let mut pending = std::collections::VecDeque::from([
+            ("focus on src".to_owned(), "inject_next_step"),
+            ("replan db".to_owned(), "replan_abort_pending"),
+        ]);
+        let mut surface = Surface::new(80, 24, false);
+        let mut out = Vec::new();
+        api.patch_execution(
+            state.chat_id.as_deref().unwrap(),
+            state.output_id.as_deref().unwrap(),
+            true,
+        )
+        .unwrap();
+        dispatch_pending_steers(&api, &state, &mut controls, &mut pending, &mut surface, &mut out)
+            .unwrap();
+        assert!(!controls.paused);
+        assert!(pending.is_empty());
+        let recorded = api.calls.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded[0].0, "pause");
+        assert_eq!(recorded[0].3, "true");
+        assert_eq!(recorded[1].2, "20000000-0000-4000-8000-000000000002:inject_next_step");
+        assert_eq!(recorded[2].2, "20000000-0000-4000-8000-000000000002:replan_abort_pending");
+    }
+
+    #[test]
+    fn headless_json_runner_emits_valid_json_with_tool_calls_and_zero_ansi() {
+        use crate::domain::models::chat::{ChatPage, ChatSummary};
+        use std::io::Cursor;
+
+        struct HeadlessApi {
+            tool_results: Mutex<Vec<ToolResult>>,
+        }
+        impl ChatApi for HeadlessApi {
+            fn upload_temporary_text(&self, _: &str, _: &str) -> Result<String, ChatFailure> {
+                Ok("30000000-0000-4000-8000-000000000003".into())
+            }
+            fn send(&self, _: Option<&str>, _: &str) -> Result<Box<dyn Read + Send>, ChatFailure> {
+                Err(ChatFailure::InvalidInput)
+            }
+            fn send_agent_with_options(
+                &self,
+                _: Option<&str>,
+                _: &str,
+                _: &[String],
+                _: Option<&str>,
+                options: &AgentOptions,
+            ) -> Result<Box<dyn Read + Send>, ChatFailure> {
+                assert_eq!(options.permissions_mode.as_deref(), Some("full"));
+                assert!(!options.decisions);
+                let chat = "10000000-0000-4000-8000-000000000001";
+                let output = "20000000-0000-4000-8000-000000000002";
+                let call = "40000000-0000-4000-8000-000000000004";
+                let sse = format!(
+                    "id: 1\nevent: stage\ndata: {{\"message\":\"Accepted\",\"data\":{{\"stage\":\"accept\",\"status\":\"started\",\"session_id\":\"{chat}\",\"output_id\":\"{output}\",\"model_id\":\"cortex-m0\"}}}}\n\nid: 2\nevent: commentary\ndata: {{\"message\":\"Reading Cargo.toml first\",\"data\":{{\"text\":\"Reading Cargo.toml first\"}}}}\n\nid: 3\nevent: tool_call\ndata: {{\"message\":\"Tool\",\"data\":{{\"call_id\":\"{call}\",\"name\":\"view_file\",\"arguments\":{{\"path\":\"Cargo.toml\",\"start_line\":1,\"end_line\":5}}}}}}\n\nid: 4\nevent: token\ndata: {{\"message\":\"tok\",\"data\":{{\"text\":\"\\u001b[31mReady\\u001b[0m\"}}}}\n\nid: 5\nevent: done\ndata: {{\"message\":\"Done\",\"data\":{{\"session_id\":\"{chat}\",\"output_id\":\"{output}\",\"model_id\":\"cortex-m0\",\"tokens\":{{\"input\":42,\"output\":7}},\"total_ms\":15}}}}\n\n"
+                );
+                Ok(Box::new(Cursor::new(sse.into_bytes())))
+            }
+            fn submit_tool_result(
+                &self,
+                _: &str,
+                _: &str,
+                result: &ToolResult,
+            ) -> Result<(), ChatFailure> {
+                self.tool_results.lock().unwrap().push(result.clone());
+                Ok(())
+            }
+            fn chats(&self) -> Result<Vec<ChatSummary>, ChatFailure> {
+                Ok(Vec::new())
+            }
+            fn history(&self, _: &str) -> Result<ChatPage, ChatFailure> {
+                Err(ChatFailure::InvalidInput)
+            }
+            fn reconnect(&self, _: &str, _: &str, _: u64) -> Result<Box<dyn Read + Send>, ChatFailure> {
+                Err(ChatFailure::InvalidInput)
+            }
+            fn cancel(&self, _: &str, _: &str) -> Result<(), ChatFailure> {
+                Ok(())
+            }
+        }
+
+        let api = Arc::new(HeadlessApi {
+            tool_results: Mutex::new(Vec::new()),
+        });
+        let mut out = Vec::new();
+        run_headless_print_json(
+            api.clone(),
+            None,
+            None,
+            "inspect cargo",
+            &[],
+            ExecutionMode::Full,
+            false,
+            None,
+            &mut out,
+        )
+        .unwrap();
+        let raw = String::from_utf8(out).unwrap();
+        assert!(!raw.contains('\x1b'));
+        let parsed: Value = serde_json::from_str(raw.trim()).unwrap();
+        assert_eq!(parsed["session_id"], "10000000-0000-4000-8000-000000000001");
+        assert_eq!(parsed["output_id"], "20000000-0000-4000-8000-000000000002");
+        assert_eq!(parsed["model_id"], "cortex-m0");
+        assert_eq!(parsed["answer"], "Ready");
+        assert_eq!(parsed["tool_calls"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["errors"].as_array().unwrap().len(), 0);
+        assert_eq!(parsed["input_tokens"], 42);
+        assert_eq!(parsed["output_tokens"], 7);
+        assert!(parsed["total_ms"].as_u64().is_some());
+        assert_eq!(parsed["exit_status"], "complete");
+        assert_eq!(api.tool_results.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn commentary_sse_renders_clean_bullet() {
+        let mut state = ChatState::default();
+        let event = StreamEvent {
+            id: Some(1),
+            name: "commentary".into(),
+            message: "Checking unit tests next".into(),
+            data: json!({"text": "Checking unit tests next"}),
+        };
+        assert!(state.apply(&event).unwrap());
+        assert_eq!(state.commentary, vec!["Checking unit tests next".to_owned()]);
+        let mut surface = Surface::new(80, 24, false);
+        let mut out = Vec::new();
+        surface.commentary(&mut out, state.commentary.last().unwrap()).unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("  ● Checking unit tests next"));
     }
 }

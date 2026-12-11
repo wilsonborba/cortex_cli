@@ -35,9 +35,17 @@ pub enum ProviderCommand {
     List,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OutputFormat {
+    #[default]
+    Text,
+    Json,
+}
+
 #[derive(Default, PartialEq, Eq)]
 pub struct ChatOptions {
     pub prompt: Option<String>,
+    pub format: OutputFormat,
     pub conversation: Option<String>,
     /// Open the owner-scoped CLI conversation picker before entering chat.
     pub resume_selector: bool,
@@ -170,6 +178,14 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, ParseE
                 }
                 options.prompt = Some(prompt.clone());
             }
+            "--format" => {
+                let value = args.next().ok_or(ParseError)?;
+                options.format = match value.as_str() {
+                    "text" => OutputFormat::Text,
+                    "json" => OutputFormat::Json,
+                    _ => return Err(ParseError),
+                };
+            }
             "--continue" | "-c" => {
                 if options.continue_latest || options.conversation.is_some() {
                     return Err(ParseError);
@@ -231,9 +247,17 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, ParseE
             _ => return Err(ParseError),
         }
     }
-    if (execution_mode_given || options.web) && options.prompt.is_some() {
-        // Print mode intentionally has no local tool executor. Do not accept a
-        // policy which that path cannot enforce or act upon.
+    if options.format == OutputFormat::Json && options.prompt.is_none() {
+        return Err(ParseError);
+    }
+    let headless_json_agent =
+        options.prompt.is_some() && options.format == OutputFormat::Json;
+    if (execution_mode_given || options.web)
+        && options.prompt.is_some()
+        && !(headless_json_agent && options.execution_mode == ExecutionMode::Full)
+    {
+        // Text print mode intentionally has no local tool executor. Only headless
+        // JSON mode with explicit --dangerously-skip-permissions runs tools.
         return Err(ParseError);
     }
     if options
@@ -380,5 +404,39 @@ mod execution_policy_tests {
             .err()
             .unwrap();
         assert!(!error.message().contains("private-unrecognized-value"));
+    }
+
+    #[test]
+    fn headless_json_runner_requires_print_and_explicit_full_authority() {
+        let ok = parsed(&[
+            "--print",
+            "summarize workspace",
+            "--dangerously-skip-permissions",
+            "--format",
+            "json",
+        ])
+        .unwrap();
+        let Command::Chat(options) = ok else {
+            panic!("expected chat command");
+        };
+        assert_eq!(options.format, OutputFormat::Json);
+        assert_eq!(options.execution_mode, ExecutionMode::Full);
+        assert!(parsed(&["--format", "json"]).is_err());
+        assert!(parsed(&["-p", "hi", "--format", "yaml"]).is_err());
+        assert!(parsed(&["-p", "hi", "--permissions", "ask", "--format", "json"]).is_err());
+        assert!(
+            parsed(&[
+                "-p",
+                "hi",
+                "--provider",
+                "openai",
+                "--model",
+                "m",
+                "--dangerously-skip-permissions",
+                "--format",
+                "json",
+            ])
+            .is_err()
+        );
     }
 }

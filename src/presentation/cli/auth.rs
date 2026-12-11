@@ -25,6 +25,8 @@ pub fn execute(command: Command, output: &mut impl Write) -> io::Result<()> {
     let mut service = AuthService::new(gateway, OsSessionStore);
     if command == Command::Logout {
         service.logout().map_err(io_error)?;
+        #[cfg(not(target_os = "android"))]
+        crate::dal::local::telemetry_consent::cleanup_legacy_keyring_entry();
         return writeln!(output, "Signed out of this device.");
     }
     let handoff = service.start().map_err(io_error)?;
