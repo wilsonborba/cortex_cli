@@ -9,7 +9,7 @@ use std::{io::Read, sync::Arc, time::Duration};
 
 use crate::domain::{
     models::{
-        chat::{ChatFailure, ChatPage, ChatSummary, valid_id},
+        chat::{ChatFailure, ChatPage, ChatSummary, valid_file_id, valid_id},
         native_auth::Session,
         remote_control::{RemoteEvent, RemoteEventKind, RemoteSession},
         tools::{MAX_TOOL_RESULT_BYTES, OutputActionReceipt, ToolRequest, ToolResult},
@@ -476,7 +476,7 @@ impl CortexClient {
         let value = Self::json(response)?;
         value["data"]["file_id"]
             .as_str()
-            .filter(|id| valid_id(id))
+            .filter(|id| if temporary {valid_id(id)} else {valid_file_id(id)})
             .map(str::to_owned)
             .ok_or(ChatFailure::InvalidResponse)
     }
@@ -1868,12 +1868,12 @@ mod tests {
         let (client, worker) = server(
             201,
             "application/json",
-            json!({"data":{"file_id":"019d68b7-1111-7222-8333-444455556666"}}).to_string(),
+            json!({"data":{"file_id":"019d68b7111172228333444455556666"}}).to_string(),
         );
         let id = client
             .upload_attachment("notes.txt", "text/plain", b"hello".to_vec())
             .unwrap();
-        assert_eq!(id, "019d68b7-1111-7222-8333-444455556666");
+        assert_eq!(id, "019d68b7111172228333444455556666");
         let req = worker.join().unwrap();
         assert!(req.contains("name=\"temporary\"\r\n\r\nfalse"));
 
@@ -1884,6 +1884,44 @@ mod tests {
             .unwrap();
         assert_eq!(err, ChatFailure::ChatDeleted);
         let _ = worker.join().unwrap();
+    }
+
+    #[test]
+    fn file_upload_identity_matches_permanent_hex_and_temporary_uuid_without_widening_chats() {
+        let permanent="019d68b7111172228333444455556666";
+        let temporary="019d68b7-1111-7222-8333-444455556666";
+        for file in [permanent,temporary] {
+            let(client,worker)=server(201,"application/json",json!({"data":{"file_id":file}}).to_string());
+            assert_eq!(client.upload_attachment("drawing.png","image/png",b"synthetic-wire-image-payload".to_vec()).unwrap(),file);
+            let request=worker.join().unwrap();assert!(request.starts_with("POST /apps/cortex/v1/files "));assert!(request.contains("image/png"));assert!(request.contains("drawing.png"));
+            let(client,worker)=server(200,"text/event-stream",String::new());
+            drop(client.send_with_files(Some(CHAT),"Use selected file",&[file.into()]).unwrap());
+            let request=worker.join().unwrap();let body:Value=serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();assert_eq!(body["file_ids"],json!([file]));
+        }
+        let(client,worker)=server(201,"application/json",json!({"data":{"file_id":temporary}}).to_string());
+        assert_eq!(client.upload_temporary_text("selected.txt","synthetic text").unwrap(),temporary);worker.join().unwrap();
+        assert!(valid_file_id(permanent));assert!(!valid_id(permanent));
+        let client = CortexClient::with_base(
+            "http://127.0.0.1:1",
+            Arc::new(Session {
+                session_id: "fixture".into(),
+                csrf_token: "fixture".into(),
+            }),
+        )
+        .unwrap();
+        // Existing chat validation fails before any network request.
+        assert!(matches!(client.history(permanent),Err(ChatFailure::InvalidInput)));
+    }
+    #[test]
+    fn malformed_upload_file_id_and_temporary_non_uuid_are_rejected() {
+        for id in ["", "../escape", "abc?app_id=other", "019d68b711117222833344445555666Z", "%2e%2e", "file-id", "019d68b711117222833344445555666"] {
+            let(client,worker)=server(201,"application/json",json!({"data":{"file_id":id}}).to_string());
+            assert!(matches!(client.upload_attachment("notes.txt","text/plain",b"notes".to_vec()),Err(ChatFailure::InvalidResponse)));worker.join().unwrap();
+        }
+        let(client,worker)=server(201,"application/json",json!({"data":{"file_id":"019d68b7111172228333444455556666"}}).to_string());
+        assert!(matches!(client.upload_temporary_text("context.txt","context"),Err(ChatFailure::InvalidResponse)));worker.join().unwrap();
+        let(client,worker)=server(400,"application/json",json!({"data":{"number":1003}}).to_string());
+        assert!(client.upload_attachment("notes.txt","text/plain",b"notes".to_vec()).is_err());worker.join().unwrap();
     }
 
     #[test]

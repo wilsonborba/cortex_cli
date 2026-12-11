@@ -434,7 +434,7 @@ dependencies = [
 
 [[package]]
 name = "cortex-cli"
-version = "0.9.17"
+version = "0.9.18"
 dependencies = [
  "base64 0.22.1",
  "chrono",
