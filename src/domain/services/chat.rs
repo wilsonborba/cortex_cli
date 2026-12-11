@@ -121,6 +121,14 @@ pub trait ChatApi: Send + Sync {
             options.needs_web,
         )
     }
+    /// Independent owned Cortex conversation with tool dispatch disabled.
+    fn send_background(
+        &self,
+        _text: &str,
+        _options: &AgentOptions,
+    ) -> Result<Box<dyn Read + Send>, ChatFailure> {
+        Err(ChatFailure::AgentProtocolUnavailable)
+    }
     fn submit_tool_result(
         &self,
         _chat: &str,
@@ -277,6 +285,16 @@ pub trait ChatApi: Send + Sync {
         Err(ChatFailure::SourceUnavailable)
     }
     fn open_user_events(&self) -> Result<Box<dyn Read + Send>, ChatFailure> {
+        Err(ChatFailure::SourceUnavailable)
+    }
+    /// Permanent public observations only; reading never attaches an executor.
+    fn public_work(
+        &self,
+        _chat: &str,
+        _output: &str,
+        _after: i64,
+        _after_actions: i64,
+    ) -> Result<crate::domain::models::public_work::WorkPage, ChatFailure> {
         Err(ChatFailure::SourceUnavailable)
     }
     /// Bounded view-only retained metadata. Never an action/reconnect dispatcher.
