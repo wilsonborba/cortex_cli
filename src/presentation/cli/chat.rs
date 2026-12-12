@@ -2700,6 +2700,7 @@ fn switch_to_conversation<G: ChatApi + 'static>(
             &format!("\nStopped managed background process(es): {list}.\n"),
         )?;
     }
+    surface.close_inspect_view(out)?;
     surface.text(out, &format!("\n-- Resuming: {title} --\n"))?;
     surface.reset_conversation_state();
     render_history(&page, surface, out)?;
@@ -7508,6 +7509,8 @@ fn interactive<G: ChatApi + 'static>(
                                 .as_ref()
                                 .filter(|_| action_worker.result.is_none())
                             {
+                                expanded = false;
+                                surface.close_inspect_view(out)?;
                                 surface.approval(out, action, true)?;
                             }
                         }
@@ -7863,15 +7866,21 @@ fn interactive<G: ChatApi + 'static>(
                                         ));
                                     }
                                     if let Some(pending) = state.pending_decision.as_ref() {
+                                        expanded = false;
+                                        surface.close_inspect_view(out)?;
                                         surface.decision(out, pending)?;
                                     } else if let Some(request) = state.pending_delegation.as_ref()
                                     {
+                                        expanded = false;
+                                        surface.close_inspect_view(out)?;
                                         surface.text(out, &format!("\n  ? Start child agent?\n    Role: {}\n    Task: {}\n", clean(request.arguments["role"].as_str().unwrap_or("task")), clean(request.arguments["task"].as_str().unwrap_or(""))))?;
                                     } else if let Some(action) = state
                                         .pending_action
                                         .as_ref()
                                         .filter(|_| action_worker.result.is_none())
                                     {
+                                        expanded = false;
+                                        surface.close_inspect_view(out)?;
                                         surface.approval(out, action, false)?;
                                     } else if state.child_id.is_some() {
                                         surface.work(&format!(
@@ -7913,7 +7922,7 @@ fn interactive<G: ChatApi + 'static>(
                                         } else {
                                             TurnOutcome::Completed
                                         };
-                                        surface.finish_turn(out, outcome, elapsed_ms)?;
+                                        surface.finish_live_turn(out, outcome, elapsed_ms)?;
                                         completion_rendered = true;
                                     }
                                     state.task_progress = None;
@@ -8036,7 +8045,7 @@ fn interactive<G: ChatApi + 'static>(
                     } else {
                         TurnOutcome::Failed
                     };
-                    surface.finish_turn(out, outcome, elapsed_ms)?;
+                    surface.finish_live_turn(out, outcome, elapsed_ms)?;
                     completion_rendered = true;
                 }
                 state.task_progress = None;
@@ -8106,6 +8115,7 @@ fn interactive<G: ChatApi + 'static>(
                         )?;
                         match action {
                             SlashAction::Quit => {
+                                surface.close_inspect_view(out)?;
                                 let stopped_pids = state.process_registry.shutdown_all();
                                 surface.clear(out)?;
                                 if !stopped_pids.is_empty() {
@@ -8204,6 +8214,7 @@ fn interactive<G: ChatApi + 'static>(
                             SlashAction::ShowLogs => {
                                 expanded = true;
                                 surface.latest_work(true);
+                                surface.open_inspect_view(out)?;
                             }
                             SlashAction::Update(_) => unreachable!("remote /update is blocked"),
                             SlashAction::Continue => {}
@@ -8473,18 +8484,31 @@ fn interactive<G: ChatApi + 'static>(
                     surface.scroll_details(if key.code == KeyCode::PageUp { 1 } else { -1 });
                     continue;
                 }
+                if expanded && key.code == KeyCode::Esc && recording.is_none() && voice_job.is_none() {
+                    expanded = false;
+                    surface.close_inspect_view(out)?;
+                    dirty = true;
+                    continue;
+                }
                 if control && matches!(key.code, KeyCode::Char('o' | 'O')) {
                     expanded = !expanded;
-                    surface.latest_work(false);
+                    if expanded {
+                        surface.latest_work(false);
+                        surface.open_inspect_view(out)?;
+                    } else {
+                        surface.close_inspect_view(out)?;
+                    }
                     #[cfg(test)]
                     tests::DETAIL_STATES.lock().unwrap().push(expanded);
+                    dirty = true;
                     continue;
                 }
                 if control && matches!(key.code, KeyCode::Char('t' | 'T')) {
                     thinking_visible = !expanded || !thinking_visible;
                     expanded = true;
                     surface.latest_work(false);
-
+                    surface.open_inspect_view(out)?;
+                    dirty = true;
                     continue;
                 }
                 if recording.is_some() {
@@ -8806,6 +8830,7 @@ fn interactive<G: ChatApi + 'static>(
                 }
                 match key.code {
                     KeyCode::Char('d' | 'D') if control && editor.text.is_empty() => {
+                        surface.close_inspect_view(out)?;
                         surface.clear(out)?;
                         if let Some(remote) = remote.as_ref() {
                             remote.publisher.flush();
@@ -8930,6 +8955,10 @@ fn interactive<G: ChatApi + 'static>(
                                     )?;
                                     continue;
                                 }
+                                if expanded && !matches!(&command, SlashCommand::Logs) {
+                                    expanded = false;
+                                    surface.close_inspect_view(out)?;
+                                }
                                 let action = execute_slash(
                                     command,
                                     &text,
@@ -8949,6 +8978,7 @@ fn interactive<G: ChatApi + 'static>(
                                 )?;
                                 match action {
                                     SlashAction::Quit => {
+                                        surface.close_inspect_view(out)?;
                                         let stopped_pids = state.process_registry.shutdown_all();
                                         surface.clear(out)?;
                                         if !stopped_pids.is_empty() {
@@ -9036,6 +9066,7 @@ fn interactive<G: ChatApi + 'static>(
                                     SlashAction::ShowLogs => {
                                         expanded = true;
                                         surface.latest_work(true);
+                                        surface.open_inspect_view(out)?;
                                     }
                                     SlashAction::Update(release) => {
                                         surface.clear(out)?;
@@ -15810,5 +15841,69 @@ mod remote_off_disconnect_tests {
         assert!(text.contains("security policy"));
         assert!(!text.contains("Should not render as answer"));
         assert!(text.contains("✗ Failed · 0s"));
+    }
+
+    #[test]
+    fn per_turn_task_progress_resets_unconditionally_across_prompts_and_resume() {
+        let mut state = ChatState {
+            task_progress: Some(crate::domain::services::chat::TaskProgressState {
+                completed: 2,
+                total: 2,
+                steps: vec![
+                    crate::domain::services::chat::TaskProgressItem {
+                        id: "1".into(),
+                        title: "Step 1".into(),
+                        status: crate::domain::services::chat::TaskProgressStatus::Completed,
+                    },
+                    crate::domain::services::chat::TaskProgressItem {
+                        id: "2".into(),
+                        title: "Step 2".into(),
+                        status: crate::domain::services::chat::TaskProgressStatus::Completed,
+                    },
+                ],
+            }),
+            ..Default::default()
+        };
+        assert!(state.task_progress.is_some());
+
+        // Interactive new prompt reset.
+        state = ChatState {
+            human_messages: state.human_messages,
+            command_observations: state.command_observations,
+            command_assessor: state.command_assessor,
+            chat_id: state.chat_id,
+            process_registry: state.process_registry,
+            ..Default::default()
+        };
+        assert!(state.task_progress.is_none());
+
+        // Done / error SSE transition clears any active task progress.
+        let ev = StreamEvent {
+            id: Some(1),
+            name: "task_progress".into(),
+            message: "Task progress".into(),
+            data: json!({
+                "completed": 1,
+                "total": 2,
+                "steps": [
+                    {"id": "a", "title": "Inspect", "status": "completed"},
+                    {"id": "b", "title": "Write", "status": "in_progress"}
+                ]
+            }),
+        };
+        assert!(state.apply(&ev).unwrap());
+        assert!(state.task_progress.is_some());
+        let done = StreamEvent {
+            id: Some(2),
+            name: "done".into(),
+            message: "Done".into(),
+            data: json!({
+                "session_id": "10000000-0000-4000-8000-000000000001",
+                "output_id": "20000000-0000-4000-8000-000000000002",
+                "total_ms": 50
+            }),
+        };
+        assert!(state.apply(&done).unwrap());
+        assert!(state.task_progress.is_none());
     }
 }
