@@ -71,8 +71,17 @@ pub struct Assessment {
 }
 impl Assessment {
     pub fn valid_for(&self, request: &Request, location: &str, bundle_sha256: &str) -> bool {
+        let valid_bundle = if location == "first_party" {
+            self.worker_bundle_sha256.len() == 64
+                && self
+                    .worker_bundle_sha256
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        } else {
+            self.worker_bundle_sha256 == bundle_sha256
+        };
         self.schema_version == 1
-            && self.worker_bundle_sha256 == bundle_sha256
+            && valid_bundle
             && self.operation_digest == request.operation_digest
             && self.location == location
             && self.lancet.model_id == "fingerthief/lancet-nano"
@@ -157,5 +166,87 @@ impl Assessment {
         format!(
             "Command assessment · {location} · effects (LANCET): {effects} · task/approval context (ShellKeeper): {context}. Your permissions still apply."
         )
+    }
+
+    pub fn compact_badge(&self) -> String {
+        let source = match self.location.as_str() {
+            "local" => "Local",
+            "first_party" => "First-party",
+            _ => "Advisory",
+        };
+        let verdict = match (
+            self.lancet.status.as_str(),
+            self.lancet.verdict.as_deref(),
+            self.shellkeeper.status.as_str(),
+            self.shellkeeper.verdict.as_deref(),
+        ) {
+            ("ok", Some("risky"), _, _) => "risk flagged",
+            ("ok", Some("review"), _, _) | (_, _, "ok", Some("unsafe")) => "review requested",
+            ("ok", Some("not_flagged"), "ok", Some("safe")) => "no review flagged",
+            ("ok", Some("not_flagged"), _, _) => "effects not flagged",
+            _ => "partial check",
+        };
+        format!("{source} · {verdict}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_party_assessment_accepts_well_formed_sha256_bundle_difference() {
+        let request = Request {
+            schema_version: 1,
+            operation_digest: "a".repeat(64),
+            command: Command {
+                argv: vec!["pwd".into()],
+                cwd: "/tmp".into(),
+                execution_kind: "argv".into(),
+                shell: None,
+            },
+            task: Task {
+                human_messages: vec![],
+            },
+            history: vec![],
+        };
+        let assessment = Assessment {
+            schema_version: 1,
+            worker_bundle_sha256: "b".repeat(64),
+            operation_digest: "a".repeat(64),
+            location: "first_party".into(),
+            lancet: ModelOutcome {
+                model_id: "fingerthief/lancet-nano".into(),
+                revision: "abcaec3ace31c33f45a142ac9ed982a76888f9da".into(),
+                status: "ok".into(),
+                supported: true,
+                latency_ms: 12.0,
+                verdict: Some("not_flagged".into()),
+                risk_logit: Some(0.1),
+                ask_logit: Some(0.1),
+                unsafe_probability: None,
+                probabilities: None,
+                reason: None,
+            },
+            shellkeeper: ModelOutcome {
+                model_id: "hizkifw/shellkeeper-0.6b".into(),
+                revision: "f18972425907cfaedf9ad6eae8d2606c905b0030".into(),
+                status: "ok".into(),
+                supported: true,
+                latency_ms: 14.0,
+                verdict: Some("safe".into()),
+                risk_logit: None,
+                ask_logit: None,
+                unsafe_probability: Some(0.05),
+                probabilities: None,
+                reason: None,
+            },
+        };
+        assert!(assessment.valid_for(&request, "first_party", &"c".repeat(64)));
+        assert!(!assessment.valid_for(&request, "local", &"c".repeat(64)));
+
+        let mut malformed = assessment.clone();
+        malformed.worker_bundle_sha256 = "not-a-sha256".into();
+        assert!(!malformed.valid_for(&request, "first_party", &"c".repeat(64)));
     }
 }
