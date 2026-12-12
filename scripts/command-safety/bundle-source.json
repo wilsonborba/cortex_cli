@@ -22,6 +22,6 @@
     "scripts/command-safety/verify_bundle.py": "affdbe7777fadef66d44d94b10076569b2a795f0774408d966ce156828ce89c4",
     "scripts/command-safety/worker.py": "bc4466d793208b87a68ba165c3f70cbe38db71dbdd32d95947fde6f36901217e",
     "src/domain/models/command_safety.rs": "58f6e8d918dfed8eae8958450ab492393541d22adcf35f2af22d684ea2871260",
-    "src/dal/local/command_safety.rs": "18fdd7226fb463eefd49e03915b573692ba10605f1777a4ff96ea3b5928befc2"
+    "src/dal/local/command_safety.rs": "805adf9eb0a9bb3a3be7a878557e417d9de20c2f25643e04f746cf2cb939d490"
   }
 }
