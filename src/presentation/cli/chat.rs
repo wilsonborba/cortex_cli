@@ -2246,6 +2246,7 @@ fn show_attachment(
     file: Option<&ChatAttachment>,
 ) -> io::Result<()> {
     let (display, work) = attachment_presentation(file_id, file);
+    surface.push_attachment_label(&display, work.clone());
     surface.text(out, &format!("  ↳ {display}\n"))?;
     for line in work {
         surface.work(&line);
@@ -2253,29 +2254,12 @@ fn show_attachment(
     Ok(())
 }
 
-struct SavedWorkTurn {
-    input: String,
-    output: String,
-    question: String,
-    status: String,
-    lines: Vec<String>,
-}
-struct SavedWorkPump {
-    chat: String,
-    receiver: mpsc::Receiver<SavedWorkBatch>,
-}
-struct SavedWorkBatch {
-    turns: Vec<SavedWorkTurn>,
-    before: Option<String>,
-    prepend: bool,
-    failed: bool,
-}
-fn saved_public_work<G: ChatApi>(
+fn hydrate_public_work_items<G: ChatApi + ?Sized>(
     api: &G,
     chat: &str,
     output: &str,
-) -> Result<Vec<String>, ChatFailure> {
-    saved_public_work_tree(
+) -> Result<Vec<super::transcript::TurnItem>, ChatFailure> {
+    hydrate_public_work_items_tree(
         api,
         chat,
         output,
@@ -2285,107 +2269,45 @@ fn saved_public_work<G: ChatApi>(
     )
 }
 
-fn saved_public_work_tree<G: ChatApi>(
+fn hydrate_public_work_items_tree<G: ChatApi + ?Sized>(
     api: &G,
     chat: &str,
     output: &str,
     visited: &mut std::collections::HashSet<(String, String)>,
     depth: usize,
     count: &mut usize,
-) -> Result<Vec<String>, ChatFailure> {
+) -> Result<Vec<super::transcript::TurnItem>, ChatFailure> {
+    use crate::domain::models::public_work::{WorkAction, WorkPage, WorkRecord};
+    use super::transcript::{
+        ActionItem, ToolBlockStatus, TurnItem, public_work_page_to_turn_items,
+    };
+
     if depth > 4 || *count >= 64 || !visited.insert((chat.into(), output.into())) {
-        return Ok(vec!["Child work traversal stopped at its depth/count/cycle boundary; no operation was repeated.".into()]);
+        return Ok(Vec::new());
     }
     *count += 1;
+
     let mut after = 0;
     let mut after_actions = 0;
-    let mut lines = vec!["Saved public work · view only · never re-executes operations".into()];
-    let mut seen_records = std::collections::HashSet::new();
-    let mut seen_actions = std::collections::HashSet::new();
-    let mut observed_calls = std::collections::HashSet::new();
-    let mut proposed_calls = std::collections::HashSet::new();
-    let mut children = std::collections::BTreeMap::new();
-    let mut delegated = false;
-    let mut index = 0;
+    let mut all_records: Vec<WorkRecord> = Vec::new();
+    let mut all_actions: Vec<WorkAction> = Vec::new();
+    let mut children_map = std::collections::BTreeMap::new();
+    let mut base_page: Option<WorkPage> = None;
+    let mut index = 0usize;
+
     loop {
         let page = match api.public_work(chat, output, after, after_actions) {
             Ok(page) => page,
             Err(error) if index == 0 => return Err(error),
-            Err(_) => {
-                lines.push("Work replay interrupted; the loaded observations remain below. Reopen this chat to retry reading; no operation was repeated.".into());
-                break;
-            }
+            Err(_) => break,
         };
         if !page.valid(chat, output, after, after_actions) {
             return Err(ChatFailure::InvalidResponse);
         }
         for child in &page.children {
-            children
+            children_map
                 .entry(child.child_output_id.clone())
                 .or_insert_with(|| child.clone());
-        }
-        if page.children_limited {
-            lines.push("Additional child references exceed this bounded traversal page.".into());
-        }
-        for record in &page.records {
-            delegated |= record.tool_name == "invoke_subagent";
-            if !seen_records.insert(record.event_id.clone()) {
-                continue;
-            }
-            lines.push(format!(
-                "{} · call {} · {}",
-                record.payload.summary, record.call_id, record.recorded_at
-            ));
-            lines.extend(
-                record
-                    .payload
-                    .details
-                    .lines()
-                    .map(|line| format!("  {line}")),
-            );
-            if record.kind == "observed" {
-                observed_calls.insert(record.call_id.clone());
-                lines.push(
-                    "  Executor observation received; operation duration was not reported.".into(),
-                );
-            } else if matches!(record.kind.as_str(), "proposal" | "legacy_proposal") {
-                proposed_calls.insert(record.call_id.clone());
-            }
-        }
-        for action in &page.actions {
-            if !seen_actions.insert((action.executor_session_id.clone(), action.action_id.clone()))
-            {
-                continue;
-            }
-            let approval = match action.approved {
-                Some(true) => "Approved",
-                Some(false) => "Declined",
-                None => "Approval not recorded",
-            };
-            lines.push(format!(
-                "{approval} · {} · call {} · executor {} · proposed {}",
-                action.tool_name, action.call_id, action.executor_session_id, action.proposed_at
-            ));
-            if let Some(at) = &action.answered_at {
-                lines.push(format!("  Approval answered: {at}"));
-            }
-            if let Some(at) = &action.claimed_at {
-                lines.push(format!(
-                    "  Claimed by executor: {at} · claim alone does not prove execution succeeded"
-                ));
-            }
-            if let Some(at) = &action.cancelled_at {
-                lines.push(format!("  Cancellation recorded: {at}"));
-            }
-            proposed_calls.insert(action.call_id.clone());
-        }
-        if page.legacy_proposals_limited {
-            lines.push(
-                "Additional legacy proposals or executor facts exceed this bounded preview.".into(),
-            );
-        }
-        if page.legacy_results_unavailable && page.records.is_empty() && page.actions.is_empty() {
-            lines.push("Detailed results/diffs were not recorded for this legacy output; saved answer and phases remain available.".into());
         }
         if let Some(last) = page.records.iter().map(|record| record.sequence).max() {
             after = after.max(last);
@@ -2393,128 +2315,85 @@ fn saved_public_work_tree<G: ChatApi>(
         if let Some(last) = page.actions.iter().map(|action| action.sequence).max() {
             after_actions = after_actions.max(last);
         }
-        if page.next_after.is_none() && page.next_actions_after.is_none() {
-            if page.limited && !page.actions_limited && !page.legacy_proposals_limited {
-                lines.push("Work preview is incomplete.".into());
-            }
+        all_records.extend(page.records.clone());
+        all_actions.extend(page.actions.clone());
+        let has_next = page.next_after.is_some() || page.next_actions_after.is_some();
+        if base_page.is_none() {
+            base_page = Some(page);
+        }
+        if !has_next {
             break;
         }
         index += 1;
     }
-    let mut missing = proposed_calls
-        .difference(&observed_calls)
-        .collect::<Vec<_>>();
-    missing.sort();
-    for call in missing {
-        lines.push(format!("Actual result/diff unavailable for call {call}; approval or claim is not a successful execution receipt."));
-    }
-    if delegated && children.is_empty() {
-        lines.push("Child lineage/work was not recorded for this delegation; no child is inferred from text or timestamps.".into());
-    }
-    for child in children.values() {
-        lines.push(format!(
-            "Child output {} · {} · orchestration {} · parent call {}",
-            child.child_output_id,
-            child.output_status,
-            child.orchestration_status,
-            child.parent_call_id
-        ));
-        match saved_public_work_tree(api, &child.child_session_id, &child.child_output_id, visited, depth+1, count) {
-            Ok(child_lines) => lines.extend(child_lines.into_iter().map(|line|format!("  {line}"))),
-            Err(_) => lines.push("  Child work unavailable; the validated child identity/status remain above. No operation was repeated.".into()),
-        }
-    }
-    Ok(lines
-        .into_iter()
-        .map(|line| clean(&crate::core::terminal_text::tool_display(&line)))
-        .collect())
-}
 
-fn begin_saved_work<G: ChatApi + 'static>(api: Arc<G>, chat: String) -> SavedWorkPump {
-    begin_saved_work_page(api, chat, None)
-}
-fn begin_saved_work_page<G: ChatApi + 'static>(
-    api: Arc<G>,
-    chat: String,
-    before: Option<String>,
-) -> SavedWorkPump {
-    let (sender, receiver) = mpsc::channel();
-    let source = chat.clone();
-    thread::spawn(move || {
-        let result = if let Some(cursor) = before.as_deref() {
-            api.history_page(&source, Some(cursor), 20)
-        } else {
-            api.history(&source)
-        };
-        if let Ok(page) = result {
-            let next_before = page.inputs.last().map(|input| input.input_id.clone());
-            let mut turns = vec![];
-            // history() follows the API newest-first contract; replay recent turns oldest first.
-            let inputs = page.inputs.iter().collect::<Vec<_>>();
-            for input in inputs.into_iter().rev() {
-                for output in page
-                    .outputs
-                    .iter()
-                    .filter(|output| output.input_id == input.input_id)
-                {
-                    let mut lines = vec![];
-                    if let Some(files) = page.input_attachments.get(&input.input_id) {
-                        let mut seen = std::collections::HashSet::new();
-                        for file in files {
-                            if seen.insert(&file.file_id) {
-                                lines.extend(attachment_presentation(&file.file_id, Some(file)).1);
-                            }
-                        }
-                    }
-                    match saved_public_work(api.as_ref(), &source, &output.output_id) {
-                        Ok(saved) => lines.extend(saved),
-                        Err(ChatFailure::SourceUnavailable) => match api.retained_work(&source, &output.output_id) {
-                            Ok(events) => for event in events {
-                                match event.name.as_str() {
-                                    "tool_call" => if let Ok(request) = crate::domain::models::tools::ToolRequest::from_event(&event.data) {
-                                        lines.push(format!("Legacy proposal · {} · arguments/result/diff unavailable in durable history", request.name.as_str()));
-                                    },
-                                    "tool_result_accepted" => lines.push("Legacy result delivery confirmed; actual result/diff unavailable, replay never executes the operation.".into()),
-                                    "tool_context_accepted" => lines.push("Saved workspace-context receipt confirmed.".into()),
-                                    "work_history_limited" => lines.push("Retained work preview is incomplete.".into()),
-                                    _ => {}
-                                }
+    let Some(mut merged) = base_page else {
+        return Ok(Vec::new());
+    };
+    merged.records = all_records;
+    merged.actions = all_actions;
+
+    let mut child_items_by_call: std::collections::HashMap<String, Vec<ActionItem>> =
+        std::collections::HashMap::new();
+    for child in children_map.values() {
+        let child_turn_items = hydrate_public_work_items_tree(
+            api,
+            &child.child_session_id,
+            &child.child_output_id,
+            visited,
+            depth + 1,
+            count,
+        )
+        .unwrap_or_default();
+        let entry_list = child_items_by_call
+            .entry(child.parent_call_id.clone())
+            .or_default();
+        for item in child_turn_items {
+            match item {
+                TurnItem::Action(action) => entry_list.push(action),
+                TurnItem::ExploredGroup { items } => {
+                    for e in items {
+                        entry_list.push(ActionItem {
+                            call_id: None,
+                            kind: if e.verb == "Search" {
+                                "Search".into()
+                            } else {
+                                "Read".into()
                             },
-                            Err(_) => lines.push("Detailed work is unavailable or expired; saved answer and phase history remain available.".into()),
-                        },
-                        Err(_) => lines.push("Saved work could not be read; reopen this chat to retry reading. No operation was repeated.".into()),
+                            title: format!("{} {}", e.verb, e.target),
+                            target: e.target,
+                            working_dir: None,
+                            exit_code: None,
+                            duration_ms: None,
+                            outcome: e.summary,
+                            detail_lines: e.detail_lines,
+                            is_diff: false,
+                            status: ToolBlockStatus::Success,
+                            depth: 1,
+                            is_last_child: false,
+                            children: Vec::new(),
+                        });
                     }
-                    if output.status == "running" {
-                        lines.push("This output is still running; its scoped live stream supplies current progress and approval state.".into());
-                    }
-                    turns.push(SavedWorkTurn {
-                        input: input.input_id.clone(),
-                        output: output.output_id.clone(),
-                        question: input.text.clone(),
-                        status: output.status.clone(),
-                        lines,
-                    });
                 }
+                _ => {}
             }
-            let _ = sender.send(SavedWorkBatch {
-                turns,
-                before: next_before,
-                prepend: before.is_some(),
-                failed: false,
-            });
-        } else {
-            let _ = sender.send(SavedWorkBatch {
-                turns: vec![],
-                before: before.clone(),
-                prepend: before.is_some(),
-                failed: true,
-            });
         }
-    });
-    SavedWorkPump { chat, receiver }
+    }
+
+    Ok(public_work_page_to_turn_items(&merged, &child_items_by_call))
 }
 
+#[cfg(test)]
 fn render_history(page: &ChatPage, surface: &mut Surface, out: &mut impl Write) -> io::Result<()> {
+    render_history_with_api(None::<&dyn ChatApi>, page, surface, out)
+}
+
+fn render_history_with_api(
+    api: Option<&dyn ChatApi>,
+    page: &ChatPage,
+    surface: &mut Surface,
+    out: &mut impl Write,
+) -> io::Result<()> {
     surface.title(&page.chat.title);
     for input in &page.inputs {
         surface.work_turn(&input.text);
@@ -2524,55 +2403,87 @@ fn render_history(page: &ChatPage, surface: &mut Surface, out: &mut impl Write) 
             // Older servers and local/legacy turns have no verified provenance.
             _ => "Input",
         };
-        surface.begin_input_turn(out, source)?;
-        surface.user_prompt_text(out, &input.text)?;
         let mut attachment_labels = Vec::new();
+        let mut attachment_links = Vec::new();
         if let Some(files) = page.input_attachments.get(&input.input_id) {
+            let mut seen = std::collections::HashSet::new();
             for file in files {
-                show_attachment(surface, out, &file.file_id, Some(file))?;
-                attachment_labels.push(clean(
-                    file.name.as_deref().unwrap_or(&file.file_id),
-                ));
+                let (display, links) = attachment_presentation(&file.file_id, Some(file));
+                attachment_labels.push(display);
+                if seen.insert(&file.file_id) {
+                    attachment_links.extend(links.clone());
+                }
+                for link in links {
+                    surface.work(&link);
+                }
             }
         }
-        surface
-            .transcript
-            .push_user_message(source, &input.text, attachment_labels);
+        surface.transcript.begin_turn(
+            Some(input.input_id.clone()),
+            source,
+            &input.text,
+            attachment_labels,
+            attachment_links,
+        );
+
         for output in page
             .outputs
             .iter()
             .filter(|output| output.input_id == input.input_id && output.status != "running")
         {
-            let error = output.run.as_ref().and_then(|run| run.error_number);
-            if output.status == "failed" && error == Some(1014) {
-                if let Some(run) = output.run.as_ref() {
-                    for stage in &run.stages {
-                        surface.diagnostic(&format!(
-                            "Saved phase · {} · {} · {}",
-                            clean(&stage.name),
-                            clean(&stage.status),
-                            crate::core::duration::milliseconds(stage.time_ms)
-                        ));
+            surface
+                .transcript
+                .set_current_output_id(Some(output.output_id.clone()));
+            if let Some(api) = api {
+                match hydrate_public_work_items(api, &page.chat.session_id, &output.output_id) {
+                    Ok(items) => {
+                        surface.transcript.push_turn_items(items);
                     }
+                    Err(ChatFailure::SourceUnavailable) => {
+                        if let Ok(events) = api.retained_work(&page.chat.session_id, &output.output_id) {
+                            let mut legacy_items = Vec::new();
+                            for event in events {
+                                if event.name == "tool_call"
+                                    && let Ok(request) =
+                                        crate::domain::models::tools::ToolRequest::from_event(
+                                            &event.data,
+                                        )
+                                {
+                                    legacy_items.push(super::transcript::TurnItem::Action(
+                                        super::transcript::ActionItem {
+                                            call_id: Some(request.call_id.clone()),
+                                            kind: "Legacy".into(),
+                                            title: format!(
+                                                "Proposed {}",
+                                                request.name.as_str()
+                                            ),
+                                            target: String::new(),
+                                            working_dir: request
+                                                .arguments
+                                                .get("cwd")
+                                                .and_then(Value::as_str)
+                                                .map(terminal::visible_literal),
+                                            exit_code: None,
+                                            duration_ms: None,
+                                            outcome: "Saved action".into(),
+                                            detail_lines: Vec::new(),
+                                            is_diff: false,
+                                            status: super::transcript::ToolBlockStatus::Neutral,
+                                            depth: 0,
+                                            is_last_child: false,
+                                            children: Vec::new(),
+                                        },
+                                    ));
+                                }
+                            }
+                            surface.transcript.push_turn_items(legacy_items);
+                        }
+                    }
+                    Err(_) => {}
                 }
-                surface.error(
-                    out,
-                    &format!("Blocked input (error 1014): {}", ChatFailure::Rejected(error)),
-                )?;
-                surface.work("Blocked input (error 1014).");
-                if let Some(run) = output.run.as_ref()
-                    && run.total_ms > 0
-                {
-                    surface.finish_turn(out, TurnOutcome::Failed, run.total_ms)?;
-                }
-                continue;
             }
-            let has_text = !output.text.trim().is_empty();
-            if output.status != "failed" || has_text {
-                surface.begin_assistant_turn(out)?;
-                surface.assistant_text(out, &format!("{}\n", clean(&output.text)))?;
-                surface.transcript.push_assistant_response(&output.text);
-            }
+
+            let error = output.run.as_ref().and_then(|run| run.error_number);
             if let Some(run) = output.run.as_ref() {
                 for stage in &run.stages {
                     surface.diagnostic(&format!(
@@ -2583,26 +2494,48 @@ fn render_history(page: &ChatPage, surface: &mut Surface, out: &mut impl Write) 
                     ));
                 }
             }
-            if output.status == "failed" {
-                surface.error(
-                    out,
-                    &format!("Saved response failed: {}", ChatFailure::Rejected(error)),
-                )?;
+            if output.status == "failed" && error == Some(1014) {
+                surface.transcript.push_error(&format!(
+                    "Blocked input (error 1014): {}",
+                    ChatFailure::Rejected(error)
+                ));
+                surface.work("Blocked input (error 1014).");
                 if let Some(run) = output.run.as_ref()
                     && run.total_ms > 0
                 {
-                    surface.finish_turn(out, TurnOutcome::Failed, run.total_ms)?;
+                    surface
+                        .transcript
+                        .push_completion_with_outcome(TurnOutcome::Failed, run.total_ms);
+                }
+                continue;
+            }
+            let has_text = !output.text.trim().is_empty();
+            if output.status != "failed" || has_text {
+                surface.transcript.push_assistant_response(&output.text);
+            }
+            if output.status == "failed" {
+                surface.transcript.push_error(&format!(
+                    "Saved response failed: {}",
+                    ChatFailure::Rejected(error)
+                ));
+                if let Some(run) = output.run.as_ref()
+                    && run.total_ms > 0
+                {
+                    surface
+                        .transcript
+                        .push_completion_with_outcome(TurnOutcome::Failed, run.total_ms);
                 }
             } else if output.status == "cancelled" {
-                surface.text(
-                    out,
-                    "\nSaved response cancelled; displayed text is partial.\n",
-                )?;
+                surface
+                    .transcript
+                    .push_notice("Saved response cancelled; displayed text is partial.");
                 surface.work("Saved response cancelled; displayed text is partial.");
                 if let Some(run) = output.run.as_ref()
                     && run.total_ms > 0
                 {
-                    surface.finish_turn(out, TurnOutcome::Cancelled, run.total_ms)?;
+                    surface
+                        .transcript
+                        .push_completion_with_outcome(TurnOutcome::Cancelled, run.total_ms);
                 }
             } else if output.status == "done"
                 && let Some(run) = output.run.as_ref()
@@ -2615,11 +2548,14 @@ fn render_history(page: &ChatPage, surface: &mut Surface, out: &mut impl Write) 
                 } else {
                     TurnOutcome::Completed
                 };
-                surface.finish_turn(out, outcome, run.total_ms)?;
+                surface
+                    .transcript
+                    .push_completion_with_outcome(outcome, run.total_ms);
             }
         }
+        surface.transcript.flush_explored();
     }
-    Ok(())
+    surface.render_transcript(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2700,10 +2636,9 @@ fn switch_to_conversation<G: ChatApi + 'static>(
             &format!("\nStopped managed background process(es): {list}.\n"),
         )?;
     }
-    surface.close_inspect_view(out)?;
     surface.text(out, &format!("\n-- Resuming: {title} --\n"))?;
     surface.reset_conversation_state();
-    render_history(&page, surface, out)?;
+    render_history_with_api(Some(api.as_ref()), &page, surface, out)?;
 
     *chat = Some(target.clone());
     *state = ChatState {
@@ -5442,6 +5377,13 @@ fn record_cli_operation_status(
         }
     }
 
+    let call_id = Some(request.call_id.clone());
+    let working_dir = request
+        .arguments
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(terminal::visible_literal);
+
     let (kind, target): (&str, String) = match request.name {
         ToolName::ViewFile => (
             "Read",
@@ -5462,7 +5404,7 @@ fn record_cli_operation_status(
                 })
                 .unwrap_or_default();
             let query = request.arguments["query"].as_str().unwrap_or("");
-            return record_cli_operation_with_target(
+            return record_cli_operation_with_meta(
                 state,
                 request.name,
                 "Search",
@@ -5470,6 +5412,8 @@ fn record_cli_operation_status(
                 output,
                 elapsed,
                 trusted_status,
+                call_id,
+                working_dir,
             );
         }
         ToolName::RunCommand => {
@@ -5521,7 +5465,7 @@ fn record_cli_operation_status(
                 .unwrap_or_else(|| "unknown".into()),
         ),
     };
-    record_cli_operation_with_target(
+    record_cli_operation_with_meta(
         state,
         request.name,
         kind,
@@ -5529,6 +5473,8 @@ fn record_cli_operation_status(
         output,
         elapsed,
         trusted_status,
+        call_id,
+        working_dir,
     )
 }
 
@@ -5584,6 +5530,7 @@ fn apply_chat_event(
     Ok(applied)
 }
 
+#[allow(dead_code)]
 fn record_cli_operation_with_target(
     state: &mut ChatState,
     operation: ToolName,
@@ -5592,6 +5539,31 @@ fn record_cli_operation_with_target(
     output: &str,
     elapsed: Duration,
     trusted_status: Option<&str>,
+) -> String {
+    record_cli_operation_with_meta(
+        state,
+        operation,
+        kind,
+        target,
+        output,
+        elapsed,
+        trusted_status,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_cli_operation_with_meta(
+    state: &mut ChatState,
+    operation: ToolName,
+    kind: &str,
+    target: &str,
+    output: &str,
+    elapsed: Duration,
+    trusted_status: Option<&str>,
+    call_id: Option<String>,
+    working_dir: Option<String>,
 ) -> String {
     let target = crate::core::terminal_text::tool_display(target);
     let status = if let Some(status) = trusted_status {
@@ -5685,6 +5657,8 @@ fn record_cli_operation_with_target(
             status: status.clone(),
             elapsed_ms,
             output: output.clone(),
+            call_id,
+            working_dir,
             ..Default::default()
         });
     let preview = output
@@ -6507,23 +6481,7 @@ fn parse_active_steer_input(raw: &str) -> Result<Option<(String, &'static str)>,
     Ok(Some((trimmed.to_owned(), "inject_next_step")))
 }
 
-fn is_redundant_tool_commentary(text: &str) -> bool {
-    let trimmed = text.trim();
-    if trimmed.starts_with("Observed ") && trimmed.contains(" result on ") {
-        return true;
-    }
-    [
-        "Running view_file on ",
-        "Running grep_search on ",
-        "Running replace_file_content on ",
-        "Running run_command on ",
-        "Running invoke_subagent on ",
-        "Running process_status on ",
-        "Running process_stop on ",
-    ]
-    .iter()
-    .any(|prefix| trimmed.starts_with(prefix))
-}
+use super::transcript::is_redundant_tool_commentary;
 
 fn send_steer_and_resume_if_paused(
     api: &dyn ChatApi,
@@ -7046,7 +7004,7 @@ fn interactive<G: ChatApi + 'static>(
         .unwrap_or_default();
     let command_assessor = Arc::new(crate::dal::local::command_safety::Supervisor::default());
     if let Some(page) = history {
-        render_history(&page, &mut surface, out)?;
+        render_history_with_api(Some(api.as_ref()), &page, &mut surface, out)?;
     }
     let mut state = ChatState {
         command_assessor: Some(command_assessor.clone()),
@@ -7079,10 +7037,6 @@ fn interactive<G: ChatApi + 'static>(
     let mut active_remote_turn = remote_publisher
         .as_ref()
         .map(|_| RemoteTurnContext::new(running.as_deref(), None));
-    let mut saved_work: Option<SavedWorkPump> = None;
-    let mut hydrated_chat: Option<String> = None;
-    let mut earlier_work_before: Option<String> = None;
-    let mut saved_work_loading = false;
     let mut background_tasks = super::background::Tasks::default();
     let mut editor = Editor::default();
     let mut paste_store = PasteStore::default();
@@ -7272,60 +7226,6 @@ fn interactive<G: ChatApi + 'static>(
             child_state.as_ref(),
             &mut action_worker,
         );
-        if chat != hydrated_chat {
-            saved_work = chat.clone().map(|id| begin_saved_work(api.clone(), id));
-            earlier_work_before = None;
-            saved_work_loading = saved_work.is_some();
-            hydrated_chat = chat.clone();
-        }
-        if let Some(pump) = saved_work.as_ref() {
-            if chat.as_deref() == Some(pump.chat.as_str()) {
-                while let Ok(batch) = pump.receiver.try_recv() {
-                    saved_work_loading = false;
-                    earlier_work_before = batch.before;
-                    let mut rows = vec![];
-                    if batch.failed {
-                        surface.work("Earlier work could not be read. Ctrl+L retries the read; no operation was repeated.");
-                    } else {
-                        rows.push(
-                            "Retained work by original output · chronological · view only".into(),
-                        );
-                        for turn in batch.turns {
-                            rows.push(format!(
-                                "Saved output {} · {} · input {}",
-                                turn.output, turn.status, turn.input
-                            ));
-                            rows.push(format!(
-                                "Original question: {}",
-                                crate::core::terminal_text::tool_display(
-                                    &turn.question.chars().take(180).collect::<String>()
-                                )
-                            ));
-                            rows.extend(
-                                turn.lines
-                                    .into_iter()
-                                    .map(|line| crate::core::terminal_text::tool_display(&line)),
-                            );
-                        }
-                        if earlier_work_before.is_some() {
-                            rows.push(
-                                "Ctrl+L loads earlier work without executing operations.".into(),
-                            );
-                        } else {
-                            rows.push("All saved input turns have been read.".into());
-                        }
-                        if batch.prepend {
-                            surface.prepend_work(&rows);
-                        } else {
-                            for row in rows {
-                                surface.work(&row);
-                            }
-                        }
-                    }
-                    dirty = true;
-                }
-            }
-        }
         for notice in background_tasks.poll() {
             surface.text(
                 out,
@@ -7509,8 +7409,6 @@ fn interactive<G: ChatApi + 'static>(
                                 .as_ref()
                                 .filter(|_| action_worker.result.is_none())
                             {
-                                expanded = false;
-                                surface.close_inspect_view(out)?;
                                 surface.approval(out, action, true)?;
                             }
                         }
@@ -7866,21 +7764,15 @@ fn interactive<G: ChatApi + 'static>(
                                         ));
                                     }
                                     if let Some(pending) = state.pending_decision.as_ref() {
-                                        expanded = false;
-                                        surface.close_inspect_view(out)?;
                                         surface.decision(out, pending)?;
                                     } else if let Some(request) = state.pending_delegation.as_ref()
                                     {
-                                        expanded = false;
-                                        surface.close_inspect_view(out)?;
                                         surface.text(out, &format!("\n  ? Start child agent?\n    Role: {}\n    Task: {}\n", clean(request.arguments["role"].as_str().unwrap_or("task")), clean(request.arguments["task"].as_str().unwrap_or(""))))?;
                                     } else if let Some(action) = state
                                         .pending_action
                                         .as_ref()
                                         .filter(|_| action_worker.result.is_none())
                                     {
-                                        expanded = false;
-                                        surface.close_inspect_view(out)?;
                                         surface.approval(out, action, false)?;
                                     } else if state.child_id.is_some() {
                                         surface.work(&format!(
@@ -8115,7 +8007,6 @@ fn interactive<G: ChatApi + 'static>(
                         )?;
                         match action {
                             SlashAction::Quit => {
-                                surface.close_inspect_view(out)?;
                                 let stopped_pids = state.process_registry.shutdown_all();
                                 surface.clear(out)?;
                                 if !stopped_pids.is_empty() {
@@ -8212,9 +8103,7 @@ fn interactive<G: ChatApi + 'static>(
                                 }
                             }
                             SlashAction::ShowLogs => {
-                                expanded = true;
-                                surface.latest_work(true);
-                                surface.open_inspect_view(out)?;
+                                surface.show_diagnostics(out)?;
                             }
                             SlashAction::Update(_) => unreachable!("remote /update is blocked"),
                             SlashAction::Continue => {}
@@ -8467,37 +8356,25 @@ fn interactive<G: ChatApi + 'static>(
                         _ => surface.close_stats(),
                     }
                 }
-                if expanded && control && matches!(key.code, KeyCode::Char('l' | 'L')) {
-                    if !saved_work_loading {
-                        if let (Some(id), Some(before)) =
-                            (chat.clone(), earlier_work_before.clone())
-                        {
-                            saved_work = Some(begin_saved_work_page(api.clone(), id, Some(before)));
-                            saved_work_loading = true;
-                        } else {
-                            surface.work("All saved input turns have been read.");
-                        }
-                    }
-                    continue;
-                }
-                if expanded && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
-                    surface.scroll_details(if key.code == KeyCode::PageUp { 1 } else { -1 });
-                    continue;
-                }
-                if expanded && key.code == KeyCode::Esc && recording.is_none() && voice_job.is_none() {
+                if expanded
+                    && key.code == KeyCode::Esc
+                    && recording.is_none()
+                    && voice_job.is_none()
+                    && receiver.is_none()
+                    && editor.text.is_empty()
+                    && state.pending_action.is_none()
+                    && state.pending_decision.is_none()
+                {
                     expanded = false;
-                    surface.close_inspect_view(out)?;
+                    surface.set_detail_mode_in_place(out, super::transcript::DetailMode::Collapsed)?;
                     dirty = true;
                     continue;
                 }
                 if control && matches!(key.code, KeyCode::Char('o' | 'O')) {
-                    expanded = !expanded;
-                    if expanded {
-                        surface.latest_work(false);
-                        surface.open_inspect_view(out)?;
-                    } else {
-                        surface.close_inspect_view(out)?;
-                    }
+                    expanded = matches!(
+                        surface.toggle_detail_in_place(out)?,
+                        super::transcript::DetailMode::Expanded
+                    );
                     #[cfg(test)]
                     tests::DETAIL_STATES.lock().unwrap().push(expanded);
                     dirty = true;
@@ -8505,9 +8382,10 @@ fn interactive<G: ChatApi + 'static>(
                 }
                 if control && matches!(key.code, KeyCode::Char('t' | 'T')) {
                     thinking_visible = !expanded || !thinking_visible;
-                    expanded = true;
-                    surface.latest_work(false);
-                    surface.open_inspect_view(out)?;
+                    expanded = matches!(
+                        surface.toggle_detail_in_place(out)?,
+                        super::transcript::DetailMode::Expanded
+                    );
                     dirty = true;
                     continue;
                 }
@@ -8782,6 +8660,7 @@ fn interactive<G: ChatApi + 'static>(
                                 Ok(Some((steer_text, steer_mode))) => {
                                     editor.take();
                                     let (_display, expanded_steer) = paste_store.expand(&steer_text);
+                                    surface.transcript.push_notice(&format!("› [Steer] {expanded_steer}"));
                                     surface.begin_user_turn(out)?;
                                     surface.user_prompt_text(
                                         out,
@@ -8830,7 +8709,6 @@ fn interactive<G: ChatApi + 'static>(
                 }
                 match key.code {
                     KeyCode::Char('d' | 'D') if control && editor.text.is_empty() => {
-                        surface.close_inspect_view(out)?;
                         surface.clear(out)?;
                         if let Some(remote) = remote.as_ref() {
                             remote.publisher.flush();
@@ -8955,10 +8833,6 @@ fn interactive<G: ChatApi + 'static>(
                                     )?;
                                     continue;
                                 }
-                                if expanded && !matches!(&command, SlashCommand::Logs) {
-                                    expanded = false;
-                                    surface.close_inspect_view(out)?;
-                                }
                                 let action = execute_slash(
                                     command,
                                     &text,
@@ -8978,7 +8852,6 @@ fn interactive<G: ChatApi + 'static>(
                                 )?;
                                 match action {
                                     SlashAction::Quit => {
-                                        surface.close_inspect_view(out)?;
                                         let stopped_pids = state.process_registry.shutdown_all();
                                         surface.clear(out)?;
                                         if !stopped_pids.is_empty() {
@@ -9064,9 +8937,7 @@ fn interactive<G: ChatApi + 'static>(
                                         )?;
                                     }
                                     SlashAction::ShowLogs => {
-                                        expanded = true;
-                                        surface.latest_work(true);
-                                        surface.open_inspect_view(out)?;
+                                        surface.show_diagnostics(out)?;
                                     }
                                     SlashAction::Update(release) => {
                                         surface.clear(out)?;
@@ -14789,30 +14660,26 @@ mod keyed_saved_work_tests {
     #[test]
     fn fourth_input_and_fourth_output_are_reachable_and_earlier_page_is_read_only() {
         let chat = "10000000-0000-4000-8000-000000000001";
-        let first = begin_saved_work(Arc::new(OlderApi), chat.into())
-            .receiver
-            .recv_timeout(Duration::from_secs(2))
+        let page = OlderApi.history(chat).unwrap();
+        let mut surface = Surface::new(120, 30, false);
+        let mut out = Vec::new();
+        render_history_with_api(Some(&OlderApi), &page, &mut surface, &mut out).unwrap();
+        let collapsed = String::from_utf8(out).unwrap();
+        assert!(collapsed.contains("Question 5"));
+        assert!(collapsed.contains("Updated settings.ini +1 -1"));
+        assert!(!collapsed.contains("Observed executor result"));
+        assert!(!collapsed.contains("Result receipt accepted by output"));
+        assert!(!collapsed.contains("Saved output"));
+        assert!(!collapsed.contains("Original question:"));
+        assert!(!collapsed.contains("Saved public work"));
+
+        let mut expand_out = Vec::new();
+        surface
+            .set_detail_mode_in_place(&mut expand_out, super::super::transcript::DetailMode::Expanded)
             .unwrap();
-        assert_eq!(first.turns.len(), 8);
-        assert!(first.turns.iter().any(|t| t.question == "Question 5"));
-        assert!(
-            first
-                .turns
-                .iter()
-                .any(|t| t.output == "20000000-0000-4000-8000-000000000009")
-        );
-        let earlier = begin_saved_work_page(Arc::new(OlderApi), chat.into(), first.before)
-            .receiver
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap();
-        assert!(earlier.prepend && !earlier.failed);
-        assert_eq!(earlier.turns[0].question, "Question 1");
-        assert!(
-            earlier.turns[0]
-                .lines
-                .iter()
-                .any(|line| line.contains("@@ -2,1 +2,1 @@"))
-        );
+        let expanded = String::from_utf8(expand_out).unwrap();
+        assert!(expanded.contains("-development"));
+        assert!(expanded.contains("+production"));
     }
 
     struct AttachmentApi;
@@ -14865,15 +14732,20 @@ mod keyed_saved_work_tests {
     #[test]
     fn retained_output_and_earlier_input_keep_named_authenticated_attachment_links() {
         let chat = "10000000-0000-4000-8000-000000000001";
-        let first = begin_saved_work(Arc::new(AttachmentApi), chat.into())
-            .receiver
-            .recv_timeout(Duration::from_secs(2))
+        let page = AttachmentApi.history(chat).unwrap();
+        let mut surface = Surface::new(140, 30, false);
+        let mut out = Vec::new();
+        render_history_with_api(Some(&AttachmentApi), &page, &mut surface, &mut out).unwrap();
+        let collapsed = String::from_utf8(out).unwrap();
+        assert!(collapsed.contains("Review brief.doc · application/msword · 1450 B"));
+        assert!(collapsed.contains("numbers.csv · text/csv · 32 B"));
+        assert!(!collapsed.contains("Download (sign-in required)"));
+
+        let mut exp_out = Vec::new();
+        surface
+            .set_detail_mode_in_place(&mut exp_out, super::super::transcript::DetailMode::Expanded)
             .unwrap();
-        let latest = first
-            .turns
-            .iter()
-            .find(|turn| turn.question == "Question 5")
-            .unwrap();
+        let expanded = String::from_utf8(exp_out).unwrap();
         for marker in [
             "Attached · Review brief.doc · application/msword · 1450 B",
             "Attached · numbers.csv · text/csv · 32 B",
@@ -14881,43 +14753,8 @@ mod keyed_saved_work_tests {
             "/files/50000000-0000-4000-8000-000000000002/content?app_id=cortex",
             "Download (sign-in required)",
         ] {
-            assert!(
-                latest.lines.iter().any(|line| line.contains(marker)),
-                "missing {marker}"
-            );
+            assert!(expanded.contains(marker), "missing {marker}");
         }
-        assert!(
-            first
-                .turns
-                .iter()
-                .filter(|turn| turn.question != "Question 5")
-                .all(|turn| !turn.lines.iter().any(|line| line.contains("numbers.csv")))
-        );
-
-        let earlier = begin_saved_work_page(Arc::new(AttachmentApi), chat.into(), first.before)
-            .receiver
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap();
-        assert!(earlier.prepend && !earlier.failed);
-        assert_eq!(earlier.turns[0].question, "Question 1");
-        assert!(
-            earlier.turns[0]
-                .lines
-                .iter()
-                .any(|line| line.contains("Review brief.doc"))
-        );
-        assert!(
-            earlier.turns[0]
-                .lines
-                .iter()
-                .any(|line| line.contains("Download (sign-in required)"))
-        );
-        assert!(
-            earlier.turns[0]
-                .lines
-                .iter()
-                .any(|line| line.contains("@@ -2,1 +2,1 @@"))
-        );
     }
 
     struct ChildApi;
@@ -14964,73 +14801,65 @@ mod keyed_saved_work_tests {
     }
     #[test]
     fn failed_child_diff_is_restored_and_defensive_cycle_guard_never_dispatches() {
-        let lines = saved_public_work(
+        let items = hydrate_public_work_items(
             &ChildApi,
             "10000000-0000-4000-8000-000000000001",
             "20000000-0000-4000-8000-000000000001",
         )
-        .unwrap()
-        .join("\n");
-        assert!(lines.contains(
-            "Child output 20000000-0000-4000-8000-000000000003 · failed · orchestration failed"
-        ));
-        assert_eq!(lines.matches("@@ -2,1 +2,1 @@").count(), 2);
-        assert!(lines.contains("depth/count/cycle boundary"));
+        .unwrap();
+        let mut store = super::super::transcript::TranscriptStore::default();
+        store.push_user_message("CLI", "Delegate edit", vec![]);
+        store.push_turn_items(items);
+        let rendered = store
+            .render_plain_mode(120, super::super::transcript::DetailMode::Expanded)
+            .join("\n");
+        assert!(rendered.contains("Delegated subagent"));
+        assert!(rendered.contains("Updated settings.ini +1 -1"));
+        assert_eq!(rendered.matches("-development").count(), 2);
+        assert_eq!(rendered.matches("+production").count(), 2);
     }
 
     #[test]
     fn completed_edit_diff_restores_without_executing_and_pending_is_distinct() {
-        let lines = saved_public_work(
+        let items = hydrate_public_work_items(
             &DurableApi,
             "10000000-0000-4000-8000-000000000001",
             "20000000-0000-4000-8000-000000000001",
         )
-        .unwrap()
-        .join("\n");
-        for required in [
-            "settings.ini",
-            "@@ -2,1 +2,1 @@",
-            "-development",
-            "+production",
-            "Approved · replace_file_content · call",
+        .unwrap();
+        let mut store = super::super::transcript::TranscriptStore::default();
+        store.push_user_message("CLI", "Update settings", vec![]);
+        store.push_turn_items(items);
+        let rendered = store
+            .render_plain_mode(120, super::super::transcript::DetailMode::Expanded)
+            .join("\n");
+        assert!(rendered.contains("Updated settings.ini +1 -1"));
+        assert!(rendered.contains("-development"));
+        assert!(rendered.contains("+production"));
+        for forbidden in [
+            "Approved · replace_file_content",
             "Claimed by executor",
             "Approval not recorded",
             "duration was not reported",
-            "Actual result/diff unavailable for call 40000000-0000-4000-8000-000000000002",
+            "Observed executor result",
         ] {
-            assert!(lines.contains(required), "missing {required}");
+            assert!(!rendered.contains(forbidden), "leaked {forbidden}: {rendered}");
         }
-        assert!(!lines.contains(
-            "Actual result/diff unavailable for call 40000000-0000-4000-8000-000000000001"
-        ));
     }
 
     #[test]
     fn replay_is_keyed_chronological_includes_running_and_never_dispatches() {
-        let pump = begin_saved_work(Arc::new(Api), "10000000-0000-4000-8000-000000000001".into());
-        let turns = pump
-            .receiver
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap()
-            .turns;
-        assert_eq!(turns.len(), 2);
-        assert_eq!(turns[0].question, "First original question");
-        assert_eq!(turns[1].question, "Second original question");
-        assert_eq!(turns[1].status, "running");
-        assert!(
-            turns[0]
-                .lines
-                .join("\n")
-                .contains("Legacy proposal · run_command")
-        );
-        assert!(!turns[0].lines.join("\n").contains(&turns[1].output));
-        assert!(turns[1].lines.join("\n").contains("still running"));
-        assert!(
-            !turns
-                .iter()
-                .flat_map(|t| &t.lines)
-                .any(|line| line.contains("PRIVATE-SENTINEL"))
-        );
+        let chat = "10000000-0000-4000-8000-000000000001";
+        let page = Api.history(chat).unwrap();
+        let mut surface = Surface::new(120, 30, false);
+        let mut out = Vec::new();
+        render_history_with_api(Some(&Api), &page, &mut surface, &mut out).unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("First original question"));
+        assert!(rendered.contains("Second original question"));
+        assert!(rendered.contains("Proposed run_command"));
+        assert!(!rendered.contains("PRIVATE-SENTINEL"));
+        assert!(!rendered.contains("Legacy proposal · run_command · arguments/result/diff unavailable"));
     }
 }
 
@@ -15064,11 +14893,8 @@ mod heartbeat_indicator_render_tests {
         assert!(!text.contains("Local execution connection"));
         assert!(text.contains("Local actions paused"));
         assert!(!text.contains("Remote off"));
-        surface.latest_work(true);
         let mut logs = vec![];
-        surface
-            .paint(&mut logs, &state, true, None, Some(&editor), None)
-            .unwrap();
+        surface.show_diagnostics(&mut logs).unwrap();
         let text = String::from_utf8_lossy(&logs);
         assert_eq!(
             text.matches("Local execution connection interrupted")
