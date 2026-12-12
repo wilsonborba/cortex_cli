@@ -1100,7 +1100,7 @@ pub fn activity_lines(
     let mut log = WorkLog::default();
     log.snapshot(state);
     let mut lines = if expanded {
-        log.page(0, height.saturating_sub(4).max(1), 120, false)
+        log.page(0, height.saturating_sub(4).max(1), usize::MAX, false)
     } else {
         vec![]
     };
@@ -2459,17 +2459,6 @@ impl LayoutMetrics {
         };
         let content_width = columns.saturating_sub(margin_width + right_guard).max(1);
         let available_width = margin_width + content_width;
-        let user_band_width = if columns > 96 {
-            content_width.min(92)
-        } else {
-            content_width
-        };
-        let prose_width = if columns > 96 {
-            (margin_width + 92).min(available_width)
-        } else {
-            available_width
-        };
-        let code_width = content_width.min(160);
         Self {
             columns,
             height,
@@ -2480,26 +2469,20 @@ impl LayoutMetrics {
             available_width,
             rule_width: content_width,
             composer_width: content_width,
-            user_band_width,
-            prose_width,
-            code_width,
+            user_band_width: content_width,
+            prose_width: available_width,
+            code_width: content_width,
             footer_width: available_width,
         }
     }
 
-    pub(crate) fn prose_limit_for_indent(&self, indent_width: usize) -> usize {
-        if self.columns > 96 {
-            (indent_width + 92).min(self.available_width)
-        } else {
-            self.available_width
-        }
-        .max(1)
+    pub(crate) fn prose_limit_for_indent(&self, _indent_width: usize) -> usize {
+        self.available_width.max(1)
     }
 
     pub(crate) fn code_width_for_indent(&self, indent_width: usize) -> usize {
         self.columns
             .saturating_sub(indent_width + self.right_guard)
-            .min(160)
             .max(1)
     }
 }
@@ -6598,8 +6581,8 @@ mod recording_row_update_tests {
     }
 
     #[test]
-    fn streaming_prose_never_splits_mid_word_and_caps_wide_columns_at_92() {
-        for (cols, rows) in [(40, 16), (80, 24), (120, 40)] {
+    fn streaming_prose_never_splits_mid_word_and_scales_to_terminal_width() {
+        for (cols, rows) in [(40, 16), (80, 24), (120, 40), (200, 45), (240, 50)] {
             let mut surface = Surface::new(cols, rows, false);
             let mut out = Vec::new();
             surface.begin_assistant_turn(&mut out).unwrap();
@@ -6614,17 +6597,30 @@ mod recording_row_update_tests {
             for word in ["models", "independent", "subagents", "while", "boundaries"] {
                 assert!(rendered.contains(word), "{cols}x{rows} split {word}: {rendered:?}");
             }
-            if cols == 120 {
-                for line in rendered.lines() {
-                    let trimmed = line.trim_end_matches('\r');
-                    assert!(
-                        trimmed.width() <= 96,
-                        "wide prose exceeded 96 cols ({}): {trimmed:?}",
-                        trimmed.width()
-                    );
-                }
+            let max_width = LayoutMetrics::from_terminal(usize::from(cols), usize::from(rows)).available_width;
+            for line in rendered.lines() {
+                let trimmed = line.trim_end_matches('\r');
+                assert!(
+                    trimmed.width() <= max_width,
+                    "prose exceeded {max_width} cols at {cols}x{rows} ({}): {trimmed:?}",
+                    trimmed.width()
+                );
             }
         }
+
+        // At 200x45 (available_width = 198), a 180-char assistant paragraph stays on ONE line.
+        let mut wide = Surface::new(200, 45, false);
+        let mut wide_out = Vec::new();
+        wide.begin_assistant_turn(&mut wide_out).unwrap();
+        let long_para = format!("{} end.", "word ".repeat(35).trim_end());
+        assert!(long_para.len() >= 175 && long_para.len() <= 185);
+        wide.assistant_text(&mut wide_out, &format!("{long_para}\n")).unwrap();
+        wide.flush_responses(&mut wide_out).unwrap();
+        let wide_rendered = String::from_utf8(wide_out).unwrap();
+        assert!(
+            wide_rendered.contains(&format!("  ● {long_para}")),
+            "expected single unwrapped 180-char line at 200 cols: {wide_rendered:?}"
+        );
     }
 
     #[test]
@@ -7200,10 +7196,11 @@ mod recording_row_update_tests {
             assert_eq!(m.available_width, m.margin_width + m.content_width);
             assert_eq!(m.rule_width, m.content_width);
             assert_eq!(m.composer_width, m.content_width);
+            assert_eq!(m.user_band_width, m.content_width);
+            assert_eq!(m.prose_width, m.available_width);
+            assert_eq!(m.code_width, m.content_width);
             assert_eq!(m.footer_width, m.available_width);
-            assert!(m.margin_width + m.user_band_width <= m.available_width);
-            assert!(m.prose_width <= m.available_width);
-            assert!(m.code_width <= m.content_width);
+            assert_eq!(m.prose_limit_for_indent(m.margin_width), m.available_width);
 
             let mut surface = Surface::new(cols as u16, 30, false);
             surface.set_runtime_metadata_full(
@@ -7366,5 +7363,51 @@ mod recording_row_update_tests {
             .unwrap();
         let active_text = String::from_utf8(active_out).unwrap();
         assert!(!active_text.contains("Task progress · 2 of 2"));
+    }
+
+    #[test]
+    fn wide_200_and_240_terminals_align_user_band_prose_code_and_composer_full_width() {
+        for (cols, expected_content, expected_avail) in [(200usize, 196usize, 198usize), (240, 236, 238)] {
+            let m = LayoutMetrics::from_terminal(cols, 45);
+            assert_eq!(m.content_width, expected_content);
+            assert_eq!(m.available_width, expected_avail);
+            assert_eq!(m.user_band_width, expected_content);
+            assert_eq!(m.composer_width, expected_content);
+            assert_eq!(m.rule_width, expected_content);
+            assert_eq!(m.code_width, expected_content);
+            assert_eq!(m.prose_width, expected_avail);
+
+            let mut surface = Surface::new(cols as u16, 45, true);
+            surface.set_truecolor(true);
+            let mut out = Vec::new();
+            surface.begin_user_turn(&mut out).unwrap();
+            surface.user_prompt_text(&mut out, "Full-width user band check").unwrap();
+            let user_plain = crate::core::terminal_text::clean(&String::from_utf8(out).unwrap());
+            let band_row = user_plain
+                .lines()
+                .find(|l| l.contains("› Full-width user band check"))
+                .unwrap();
+            assert_eq!(band_row.width(), 2 + expected_content);
+
+            let mut comp_out = Vec::new();
+            let state = ChatState::default();
+            let editor = Editor::default();
+            surface.paint(&mut comp_out, &state, false, None, Some(&editor), None).unwrap();
+            let comp_plain = crate::core::terminal_text::clean(&String::from_utf8(comp_out).unwrap());
+            let rule_row = comp_plain.lines().find(|l| l.contains("────")).unwrap();
+            assert_eq!(rule_row.chars().filter(|c| *c == '─').count(), expected_content);
+            assert_eq!(rule_row.width(), 2 + expected_content);
+
+            // 180-char code comment stays unbroken at 200/240 cols (no 160-col clamp).
+            let mut code_out = Vec::new();
+            surface.begin_assistant_turn(&mut code_out).unwrap();
+            let comment_180 = format!("// {}", "c".repeat(177));
+            surface
+                .assistant_text(&mut code_out, &format!("```rust\n{comment_180}\n```\n"))
+                .unwrap();
+            surface.flush_responses(&mut code_out).unwrap();
+            let code_plain = crate::core::terminal_text::clean(&String::from_utf8(code_out).unwrap());
+            assert!(code_plain.contains(&comment_180), "code clipped at {cols}: {code_plain:?}");
+        }
     }
 }
