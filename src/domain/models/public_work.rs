@@ -105,7 +105,12 @@ impl WorkPage {
                         || (after == 0 && record.sequence == 0 && record.kind == "legacy_proposal"))
                     && matches!(
                         record.kind.as_str(),
-                        "proposal" | "observed" | "delivery" | "deferred" | "legacy_proposal"
+                        "proposal"
+                            | "observed"
+                            | "delivery"
+                            | "deferred"
+                            | "legacy_proposal"
+                            | "commentary"
                     )
                     && record.tool_name.len() <= 64
                     && !record.tool_name.is_empty()

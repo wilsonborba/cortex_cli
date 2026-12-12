@@ -1271,6 +1271,17 @@ fn active_status(state: &ChatState, elapsed: Option<Duration>, expanded: bool) -
     } else if state.complete {
         Vec::new()
     } else if let Some(time) = elapsed {
+        let fallback_activity = expanded
+            .then(|| {
+                state
+                    .activity
+                    .iter()
+                    .rev()
+                    .find(|entry| !activity_is_diagnostic(entry))
+                    .map(|entry| activity_summary(entry))
+            })
+            .flatten();
+        let task_owned;
         let task = if state.pending_decision.is_some() {
             "Waiting for your decision"
         } else if state.execution_waiting {
@@ -1281,6 +1292,9 @@ fn active_status(state: &ChatState, elapsed: Option<Duration>, expanded: bool) -
             "Returning tool result"
         } else if let Some(task) = state.task {
             task
+        } else if let Some(summary) = fallback_activity {
+            task_owned = summary;
+            &task_owned
         } else {
             match state.stage.as_str() {
                 "answer" => "Generating response",
@@ -1335,7 +1349,7 @@ impl WorkLog {
     }
 
     fn result(&mut self, entry: &crate::domain::services::chat::OperationTranscriptEntry) {
-        if directory_measurement(entry).is_some() {
+        if super::transcript::directory_measurement(entry).is_some() {
             self.add(&format!("Exact command: {}", entry.target), true);
         }
         self.push(&operation_header(entry));
@@ -1371,6 +1385,7 @@ impl WorkLog {
         }
     }
 
+    #[cfg(test)]
     fn rows(&self, width: usize, diagnostics: bool) -> Vec<(u64, usize, String)> {
         self.lines
             .iter()
@@ -1383,6 +1398,7 @@ impl WorkLog {
             })
             .collect()
     }
+    #[cfg(test)]
     fn anchored_page(
         &self,
         anchor: Option<(u64, usize)>,
@@ -1397,6 +1413,7 @@ impl WorkLog {
             .map(|(_, _, row)| row.clone())
             .collect()
     }
+    #[cfg(test)]
     fn anchor_end(rows: &[(u64, usize, String)], anchor: Option<(u64, usize)>) -> usize {
         match anchor {
             None => rows.len(),
@@ -1406,6 +1423,7 @@ impl WorkLog {
                 .map_or(0, |index| index + 1),
         }
     }
+    #[cfg(test)]
     fn move_anchor(
         &self,
         anchor: Option<(u64, usize)>,
@@ -1635,7 +1653,7 @@ fn context_coverage_details(text: &str) -> Option<serde_json::Value> {
 
 fn operation_verb(entry: &crate::domain::services::chat::OperationTranscriptEntry) -> String {
     match (entry.kind.as_str(), entry.status.as_str()) {
-        ("Command", "Denied" | "Not executed" | "Not run") => "Skipped command".to_owned(),
+        ("Command", "Denied" | "Not executed" | "Not run" | "Cancelled") => "Skipped command".to_owned(),
         ("Command", "Outcome unknown") => "Command outcome unknown".to_owned(),
         ("Command", "Stopped at time limit") => "Stopped command".to_owned(),
         ("Command", _) => {
@@ -1652,100 +1670,21 @@ fn operation_verb(entry: &crate::domain::services::chat::OperationTranscriptEntr
             if entry.output.contains("@@ -0,0") {
                 "Created".to_owned()
             } else {
-                "Edited".to_owned()
+                "Updated".to_owned()
             }
         }
         ("File change", _) => "Proposed".to_owned(),
         ("Process status", _) => "Checked process".to_owned(),
         ("Process stop", _) => "Stopped process".to_owned(),
+        ("Web search", _) => "Searched web".to_owned(),
+        ("Memory search", _) => "Searched memory".to_owned(),
+        ("Account query", _) => "Queried account".to_owned(),
         ("Search", _) => "Searched".to_owned(),
         ("Read", _) => "Read".to_owned(),
         _ => clean(&entry.kind),
     }
 }
 
-fn directory_measurement(
-    entry: &crate::domain::services::chat::OperationTranscriptEntry,
-) -> Option<serde_json::Value> {
-    if entry.kind != "Command" || !entry.output.starts_with("exit code: 0\n") {
-        return None;
-    }
-    let (_, rest) = entry.output.split_once("stdout:\n")?;
-    let raw = rest.split_once("\nstderr:\n").map_or(rest, |x| x.0);
-    let data: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
-    (data["requested_path"].is_string()
-        && data["regular_files"].is_u64()
-        && data["regular_file_bytes"].is_u64()
-        && data["complete"].is_boolean()
-        && data["byte_semantics"].is_string())
-    .then_some(data)
-}
-fn measurement_lines(data: &serde_json::Value) -> Vec<String> {
-    let mut rows = vec![
-        format!(
-            "Directory: {}",
-            data["requested_path"].as_str().unwrap_or("")
-        ),
-        format!(
-            "{} regular files · {} bytes of file content",
-            data["regular_files"], data["regular_file_bytes"]
-        ),
-        format!(
-            "Coverage: {} · {} unreadable or changed entries",
-            if data["complete"] == true {
-                "complete"
-            } else {
-                "incomplete"
-            },
-            data["unreadable_or_changed_entries"].as_u64().unwrap_or(0)
-        ),
-        format!(
-            "{} subdirectories · {} symlinks (descendants not followed)",
-            data["directories_excluding_root"].as_u64().unwrap_or(0),
-            data["symlinks"].as_u64().unwrap_or(0)
-        ),
-        "Bytes are logical file lengths, not allocated disk usage.".into(),
-    ];
-    if data["root_symlink_resolved"] == true {
-        rows.push(format!(
-            "Root symlink resolved to {}",
-            data["resolved_path"].as_str().unwrap_or("")
-        ));
-    }
-    for item in data["largest_files"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .take(5)
-    {
-        rows.push(format!(
-            "Large file: {} · {} bytes",
-            item["path"].as_str().unwrap_or(""),
-            item["bytes"].as_u64().unwrap_or(0)
-        ));
-    }
-    for error in data["error_examples"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(serde_json::Value::as_str)
-        .take(5)
-    {
-        rows.push(format!("Coverage limit: {error}"));
-    }
-    for limit in data["coverage_limits"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(serde_json::Value::as_str)
-        .take(5)
-    {
-        rows.push(format!("Coverage limit: {limit}"));
-    }
-    rows.into_iter()
-        .map(|row| crate::core::terminal_text::tool_display(&row))
-        .collect()
-}
 fn inspection_root(request: &crate::domain::models::tools::ToolRequest) -> Option<&str> {
     let argv = request.arguments["argv"].as_array()?;
     (argv.len() == 4
@@ -1762,59 +1701,7 @@ fn inspection_root(request: &crate::domain::models::tools::ToolRequest) -> Optio
 fn operation_output_lines(
     entry: &crate::domain::services::chat::OperationTranscriptEntry,
 ) -> Vec<String> {
-    if super::transcript::is_no_matches_output(entry).is_some() {
-        return Vec::new();
-    }
-    if let Some(data) = directory_measurement(entry) {
-        return measurement_lines(&data);
-    }
-    let mut removed_line = 0usize;
-    let mut added_line = 0usize;
-    entry
-        .output
-        .lines()
-        .filter(|line| {
-            !line.starts_with("outcome_kind: ")
-                && *line != "status: NoMatches"
-                && (entry.kind != "File change"
-                    || (*line != "File change applied." && !line.starts_with("Updated ")))
-        })
-        .map(|line| {
-            if entry.kind == "File change" {
-                if line.starts_with("@@ -") {
-                    let mut positions = line.trim_start_matches("@@ ").split_whitespace();
-                    removed_line = positions
-                        .next()
-                        .and_then(|s| s.strip_prefix('-'))
-                        .and_then(|s| s.split(',').next())
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(0);
-                    added_line = positions
-                        .next()
-                        .and_then(|s| s.strip_prefix('+'))
-                        .and_then(|s| s.split(',').next())
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(0);
-                } else if line.starts_with("- ") && removed_line > 0 {
-                    let result = format!("{removed_line:>4} {line}");
-                    removed_line += 1;
-                    return result;
-                } else if line.starts_with("+ ") && added_line > 0 {
-                    let result = format!("{added_line:>4} {line}");
-                    added_line += 1;
-                    return result;
-                } else if line.starts_with("  ") && added_line > 0 {
-                    let result = format!("{added_line:>4} {line}");
-                    if removed_line > 0 {
-                        removed_line += 1;
-                    }
-                    added_line += 1;
-                    return result;
-                }
-            }
-            line.to_owned()
-        })
-        .collect()
+    super::transcript::operation_output_lines(entry)
 }
 
 fn operation_branch_prefix(entry: &crate::domain::services::chat::OperationTranscriptEntry) -> &'static str {
@@ -1827,29 +1714,9 @@ fn operation_branch_prefix(entry: &crate::domain::services::chat::OperationTrans
     }
 }
 
-fn operation_outcome_prefix(entry: &crate::domain::services::chat::OperationTranscriptEntry) -> &'static str {
-    if entry.depth == 0 {
-        "  ⎿ "
-    } else if entry.is_last_child {
-        "     ⎿ "
-    } else {
-        "  │  ⎿ "
-    }
-}
-
-fn operation_detail_prefix(entry: &crate::domain::services::chat::OperationTranscriptEntry) -> &'static str {
-    if entry.depth == 0 {
-        "    "
-    } else if entry.is_last_child {
-        "       "
-    } else {
-        "  │    "
-    }
-}
-
 fn operation_header(entry: &crate::domain::services::chat::OperationTranscriptEntry) -> String {
     let prefix = operation_branch_prefix(entry);
-    if let Some(data) = directory_measurement(entry) {
+    if let Some(data) = super::transcript::directory_measurement(entry) {
         return format!(
             "{prefix}Inspected directory {} · {}",
             visible_literal(data["requested_path"].as_str().unwrap_or("")),
@@ -2419,18 +2286,6 @@ struct RenderStamp {
     status_row: Option<usize>,
 }
 
-struct DynWrite<'a>(&'a mut dyn Write);
-
-impl io::Write for DynWrite<'_> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LayoutMetrics {
     pub(crate) columns: usize,
@@ -2507,13 +2362,13 @@ pub struct Surface {
     colour: bool,
     truecolor: bool,
     tty_size_sync: bool,
-    inspect_alt_screen: bool,
-    deferred_main_out: Vec<u8>,
     live_turn_finalized: bool,
+    pending_user_source: Option<String>,
     detail_anchor: Option<(u64, usize)>,
     last_panel_stamp: Option<RenderStamp>,
     last_voice_layout: Option<String>,
     last_voice_row: Option<usize>,
+    #[cfg_attr(not(test), allow(dead_code))]
     detail_capacity: usize,
     stats_view: Option<Vec<StatsDisplayLine>>,
     stats_offset: usize,
@@ -2557,9 +2412,8 @@ impl Surface {
             colour,
             truecolor: supports_truecolor(),
             tty_size_sync: false,
-            inspect_alt_screen: false,
-            deferred_main_out: Vec::new(),
             live_turn_finalized: false,
+            pending_user_source: None,
             detail_anchor: None,
             last_panel_stamp: None,
             last_voice_layout: None,
@@ -2609,86 +2463,511 @@ impl Surface {
         self.title.clear();
         self.diagnostics = false;
         self.live_turn_finalized = false;
+        self.pending_user_source = None;
+        self.has_transcript_block = false;
     }
 
-    pub fn inspect_open(&self) -> bool {
-        self.inspect_alt_screen
+    pub fn detail_mode(&self) -> super::transcript::DetailMode {
+        self.transcript.detail_mode()
     }
 
-    pub fn open_inspect_view(&mut self, out: &mut impl Write) -> io::Result<()> {
-        if self.inspect_alt_screen {
-            return Ok(());
-        }
-        self.flush_responses(out)?;
-        self.flush_explored(out)?;
-        self.clear(out)?;
-        execute!(
-            out,
-            crossterm::terminal::EnterAlternateScreen,
-            Clear(ClearType::All),
-            crossterm::cursor::MoveTo(0, 0)
-        )?;
-        self.inspect_alt_screen = true;
-        self.panel_rows = 0;
-        self.panel_cursor_row = 0;
-        self.panel_cursor_column = 0;
-        self.panel_line_widths.clear();
-        self.last_panel_stamp = None;
-        self.last_voice_layout = None;
-        self.last_voice_row = None;
-        Ok(())
-    }
-
-    pub fn close_inspect_view(&mut self, out: &mut impl Write) -> io::Result<()> {
-        if !self.inspect_alt_screen {
-            return Ok(());
-        }
-        execute!(out, crossterm::terminal::LeaveAlternateScreen)?;
-        self.inspect_alt_screen = false;
-        self.panel_rows = 0;
-        self.panel_cursor_row = 0;
-        self.panel_cursor_column = 0;
-        self.panel_line_widths.clear();
-        self.last_panel_stamp = None;
-        self.last_voice_layout = None;
-        self.last_voice_row = None;
-        if !self.deferred_main_out.is_empty() {
-            let deferred = std::mem::take(&mut self.deferred_main_out);
-            out.write_all(&deferred)?;
-            out.flush()?;
-        }
-        Ok(())
-    }
-
-    fn with_main_transcript_sink(
+    pub fn toggle_detail_in_place(
         &mut self,
         out: &mut impl Write,
-        body: impl FnOnce(&mut Self, &mut DynWrite<'_>) -> io::Result<()>,
+    ) -> io::Result<super::transcript::DetailMode> {
+        let next = match self.transcript.detail_mode() {
+            super::transcript::DetailMode::Collapsed => super::transcript::DetailMode::Expanded,
+            super::transcript::DetailMode::Expanded => super::transcript::DetailMode::Collapsed,
+        };
+        self.set_detail_mode_in_place(out, next)?;
+        Ok(next)
+    }
+
+    pub fn set_detail_mode_in_place(
+        &mut self,
+        out: &mut impl Write,
+        mode: super::transcript::DetailMode,
     ) -> io::Result<()> {
-        if !self.inspect_alt_screen {
-            return body(self, &mut DynWrite(out));
+        self.flush_responses(out)?;
+        self.transcript.flush_explored();
+        self.clear(out)?;
+        self.transcript.set_detail_mode(mode);
+        self.reset_streaming_cursors();
+        out.write_all(b"\x1b[?2026h")?;
+        queue!(
+            out,
+            Clear(ClearType::All),
+            Clear(ClearType::Purge),
+            crossterm::cursor::MoveTo(0, 0)
+        )?;
+        self.render_transcript_inner(out)?;
+        out.write_all(b"\x1b[?2026l")?;
+        out.flush()
+    }
+
+    fn reset_streaming_cursors(&mut self) {
+        self.response = Markdown::default();
+        self.child_response = Markdown::default();
+        self.word_buffer.clear();
+        self.in_fenced_code = false;
+        self.fence_line_buf.clear();
+        self.code_line_prefix.clear();
+        self.active_code_lang = None;
+        self.prose_wrap = false;
+        self.message_indent.clear();
+        self.message_band = false;
+        self.line.clear();
+        self.has_transcript_block = false;
+    }
+
+    pub fn render_transcript(&mut self, out: &mut impl Write) -> io::Result<()> {
+        self.clear(out)?;
+        self.reset_streaming_cursors();
+        self.render_transcript_inner(out)?;
+        out.flush()
+    }
+
+    fn render_transcript_inner(&mut self, out: &mut impl Write) -> io::Result<()> {
+        let turns = self.transcript.turns.clone();
+        let mode = self.transcript.detail_mode();
+        for turn in &turns {
+            let source = if turn.source.is_empty() {
+                "CLI"
+            } else {
+                turn.source.as_str()
+            };
+            let marker = match source {
+                "CLI" => "›".to_owned(),
+                other => format!("{other} ›"),
+            };
+            self.begin_turn_rendered(out, &marker, true, false)?;
+            self.user_prompt_rendered(out, &turn.user_text)?;
+            for label in &turn.attachments {
+                write!(out, "  ↳ {label}\r\n")?;
+                self.has_transcript_block = true;
+            }
+            if mode == super::transcript::DetailMode::Expanded {
+                let width = self.layout().available_width;
+                let theme = self.surface_theme();
+                for link in &turn.attachment_links {
+                    for row in wrapped_indented(&format!("    {}", clean(link)), width) {
+                        if self.colour {
+                            queue!(
+                                out,
+                                SetForegroundColor(semantic_color(
+                                    theme,
+                                    |t| t.chrome,
+                                    Color::DarkGrey
+                                ))
+                            )?;
+                        }
+                        write!(out, "{row}\r\n")?;
+                        if self.colour {
+                            queue!(out, ResetColor)?;
+                        }
+                        self.has_transcript_block = true;
+                    }
+                }
+            }
+            for item in &turn.items {
+                self.render_turn_item_inner(out, item, mode)?;
+            }
+            if let Some(open) = &turn.open_explored {
+                self.render_explored_group_inner(out, open, mode)?;
+            }
+            if let Some((outcome, elapsed_ms)) = turn.completion {
+                let summary = super::transcript::format_turn_outcome_line(outcome, elapsed_ms);
+                let theme = self.surface_theme();
+                let render_state = ChatState::default();
+                write!(out, "\r\n")?;
+                render_activity_line(out, &summary, &render_state, theme, self.colour)?;
+                write!(out, "\r\n")?;
+                self.has_transcript_block = true;
+            }
         }
-        let saved_panel_rows = self.panel_rows;
-        let saved_cursor_row = self.panel_cursor_row;
-        let saved_cursor_col = self.panel_cursor_column;
-        let saved_widths = std::mem::take(&mut self.panel_line_widths);
-        let saved_stamp = self.last_panel_stamp.take();
-        self.inspect_alt_screen = false;
-        self.panel_rows = 0;
-        let mut deferred = std::mem::take(&mut self.deferred_main_out);
-        let result = body(self, &mut DynWrite(&mut deferred));
-        self.deferred_main_out = deferred;
-        self.inspect_alt_screen = true;
-        self.panel_rows = saved_panel_rows;
-        self.panel_cursor_row = saved_cursor_row;
-        self.panel_cursor_column = saved_cursor_col;
-        self.panel_line_widths = saved_widths;
-        self.last_panel_stamp = saved_stamp;
-        result
+        Ok(())
+    }
+
+    fn render_turn_item_inner(
+        &mut self,
+        out: &mut impl Write,
+        item: &super::transcript::TurnItem,
+        mode: super::transcript::DetailMode,
+    ) -> io::Result<()> {
+        use super::transcript::TurnItem;
+        match item {
+            TurnItem::Commentary { text } => {
+                let theme = self.surface_theme();
+                super::transcript::render_commentary_bold(
+                    out,
+                    text,
+                    self.layout().available_width,
+                    self.colour,
+                    theme,
+                )?;
+                self.has_transcript_block = true;
+            }
+            TurnItem::ExploredGroup { items } => {
+                self.render_explored_group_inner(out, items, mode)?;
+            }
+            TurnItem::Action(action) => {
+                self.render_action_item_inner(out, action, mode)?;
+            }
+            TurnItem::AssistantResponse { text } => {
+                self.response = Markdown::default();
+                self.active_code_lang = None;
+                self.begin_turn_rendered(out, "●", false, false)?;
+                let chunks = self.response.push(&format!("{}\n", clean(text)));
+                self.response_chunks(out, chunks)?;
+                self.flush_responses_inner(out)?;
+                self.has_transcript_block = true;
+            }
+            TurnItem::Notice { text } => {
+                self.message_indent.clear();
+                self.message_band = false;
+                self.raw_text(out, &format!("\n  {}\n", clean(text)))?;
+                self.has_transcript_block = true;
+            }
+            TurnItem::Error { message } => {
+                self.error_inner(out, message)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn render_explored_group_inner(
+        &mut self,
+        out: &mut impl Write,
+        items: &[super::transcript::ExploredEntry],
+        mode: super::transcript::DetailMode,
+    ) -> io::Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let theme = self.surface_theme();
+        let render_state = ChatState::default();
+        let rows = super::transcript::format_explored_group_lines_mode(
+            items,
+            self.layout().available_width,
+            mode,
+        );
+        if self.has_transcript_block {
+            write!(out, "\r\n")?;
+        }
+        for row in rows {
+            write!(out, "\r\n")?;
+            render_activity_line(out, &row, &render_state, theme, self.colour)?;
+        }
+        write!(out, "\r\n")?;
+        self.has_transcript_block = true;
+        Ok(())
+    }
+
+    fn render_action_item_inner(
+        &mut self,
+        out: &mut impl Write,
+        item: &super::transcript::ActionItem,
+        mode: super::transcript::DetailMode,
+    ) -> io::Result<()> {
+        let theme = self.surface_theme();
+        let max_width = self.layout().code_width;
+        write!(out, "\r\n")?;
+        self.render_action_item_recursive(out, item, mode, theme, max_width, "  ")?;
+        write!(out, "\r\n")?;
+        self.has_transcript_block = true;
+        Ok(())
+    }
+
+    fn render_action_item_recursive(
+        &self,
+        out: &mut impl Write,
+        item: &super::transcript::ActionItem,
+        mode: super::transcript::DetailMode,
+        theme: Option<ThemeColors>,
+        max_width: usize,
+        indent: &str,
+    ) -> io::Result<()> {
+        use super::transcript::{DetailMode, ToolBlockStatus};
+        let fg = |pick: fn(ThemeColors) -> Color, fallback: Color| {
+            self.colour.then(|| semantic_color(theme, pick, fallback))
+        };
+        let bullet = if item.depth == 0 {
+            format!("{indent}• ")
+        } else if item.is_last_child {
+            format!("{indent}└─ ")
+        } else {
+            format!("{indent}├─ ")
+        };
+        let sub_indent = if item.depth == 0 {
+            format!("{indent}  ")
+        } else if item.is_last_child {
+            format!("{indent}   ")
+        } else {
+            format!("{indent}│  ")
+        };
+
+        let bullet_color = match item.status {
+            ToolBlockStatus::Failure => fg(|t| t.failure, Color::Red),
+            ToolBlockStatus::BackgroundRunning => fg(|t| t.success, Color::Green),
+            _ => fg(|t| t.chrome, Color::DarkGrey),
+        };
+        let dur = item
+            .duration_ms
+            .filter(|ms| *ms > 0)
+            .map(|ms| format!(" · {}", crate::core::duration::milliseconds(ms)))
+            .unwrap_or_default();
+        let title_str = clipped(&format!("{}{dur}", item.title), max_width.saturating_sub(bullet.width()).max(1));
+
+        write!(out, "\r\n")?;
+        if let Some(c) = bullet_color {
+            queue!(out, SetForegroundColor(c))?;
+        }
+        write!(out, "{bullet}")?;
+        if self.colour {
+            queue!(out, ResetColor, SetAttribute(Attribute::Bold))?;
+        }
+        write!(out, "{title_str}")?;
+        if self.colour {
+            queue!(out, SetAttribute(Attribute::Reset))?;
+        }
+
+        let muted = fg(|t| t.chrome, Color::DarkGrey);
+        if mode == DetailMode::Expanded {
+            if let Some(dir) = item.working_dir.as_deref() {
+                write!(out, "\r\n")?;
+                if let Some(c) = muted {
+                    queue!(out, SetForegroundColor(c))?;
+                }
+                write!(
+                    out,
+                    "{}",
+                    clipped(&format!("{sub_indent}│ Working directory: {dir}"), max_width)
+                )?;
+                if self.colour {
+                    queue!(out, ResetColor)?;
+                }
+            }
+            if let Some(ms) = item.duration_ms.filter(|ms| *ms > 0) {
+                write!(out, "\r\n")?;
+                if let Some(c) = muted {
+                    queue!(out, SetForegroundColor(c))?;
+                }
+                write!(
+                    out,
+                    "{}",
+                    clipped(
+                        &format!(
+                            "{sub_indent}│ Duration: {}",
+                            crate::core::duration::milliseconds(ms)
+                        ),
+                        max_width
+                    )
+                )?;
+                if self.colour {
+                    queue!(out, ResetColor)?;
+                }
+            }
+            if let Some(code) = item.exit_code {
+                write!(out, "\r\n")?;
+                if let Some(c) = muted {
+                    queue!(out, SetForegroundColor(c))?;
+                }
+                write!(
+                    out,
+                    "{}",
+                    clipped(&format!("{sub_indent}│ Exit code: {code}"), max_width)
+                )?;
+                if self.colour {
+                    queue!(out, ResetColor)?;
+                }
+            }
+        }
+
+        if !item.outcome.is_empty() {
+            let conn = if mode == DetailMode::Collapsed
+                || (item.detail_lines.is_empty() && item.children.is_empty())
+            {
+                "└"
+            } else {
+                "│"
+            };
+            let outcome_color = match item.status {
+                ToolBlockStatus::Failure => fg(|t| t.failure, Color::Red),
+                ToolBlockStatus::BackgroundRunning | ToolBlockStatus::Success => {
+                    fg(|t| t.success, Color::Green)
+                }
+                ToolBlockStatus::NoMatches | ToolBlockStatus::Neutral => muted,
+            };
+            let prefix = format!("{sub_indent}{conn} ");
+            for (idx, row) in wrapped_indented(&format!("{prefix}{}", item.outcome), max_width)
+                .into_iter()
+                .enumerate()
+            {
+                write!(out, "\r\n")?;
+                if idx == 0
+                    && let Some(rest) = row.strip_prefix(&prefix)
+                {
+                    if let Some(c) = muted {
+                        queue!(out, SetForegroundColor(c))?;
+                    }
+                    write!(out, "{prefix}")?;
+                    if self.colour {
+                        queue!(out, ResetColor)?;
+                    }
+                    if let Some(c) = outcome_color {
+                        queue!(out, SetForegroundColor(c))?;
+                    }
+                    write!(out, "{rest}")?;
+                    if self.colour {
+                        queue!(out, ResetColor)?;
+                    }
+                } else {
+                    if let Some(c) = outcome_color {
+                        queue!(out, SetForegroundColor(c))?;
+                    }
+                    write!(out, "{row}")?;
+                    if self.colour {
+                        queue!(out, ResetColor)?;
+                    }
+                }
+            }
+        }
+
+        let visible_count = match mode {
+            DetailMode::Collapsed => {
+                let limit = if item.is_diff { 7 } else { 3 };
+                item.detail_lines.len().min(limit)
+            }
+            DetailMode::Expanded => item.detail_lines.len(),
+        };
+        let lang = if item.is_diff {
+            detect_language(&item.target)
+        } else {
+            Language::Plain
+        };
+        for (idx, line) in item.detail_lines.iter().take(visible_count).enumerate() {
+            let conn = if mode == DetailMode::Expanded
+                && idx + 1 == item.detail_lines.len()
+                && item.children.is_empty()
+            {
+                "└"
+            } else {
+                "│"
+            };
+            let line_prefix = format!("{sub_indent}{conn} ");
+            if item.is_diff
+                && let Some((gutter, added, code)) = parse_diff_line(line.trim_start())
+            {
+                write!(out, "\r\n")?;
+                if let Some(c) = muted {
+                    queue!(out, SetForegroundColor(c))?;
+                }
+                write!(out, "{line_prefix}")?;
+                if let Some(num) = gutter {
+                    write!(out, "{num:>4} ")?;
+                }
+                if self.colour {
+                    let (fg_color, bg_color) = if let Some(theme) = theme {
+                        (
+                            if added { theme.success } else { theme.failure },
+                            Some(if added { theme.added } else { theme.removed }),
+                        )
+                    } else {
+                        (if added { Color::Green } else { Color::Red }, None)
+                    };
+                    if let Some(bg) = bg_color {
+                        queue!(out, SetBackgroundColor(bg))?;
+                    }
+                    queue!(out, SetForegroundColor(fg_color))?;
+                    write!(out, "{}", if added { "+ " } else { "- " })?;
+                    render_diff_code(out, code, lang, true, Some(fg_color), bg_color)?;
+                } else {
+                    write!(out, "{}{code}", if added { "+ " } else { "- " })?;
+                }
+                continue;
+            }
+            for row in wrapped_indented(&format!("{line_prefix}{}", clean(line)), max_width) {
+                write!(out, "\r\n")?;
+                if let Some(c) = muted {
+                    queue!(out, SetForegroundColor(c))?;
+                }
+                write!(out, "{row}")?;
+                if self.colour {
+                    queue!(out, ResetColor)?;
+                }
+            }
+        }
+        if mode == DetailMode::Collapsed && item.detail_lines.len() > visible_count {
+            let remaining = item.detail_lines.len() - visible_count;
+            write!(out, "\r\n")?;
+            if let Some(c) = muted {
+                queue!(out, SetForegroundColor(c))?;
+            }
+            write!(
+                out,
+                "{}",
+                clipped(
+                    &format!("{sub_indent}└ … +{remaining} lines · Ctrl+O to expand"),
+                    max_width
+                )
+            )?;
+            if self.colour {
+                queue!(out, ResetColor)?;
+            }
+        }
+
+        for (idx, child) in item.children.iter().enumerate() {
+            let mut child_clone = child.clone();
+            child_clone.depth = item.depth.saturating_add(1).max(1);
+            child_clone.is_last_child = idx + 1 == item.children.len();
+            self.render_action_item_recursive(
+                out,
+                &child_clone,
+                mode,
+                theme,
+                max_width,
+                &sub_indent,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn push_attachment_label(&mut self, display: &str, links: Vec<String>) {
+        self.transcript.push_attachment_label(display, links);
+    }
+
+    pub fn show_diagnostics(&mut self, out: &mut impl Write) -> io::Result<()> {
+        self.flush_responses(out)?;
+        self.clear(out)?;
+        let width = self.layout().available_width;
+        let theme = self.surface_theme();
+        let rows = self.work.page(0, 40, width, true);
+        write!(out, "\r\n")?;
+        if self.colour {
+            queue!(
+                out,
+                SetForegroundColor(semantic_color(theme, |t| t.path, Color::Cyan)),
+                SetAttribute(Attribute::Bold)
+            )?;
+        }
+        write!(out, "  Session logs")?;
+        if self.colour {
+            queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
+        }
+        if rows.is_empty() {
+            write!(out, "\r\n  No diagnostics recorded yet.\r\n")?;
+        } else {
+            for row in rows {
+                write!(out, "\r\n{}", clipped(&row, width))?;
+            }
+            write!(out, "\r\n")?;
+        }
+        self.has_transcript_block = true;
+        out.flush()
     }
 
     pub fn resume_list(&mut self, out: &mut impl Write, menu: &str) -> io::Result<()> {
-        self.with_main_transcript_sink(out, |surface, sink| surface.resume_list_inner(sink, menu))
+        self.resume_list_inner(out, menu)
     }
 
     fn resume_list_inner(&mut self, out: &mut impl Write, menu: &str) -> io::Result<()> {
@@ -2865,7 +3144,7 @@ impl Surface {
     /// Word-wrap human settings/help prose only. Tool argv, paths, code and
     /// diffs keep their existing literal renderers and underlying payloads.
     pub fn prose(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
-        self.with_main_transcript_sink(out, |surface, sink| surface.prose_inner(sink, text))
+        self.prose_inner(out, text)
     }
 
     fn prose_inner(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
@@ -2889,7 +3168,7 @@ impl Surface {
     }
 
     pub fn text(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
-        self.with_main_transcript_sink(out, |surface, sink| surface.text_inner(sink, text))
+        self.text_inner(out, text)
     }
 
     fn text_inner(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
@@ -2900,12 +3179,18 @@ impl Surface {
     }
 
     pub fn user_prompt_text(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
-        self.with_main_transcript_sink(out, |surface, sink| {
-            surface.user_prompt_text_inner(sink, text)
-        })
+        let source = self
+            .pending_user_source
+            .take()
+            .unwrap_or_else(|| "CLI".to_owned());
+        if !text.starts_with("[Steer] ") {
+            self.transcript
+                .push_user_message(source, text, Vec::new());
+        }
+        self.user_prompt_rendered(out, text)
     }
 
-    fn user_prompt_text_inner(
+    fn user_prompt_rendered(
         &mut self,
         out: &mut impl Write,
         text: &str,
@@ -2971,27 +3256,24 @@ impl Surface {
     }
 
     pub fn assistant_text(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
-        self.with_main_transcript_sink(out, |surface, sink| {
-            let chunks = surface.response.push(text);
-            surface.response_chunks(sink, chunks)
-        })
+        self.transcript.append_assistant_chunk(text);
+        let chunks = self.response.push(text);
+        self.response_chunks(out, chunks)
     }
 
     pub fn child_text(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
-        self.with_main_transcript_sink(out, |surface, sink| {
-            let chunks = surface.child_response.push(text);
-            surface.response_chunks(sink, chunks)
-        })
+        let chunks = self.child_response.push(text);
+        self.response_chunks(out, chunks)
     }
 
     pub fn flush_for_menu(&mut self, out: &mut impl Write) -> io::Result<()> {
         self.flush_responses(out)?;
-        self.with_main_transcript_sink(out, |surface, sink| surface.flush_word_buffer(sink))?;
+        self.flush_word_buffer(out)?;
         self.clear(out)
     }
 
     fn flush_responses(&mut self, out: &mut impl Write) -> io::Result<()> {
-        self.with_main_transcript_sink(out, |surface, sink| surface.flush_responses_inner(sink))
+        self.flush_responses_inner(out)
     }
 
     fn flush_responses_inner(&mut self, out: &mut impl Write) -> io::Result<()> {
@@ -3138,7 +3420,8 @@ impl Surface {
 
     pub fn error(&mut self, out: &mut impl Write, message: &str) -> io::Result<()> {
         self.diagnostic(message);
-        self.with_main_transcript_sink(out, |surface, sink| surface.error_inner(sink, message))
+        self.transcript.push_error(message);
+        self.error_inner(out, message)
     }
 
     fn error_inner(&mut self, out: &mut impl Write, message: &str) -> io::Result<()> {
@@ -3553,32 +3836,16 @@ impl Surface {
     }
 
     pub fn flush_explored(&mut self, out: &mut impl Write) -> io::Result<()> {
-        self.with_main_transcript_sink(out, |surface, sink| surface.flush_explored_inner(sink))
+        self.flush_explored_inner(out)
     }
 
     fn flush_explored_inner(&mut self, out: &mut impl Write) -> io::Result<()> {
-        let Some(block) = self.transcript.flush_explored() else {
-            return Ok(());
-        };
-        let super::transcript::TranscriptBlock::ExploredGroup { items } = block else {
+        let Some(items) = self.transcript.flush_explored() else {
             return Ok(());
         };
         self.clear(out)?;
-        let theme = self.surface_theme();
-        let render_state = ChatState::default();
-        let rows =
-            super::transcript::format_explored_group_lines(&items, self.layout().available_width);
-        if self.has_transcript_block {
-            write!(out, "\r\n")?;
-        }
-        for row in rows {
-            write!(out, "\r\n")?;
-            render_activity_line(out, &row, &render_state, theme, self.colour)?;
-        }
-        write!(out, "\r\n")?;
-        out.flush()?;
-        self.has_transcript_block = true;
-        Ok(())
+        let mode = self.transcript.detail_mode();
+        self.render_explored_group_inner(out, &items, mode)
     }
 
     pub fn complete_turn(&mut self, out: &mut impl Write, elapsed_ms: u64) -> io::Result<()> {
@@ -3604,9 +3871,7 @@ impl Surface {
         outcome: super::transcript::TurnOutcome,
         elapsed_ms: u64,
     ) -> io::Result<()> {
-        self.with_main_transcript_sink(out, |surface, sink| {
-            surface.finish_turn_inner(sink, outcome, elapsed_ms)
-        })
+        self.finish_turn_inner(out, outcome, elapsed_ms)
     }
 
     fn finish_turn_inner(
@@ -3645,9 +3910,7 @@ impl Surface {
         out: &mut impl Write,
         entry: &crate::domain::services::chat::OperationTranscriptEntry,
     ) -> io::Result<()> {
-        self.with_main_transcript_sink(out, |surface, sink| {
-            surface.operation_result_inner(sink, entry)
-        })
+        self.operation_result_inner(out, entry)
     }
 
     fn operation_result_inner(
@@ -3663,63 +3926,19 @@ impl Surface {
         let entry = &entry;
         self.work.result(entry);
         self.flush_responses_inner(out)?;
-        if self.transcript.push_operation(entry).is_none() {
+        if !matches!(entry.kind.as_str(), "Read" | "Search") || entry.depth > 0 {
+            self.flush_explored_inner(out)?;
+        }
+        let Some(item) = self.transcript.push_operation(entry) else {
             // Consecutive depth-0 Read/Search operations group into one live `• Explored` block.
             return Ok(());
-        }
-        self.flush_explored_inner(out)?;
+        };
         self.clear(out)?;
         self.message_indent.clear();
         self.line.clear();
-        let theme = self.surface_theme();
-        let render_state = ChatState {
-            operations: vec![entry.clone()],
-            ..Default::default()
-        };
-        let max_width = self.layout().code_width;
-        let header = operation_header(entry);
-        write!(out, "\r\n")?;
-        render_activity_line(
-            out,
-            &clipped(&header, max_width),
-            &render_state,
-            theme,
-            self.colour,
-        )?;
-        let outcome = format!("{}{}", operation_outcome_prefix(entry), operation_outcome(entry));
-        for row in wrapped_indented(&outcome, max_width) {
-            write!(out, "\r\n")?;
-            render_activity_line(out, &row, &render_state, theme, self.colour)?;
-        }
-        let output_lines = operation_output_lines(entry);
-        let preview_limit = if entry.kind == "File change" { 7 } else { 3 };
-        let preview = output_lines
-            .iter()
-            .take(preview_limit)
-            .collect::<Vec<_>>();
-        let detail_prefix = operation_detail_prefix(entry);
-        for line in &preview {
-            let formatted = format!("{detail_prefix}{}", clean(line));
-            for row in wrapped_indented(&formatted, max_width) {
-                write!(out, "\r\n")?;
-                render_activity_line(out, &row, &render_state, theme, self.colour)?;
-            }
-        }
-        let remaining = output_lines.len().saturating_sub(preview.len());
-        if remaining > 0 {
-            write!(
-                out,
-                "\r\n{}",
-                clipped(
-                    &format!("{detail_prefix}… +{remaining} lines · Ctrl+O to expand"),
-                    max_width
-                )
-            )?;
-        }
-        write!(out, "\r\n")?;
-        out.flush()?;
-        self.has_transcript_block = true;
-        Ok(())
+        let mode = self.transcript.detail_mode();
+        self.render_action_item_inner(out, &item, mode)?;
+        out.flush()
     }
 
     pub fn set_execution_paused(&mut self, paused: bool) {
@@ -3738,17 +3957,18 @@ impl Surface {
     }
 
     pub fn commentary(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
-        self.with_main_transcript_sink(out, |surface, sink| surface.commentary_inner(sink, text))
+        self.commentary_inner(out, text)
     }
 
     fn commentary_inner(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
-        if !self.transcript.push_commentary(text) {
+        if !self.transcript.would_accept_commentary(text) {
             return Ok(());
         }
         let cleaned = clean(text).trim().to_owned();
         self.work.activity(&format!("● {cleaned}"));
         self.flush_responses_inner(out)?;
         self.flush_explored_inner(out)?;
+        self.transcript.push_commentary(&cleaned);
         self.clear(out)?;
         self.message_indent.clear();
         self.line.clear();
@@ -3765,6 +3985,7 @@ impl Surface {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn scroll_details(&mut self, pages: isize) {
         self.detail_anchor = self.work.move_anchor(
             self.detail_anchor,
@@ -3777,6 +3998,7 @@ impl Surface {
 
     /// Older pages are inserted before existing rows. Shift stable row IDs so
     /// the currently visible anchor continues to identify the same text.
+    #[cfg(test)]
     pub fn prepend_work(&mut self, text: &[String]) {
         let rows = text
             .iter()
@@ -3820,9 +4042,7 @@ impl Surface {
         action: &crate::domain::services::chat::PendingOutputAction,
         child: bool,
     ) -> io::Result<()> {
-        self.with_main_transcript_sink(out, |surface, sink| {
-            surface.approval_inner(sink, action, child)
-        })
+        self.approval_inner(out, action, child)
     }
 
     fn approval_inner(
@@ -3989,7 +4209,7 @@ impl Surface {
         out: &mut impl Write,
         pending: &crate::domain::services::chat::PendingDecision,
     ) -> io::Result<()> {
-        self.with_main_transcript_sink(out, |surface, sink| surface.decision_inner(sink, pending))
+        self.decision_inner(out, pending)
     }
 
     fn decision_inner(
@@ -4161,6 +4381,7 @@ impl Surface {
 
     pub fn begin_input_turn(&mut self, out: &mut impl Write, source: &str) -> io::Result<()> {
         self.live_turn_finalized = false;
+        self.pending_user_source = Some(source.to_owned());
         let marker = match source {
             "CLI" => "›".to_owned(),
             other => format!("{other} ›"),
@@ -4182,12 +4403,10 @@ impl Surface {
         user_band: bool,
         labelled: bool,
     ) -> io::Result<()> {
-        self.with_main_transcript_sink(out, |surface, sink| {
-            surface.begin_turn_inner(sink, marker, user_band, labelled)
-        })
+        self.begin_turn_rendered(out, marker, user_band, labelled)
     }
 
-    fn begin_turn_inner(
+    fn begin_turn_rendered(
         &mut self,
         out: &mut impl Write,
         marker: &str,
@@ -4361,9 +4580,6 @@ impl Surface {
         }
         let metrics = self.layout();
         let theme = self.surface_theme();
-        if self.inspect_alt_screen && expanded {
-            return self.paint_inspect_frame(out, state, elapsed, theme, metrics);
-        }
         if state.complete || (editor.is_some() && elapsed.is_none()) {
             self.flush_responses(out)?;
         }
@@ -4436,18 +4652,14 @@ impl Surface {
         }));
         let suggestion_range = suggestion_start..lines.len();
         let footer_start = lines.len();
-        if expanded {
+        let ctrl_o_hint = if expanded {
+            "Ctrl+O collapse"
+        } else {
+            "Ctrl+O expand"
+        };
+        if editor.is_none() && elapsed.is_some() {
             lines.push(clipped(
-                if self.diagnostics {
-                    "    Session logs · PgUp/PgDn · Ctrl+O close"
-                } else {
-                    "    Work · PgUp/PgDn · Ctrl+L earlier · Ctrl+O close"
-                },
-                metrics.available_width,
-            ));
-        } else if editor.is_none() && elapsed.is_some() {
-            lines.push(clipped(
-                "    Ctrl+O work · Ctrl+C stop",
+                &format!("    {ctrl_o_hint} · Ctrl+C stop"),
                 metrics.available_width,
             ));
         }
@@ -4526,9 +4738,9 @@ impl Surface {
             } else if self.awaiting_approval {
                 format!("{hint_indent}Waiting for approval · ↑↓ choose · Enter confirm · Y yes · N no")
             } else if self.execution_paused {
-                format!("{hint_indent}Paused · Enter steer · R resume · Esc cancel · Ctrl+O work")
+                format!("{hint_indent}Paused · Enter steer · R resume · Esc cancel · {ctrl_o_hint}")
             } else if elapsed.is_some() {
-                format!("{hint_indent}Working · Enter steer · Ctrl+P pause · Ctrl+C stop · Ctrl+O work")
+                format!("{hint_indent}Working · Enter steer · Ctrl+P pause · Ctrl+C stop · {ctrl_o_hint}")
             } else if editor.text.contains('\n')
                 || self.columns < 64
                 || cfg!(target_os = "android")
@@ -4540,14 +4752,13 @@ impl Surface {
                 format!("{hint_indent}Enter send   Ctrl+J newline   Hold Space dictate")
             };
             let hint = if suggestion_count == 0
-                && !expanded
                 && elapsed.is_none()
                 && !self.awaiting_approval
             {
                 if self.columns < 64 {
-                    format!("{margin}Ready · Enter send · Ctrl+J · Ctrl+O")
+                    format!("{margin}Ready · Enter send · Ctrl+J · {ctrl_o_hint}")
                 } else {
-                    format!("{hint_indent}Ready · Ctrl+O work · {}", hint.trim_start())
+                    format!("{hint_indent}Ready · {ctrl_o_hint} · {}", hint.trim_start())
                 }
             } else {
                 hint
@@ -4602,39 +4813,12 @@ impl Surface {
             self.height.saturating_sub(1).max(1),
             cursor_physical_row,
         );
-        let mut history_rows = Vec::new();
-        if expanded {
-            self.detail_capacity = self.height.saturating_sub(keep.len() + 1);
-            let fallback;
-            let log = if self.work.lines.is_empty() {
-                fallback = {
-                    let mut log = WorkLog::default();
-                    log.snapshot(state);
-                    log
-                };
-                &fallback
-            } else {
-                &self.work
-            };
-            history_rows = log.anchored_page(
-                self.detail_anchor,
-                self.detail_capacity,
-                metrics.available_width,
-                self.diagnostics,
-            );
-            if history_rows.is_empty() && self.detail_capacity > 0 {
-                history_rows.push("  No work recorded yet.".into());
-            }
-        }
         let spinner_row = has_active_status
             .then(|| keep.iter().position(|index| physical[*index].2 == 0))
-            .flatten()
-            .map(|index| history_rows.len() + index);
+            .flatten();
         let voice_row = voice_logical_row
-            .and_then(|row| keep.iter().position(|index| physical[*index].2 == row))
-            .map(|index| history_rows.len() + index);
-        let mut shown = history_rows.clone();
-        shown.extend(keep.iter().map(|index| physical[*index].0.clone()));
+            .and_then(|row| keep.iter().position(|index| physical[*index].2 == row));
+        let shown: Vec<String> = keep.iter().map(|index| physical[*index].0.clone()).collect();
         let mut layout_hasher = DefaultHasher::new();
         self.columns.hash(&mut layout_hasher);
         self.height.hash(&mut layout_hasher);
@@ -4645,10 +4829,9 @@ impl Surface {
         self.line.hash(&mut layout_hasher);
         cursor.hash(&mut layout_hasher);
         spinner_row.hash(&mut layout_hasher);
-        history_rows.hash(&mut layout_hasher);
         for (idx, item_idx) in keep.iter().enumerate() {
             let item = &physical[*item_idx];
-            if spinner_row == Some(history_rows.len() + idx) {
+            if spinner_row == Some(idx) {
                 "".hash(&mut layout_hasher);
             } else {
                 item.0.hash(&mut layout_hasher);
@@ -4738,11 +4921,6 @@ impl Surface {
             return out.flush();
         }
         self.clear(out)?;
-        for row in &history_rows {
-            write!(out, "\r\n")?;
-            render_activity_line(out, row, state, theme, self.colour)?;
-            physical_widths.push(row.width());
-        }
         for index in &keep {
             let (chunk, banded, _) = &physical[*index];
             let logical = physical[*index].2;
@@ -4804,8 +4982,7 @@ impl Surface {
             }
         }
         let cursor_physical_row = cursor_physical_row
-            .and_then(|row| keep.iter().position(|index| *index == row))
-            .map(|row| row + history_rows.len());
+            .and_then(|row| keep.iter().position(|index| *index == row));
         if let Some((column, _row)) = cursor
             && let Some(last_row) = cursor_physical_row
         {
@@ -4826,152 +5003,6 @@ impl Surface {
         self.last_panel_stamp = Some(stamp);
         self.last_voice_layout = voice_layout;
         self.last_voice_row = voice_row;
-        out.flush()
-    }
-
-    fn paint_inspect_frame(
-        &mut self,
-        out: &mut impl Write,
-        state: &ChatState,
-        elapsed: Option<Duration>,
-        theme: Option<ThemeColors>,
-        metrics: LayoutMetrics,
-    ) -> io::Result<()> {
-        let mut status_lines = active_status(state, elapsed, true);
-        for line in &mut status_lines {
-            *line = clipped(line, metrics.available_width);
-        }
-        let header = if self.diagnostics {
-            "  Session logs"
-        } else {
-            "  Work"
-        };
-        let header = if self.title.is_empty() {
-            clipped(header, metrics.available_width)
-        } else {
-            clipped(
-                &format!("{header} · {}", clean(&self.title)),
-                metrics.available_width,
-            )
-        };
-        let controls = clipped(
-            if self.diagnostics {
-                "  Session logs · PgUp/PgDn · Ctrl+O or Esc close"
-            } else {
-                "  Work · PgUp/PgDn · Ctrl+L earlier · Ctrl+O or Esc close"
-            },
-            metrics.available_width,
-        );
-        let (footer_left, footer_status, _) = self.footer();
-        let footer_line = clipped(&format!("{footer_left}{footer_status}"), metrics.available_width);
-        let chrome_rows = 3 + status_lines.len();
-        self.detail_capacity = metrics.height.saturating_sub(chrome_rows).max(1);
-        let fallback;
-        let log = if self.work.lines.is_empty() {
-            fallback = {
-                let mut log = WorkLog::default();
-                log.snapshot(state);
-                log
-            };
-            &fallback
-        } else {
-            &self.work
-        };
-        let mut history_rows = log.anchored_page(
-            self.detail_anchor,
-            self.detail_capacity,
-            metrics.available_width,
-            self.diagnostics,
-        );
-        if history_rows.is_empty() {
-            history_rows.push(clipped("  No work recorded yet.", metrics.available_width));
-        }
-
-        let mut layout_hasher = DefaultHasher::new();
-        self.columns.hash(&mut layout_hasher);
-        self.height.hash(&mut layout_hasher);
-        self.diagnostics.hash(&mut layout_hasher);
-        self.link.hash(&mut layout_hasher);
-        self.executor_degraded.hash(&mut layout_hasher);
-        header.hash(&mut layout_hasher);
-        history_rows.hash(&mut layout_hasher);
-        controls.hash(&mut layout_hasher);
-        footer_line.hash(&mut layout_hasher);
-        let layout_hash = layout_hasher.finish();
-        let mut full_hasher = DefaultHasher::new();
-        layout_hash.hash(&mut full_hasher);
-        status_lines.hash(&mut full_hasher);
-        let stamp = RenderStamp {
-            hash: full_hasher.finish(),
-            layout_hash,
-            status_row: None,
-        };
-        if self.last_panel_stamp == Some(stamp) {
-            return Ok(());
-        }
-
-        queue!(
-            out,
-            crossterm::cursor::MoveTo(0, 0),
-            Clear(ClearType::All)
-        )?;
-        let mut widths = Vec::new();
-        let palette = theme.unwrap_or_else(|| dark_theme_colors(self.truecolor));
-        if self.colour {
-            queue!(
-                out,
-                SetForegroundColor(palette.path),
-                SetAttribute(Attribute::Bold)
-            )?;
-        }
-        write!(out, "{header}")?;
-        if self.colour {
-            queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
-        }
-        widths.push(header.width());
-        for row in &history_rows {
-            write!(out, "\r\n")?;
-            render_activity_line(out, row, state, theme, self.colour)?;
-            widths.push(row.width());
-        }
-        for row in &status_lines {
-            write!(out, "\r\n")?;
-            render_activity_line(out, row, state, theme, self.colour)?;
-            widths.push(row.width());
-        }
-        write!(out, "\r\n")?;
-        if self.colour {
-            queue!(out, SetForegroundColor(palette.chrome))?;
-        }
-        write!(out, "{controls}")?;
-        if self.colour {
-            queue!(out, ResetColor)?;
-        }
-        widths.push(controls.width());
-        write!(out, "\r\n{footer_left}")?;
-        if self.colour {
-            let color = if self.executor_degraded {
-                Color::Yellow
-            } else {
-                match self.link {
-                    Some(true) => Color::Green,
-                    Some(false) => Color::Red,
-                    None => Color::DarkGrey,
-                }
-            };
-            queue!(out, SetForegroundColor(color))?;
-        }
-        write!(out, "{footer_status}")?;
-        if self.colour {
-            queue!(out, ResetColor)?;
-        }
-        widths.push(footer_line.width());
-
-        self.panel_rows = widths.len() as u16;
-        self.panel_cursor_row = self.panel_rows.saturating_sub(1);
-        self.panel_cursor_column = widths.last().copied().unwrap_or(0) as u16;
-        self.panel_line_widths = widths;
-        self.last_panel_stamp = Some(stamp);
         out.flush()
     }
 
@@ -6114,7 +6145,7 @@ mod editor_tests {
             target: "ls /tmp · cwd /tmp".into(),
             status: "exit code 0".into(),
             elapsed_ms: 125,
-            output: "exit code: 0\nstdout:\nfixture.txt\nsecond.txt\nstderr:\n".into(),
+            output: "exit code: 0\nstdout:\nfixture.txt\nsecond.txt\nthird.txt\nfourth.txt\nstderr:\n".into(),
             ..Default::default()
         };
         let mut output = Vec::new();
@@ -6175,7 +6206,8 @@ mod editor_tests {
             assert!(!history.contains(secret));
         }
         assert!(visible.contains("[redacted]"));
-        assert!(history.contains("exit code: 1"));
+        assert!(visible.contains("exit 1"));
+        assert!(history.contains("exit 1"));
         assert!(entry.output.contains("fixture-bearer-secret"));
     }
 
@@ -6638,10 +6670,10 @@ mod recording_row_update_tests {
         surface.operation_result(&mut out, &entry).unwrap();
         let rendered = String::from_utf8(out).unwrap();
         assert!(!rendered.contains('\u{1b}'));
-        assert!(rendered.contains("• Edited src/main.rs"));
-        assert!(rendered.contains("⎿ Applied · +1 -1"));
+        assert!(rendered.contains("• Updated src/main.rs +1 -1"));
+        assert!(rendered.contains("└ Applied · +1 -1"));
         assert!(!rendered.contains("File change applied."));
-        assert_eq!(rendered.matches("Edited src/main.rs").count(), 1);
+        assert_eq!(rendered.matches("Updated src/main.rs").count(), 1);
         assert!(rendered.contains("  11 - let b = 2;"));
         assert!(rendered.contains("  11 + let b = 3;"));
     }
@@ -6764,6 +6796,7 @@ mod recording_row_update_tests {
             depth: 1,
             parent_call_id: Some("10000000-0000-4000-8000-000000000001".into()),
             is_last_child: false,
+            ..Default::default()
         };
         let last = crate::domain::services::chat::OperationTranscriptEntry {
             kind: "Command".into(),
@@ -6774,15 +6807,16 @@ mod recording_row_update_tests {
             depth: 1,
             parent_call_id: Some("10000000-0000-4000-8000-000000000001".into()),
             is_last_child: true,
+            ..Default::default()
         };
         let mut out = Vec::new();
         surface.operation_result(&mut out, &first).unwrap();
         surface.operation_result(&mut out, &last).unwrap();
         let rendered = String::from_utf8(out).unwrap();
         assert!(rendered.contains("  ├─ Read Cargo.toml"));
-        assert!(rendered.contains("  │  ⎿ 1 line"));
+        assert!(rendered.contains("  │  └ 1 line"));
         assert!(rendered.contains("  └─ Ran cargo test"));
-        assert!(rendered.contains("     ⎿ exit 0"));
+        assert!(rendered.contains("     └ exit 0"));
     }
 
     #[test]
@@ -6920,7 +6954,7 @@ mod recording_row_update_tests {
             .unwrap();
         let rendered = String::from_utf8(out).unwrap();
         assert!(rendered.contains("• Ran lsof -i :8080"));
-        assert!(rendered.contains("⎿ No matching process found."));
+        assert!(rendered.contains("└ No matching process found."));
         assert!(!rendered.contains("exit code 1"));
         assert!(!rendered.contains("exit code: 1"));
         assert!(!rendered.contains("stdout:"));
@@ -7259,53 +7293,95 @@ mod recording_row_update_tests {
     }
 
     #[test]
-    fn inspect_alt_screen_preserves_chronological_main_order_across_toggle() {
-        let mut surface = Surface::new(80, 24, false);
+    fn in_place_ctrl_o_expands_and_collapses_same_chronological_transcript() {
+        use super::super::transcript::DetailMode;
+        let mut surface = Surface::new(100, 30, false);
         let mut out = Vec::new();
         let state = ChatState::default();
         let editor = Editor::default();
 
         surface.begin_user_turn(&mut out).unwrap();
         surface.user_prompt_text(&mut out, "First question").unwrap();
+        surface.commentary(&mut out, "Inspecting project config").unwrap();
+        surface
+            .operation_result(
+                &mut out,
+                &crate::domain::services::chat::OperationTranscriptEntry {
+                    kind: "Read".into(),
+                    target: "Cargo.toml".into(),
+                    status: "Returned".into(),
+                    elapsed_ms: 5,
+                    output: "1: [package]\n2: name = \"cortex\"".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        surface
+            .operation_result(
+                &mut out,
+                &crate::domain::services::chat::OperationTranscriptEntry {
+                    kind: "Command".into(),
+                    target: "ls -la".into(),
+                    status: "exit code 0".into(),
+                    elapsed_ms: 18,
+                    output: "exit code: 0\nstdout:\na\nb\nc\nd\ne\nstderr:\n".into(),
+                    working_dir: Some("/tmp/demo".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         surface.begin_assistant_turn(&mut out).unwrap();
         surface.assistant_text(&mut out, "First answer.\n").unwrap();
-        surface.work("earlier-log-entry");
+        surface
+            .finish_live_turn(&mut out, super::super::transcript::TurnOutcome::Completed, 1200)
+            .unwrap();
         surface.paint(&mut out, &state, false, None, Some(&editor), None).unwrap();
 
-        // Enter Ctrl+O inspect view on alternate screen.
-        let before_alt = out.len();
-        surface.open_inspect_view(&mut out).unwrap();
-        assert!(surface.inspect_open());
+        let collapsed_live = String::from_utf8(out.clone()).unwrap();
+        assert!(collapsed_live.contains("• Explored"));
+        assert!(collapsed_live.contains("• Ran ls -la"));
+        assert!(collapsed_live.contains("Ctrl+O to expand"));
+        assert!(collapsed_live.contains("Ctrl+O expand"));
+        assert!(!collapsed_live.contains("Working directory: /tmp/demo"));
+
+        // Expand IN PLACE with Ctrl+O (no ?1049h alternate screen, clears in-place with 2J/3J/H).
+        let before_expand = out.len();
+        assert_eq!(
+            surface.toggle_detail_in_place(&mut out).unwrap(),
+            DetailMode::Expanded
+        );
         surface.paint(&mut out, &state, true, None, Some(&editor), None).unwrap();
-        let alt_slice = String::from_utf8(out[before_alt..].to_vec()).unwrap();
-        assert!(alt_slice.contains("\x1b[?1049h"));
-        assert!(alt_slice.contains("earlier-log-entry"));
+        let expanded_slice = String::from_utf8(out[before_expand..].to_vec()).unwrap();
+        assert!(!expanded_slice.contains("\x1b[?1049h"));
+        assert!(!expanded_slice.contains("Work · PgUp/PgDn"));
+        assert!(expanded_slice.contains("\x1b[2J\x1b[3J"));
+        assert!(expanded_slice.contains("First question"));
+        assert!(expanded_slice.contains("● Inspecting project config"));
+        assert!(expanded_slice.contains("└ Read: Cargo.toml (2 lines)"));
+        assert!(expanded_slice.contains("name = \"cortex\""));
+        assert!(expanded_slice.contains("│ Working directory: /tmp/demo"));
+        assert!(expanded_slice.contains("│ Exit code: 0"));
+        assert!(expanded_slice.contains("First answer."));
+        assert!(expanded_slice.contains("✓ Completed · 1s"));
+        assert!(expanded_slice.contains("Ctrl+O collapse"));
+        let p_q = expanded_slice.find("First question").unwrap();
+        let p_cmd = expanded_slice.find("• Ran ls -la").unwrap();
+        let p_ans = expanded_slice.find("First answer.").unwrap();
+        let p_done = expanded_slice.find("✓ Completed · 1s").unwrap();
+        assert!(p_q < p_cmd && p_cmd < p_ans && p_ans < p_done);
 
-        // Any streaming output while inspect view is open buffers off the alt screen.
-        let before_stream = out.len();
-        surface.begin_assistant_turn(&mut out).unwrap();
-        surface.assistant_text(&mut out, "Second answer.\n").unwrap();
-        surface.finish_live_turn(&mut out, super::super::transcript::TurnOutcome::Completed, 1200).unwrap();
-        assert_eq!(out.len(), before_stream, "must not pollute alternate screen");
-
-        // Leaving inspect view restores main screen and replays deferred output in order.
-        let before_close = out.len();
-        surface.close_inspect_view(&mut out).unwrap();
-        assert!(!surface.inspect_open());
-        let after_close = String::from_utf8(out[before_close..].to_vec()).unwrap();
-        assert!(after_close.contains("\x1b[?1049l"));
-        assert!(after_close.contains("Second answer."));
-        assert!(after_close.contains("✓ Completed · 1s"));
-
-        // Composer paints right below the newest answer on main screen.
-        let before_composer = out.len();
+        // Collapse back IN PLACE with Ctrl+O.
+        let before_collapse = out.len();
+        assert_eq!(
+            surface.toggle_detail_in_place(&mut out).unwrap(),
+            DetailMode::Collapsed
+        );
         surface.paint(&mut out, &state, false, None, Some(&editor), None).unwrap();
-        let full = String::from_utf8(out).unwrap();
-        let pos_ans1 = full.find("First answer.").unwrap();
-        let pos_ans2 = full.find("Second answer.").unwrap();
-        let pos_done = full.find("✓ Completed · 1s").unwrap();
-        let pos_comp = before_composer;
-        assert!(pos_ans1 < pos_ans2 && pos_ans2 < pos_done && pos_done < pos_comp);
+        let collapsed_again = String::from_utf8(out[before_collapse..].to_vec()).unwrap();
+        assert!(!collapsed_again.contains("Working directory: /tmp/demo"));
+        assert!(collapsed_again.contains("• Ran ls -la"));
+        assert!(collapsed_again.contains("First answer."));
+        assert!(collapsed_again.contains("Ctrl+O expand"));
     }
 
     #[test]
