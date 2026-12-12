@@ -1,3 +1,11 @@
+## 0.13.1
+
+- Add rich inline and block terminal Markdown rendering across streaming, `Ctrl+O` expand/collapse, `/resume`, and terminal resize (headings, bold, italic, strikethrough, inline code, blue underlined OSC 8 links without duplicating `url`, nested/ordered/checkbox lists, blockquotes, horizontal rules, syntax-highlighted fenced code blocks, and Unicode box-drawn tables).
+- Clear stale approval, decision, and delegation prompts immediately when the underlying turn or action has expired instead of looping on confirmation errors.
+- Keep `human_messages` synchronized across active steers, child tasks, and pre-accept failures, and retry once from server history on `409` during first-party command-safety checks.
+- Unwrap structured JSON `commentary` payloads stored in `public_work` so resumed conversations show plain commentary text instead of raw JSON objects.
+- Account for wider `Input › ` and `Phone › ` prompt prefixes when wrapping the first line of user messages inside the neutral grey band, and align live permission notices with the standard two-space margin.
+
 ## 0.13.0
 
 - Unify live conversation turns, execution items, assistant answers, and saved history into a chronological `TranscriptStore` rendered directly in place.
