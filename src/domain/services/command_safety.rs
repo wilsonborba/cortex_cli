@@ -71,24 +71,34 @@ pub fn request(
         },
         history,
     };
+    let action_digest = tool.action_digest();
+    request.operation_digest = compute_operation_digest(&action_digest, &tool.call_id, &request)?;
+    Some(request)
+}
+
+fn compute_operation_digest(
+    action_digest: &str,
+    call_id: &str,
+    prepared: &Request,
+) -> Option<String> {
     #[derive(serde::Serialize)]
     struct OperationDigestInput<'a> {
         action_digest: &'a str,
         call_id: &'a str,
         prepared: &'a Request,
     }
-    let action_digest = tool.action_digest();
+    let mut clean_req = prepared.clone();
+    clean_req.operation_digest.clear();
     let bytes = serde_json::to_vec(&OperationDigestInput {
-        action_digest: &action_digest,
-        call_id: &tool.call_id,
-        prepared: &request,
+        action_digest,
+        call_id,
+        prepared: &clean_req,
     })
     .ok()?;
     if bytes.len() > 120000 {
         return None;
     }
-    request.operation_digest = format!("{:x}", Sha256::digest(bytes));
-    Some(request)
+    Some(format!("{:x}", Sha256::digest(bytes)))
 }
 
 #[derive(Clone)]
@@ -97,6 +107,8 @@ pub struct Binding {
     pub chat: String,
     pub output: String,
     pub action: String,
+    pub call_id: String,
+    pub action_digest: String,
 }
 #[derive(Clone)]
 pub struct Result {
@@ -312,15 +324,66 @@ fn fallback(api: Option<&dyn ChatApi>, binding: &Binding, request: &Request) -> 
     if crate::core::terminal_text::tool_display(&data) != data {
         return None;
     }
-    let assessment = api?
-        .assess_command(
-            &binding.remote,
-            &binding.chat,
-            &binding.output,
-            &binding.action,
-            request,
-        )
-        .ok()?;
+    let client = api?;
+    let assessment = match client.assess_command(
+        &binding.remote,
+        &binding.chat,
+        &binding.output,
+        &binding.action,
+        request,
+    ) {
+        Ok(assessment) => assessment,
+        Err(crate::domain::models::chat::ChatFailure::HttpStatus(409))
+            if !binding.call_id.is_empty() && !binding.action_digest.is_empty() =>
+        {
+            let page = client.history(&binding.chat).ok()?;
+            let target_input_id = page
+                .outputs
+                .iter()
+                .find(|o| o.output_id == binding.output)
+                .map(|o| o.input_id.as_str());
+            let slice = match target_input_id {
+                Some(id) => page
+                    .inputs
+                    .iter()
+                    .position(|input| input.input_id == id)
+                    .map(|idx| &page.inputs[idx..])
+                    .unwrap_or(&page.inputs),
+                None => &page.inputs,
+            };
+            let mut synced: Vec<String> = slice
+                .iter()
+                .filter(|input| !input.text.starts_with("[steer:"))
+                .rev()
+                .map(|input| input.text.clone())
+                .collect();
+            if synced.len() > 1024 {
+                let drop = synced.len() - 1024;
+                synced.drain(..drop);
+            }
+            let mut retry_req = request.clone();
+            retry_req.task.human_messages = synced;
+            retry_req.operation_digest = compute_operation_digest(
+                &binding.action_digest,
+                &binding.call_id,
+                &retry_req,
+            )?;
+            let retried = client
+                .assess_command(
+                    &binding.remote,
+                    &binding.chat,
+                    &binding.output,
+                    &binding.action,
+                    &retry_req,
+                )
+                .ok()?;
+            return valid_first_party_assessment(&retried, &retry_req).then(|| Result {
+                summary: retried.summary(),
+                assessment: Some(retried),
+            });
+        }
+        Err(_) => return None,
+    };
     if !valid_first_party_assessment(&assessment, request) {
         return None;
     }
@@ -425,5 +488,165 @@ mod fallback_privacy_tests {
             + r#"","call_id":"01a268aa-501f-7691-849d-d1c2b194195a","prepared":{"schema_version":1,"operation_digest":"","command":{"argv":["echo","ok"],"cwd":"/tmp","execution_kind":"argv"},"task":{"human_messages":["Check echo"]},"history":[]}}"#;
         let expected_digest = format!("{:x}", Sha256::digest(expected_json.as_bytes()));
         assert_eq!(prepared.operation_digest, expected_digest);
+    }
+
+    #[test]
+    fn fallback_syncs_human_messages_from_history_and_retries_once_on_409_conflict() {
+        use crate::domain::models::chat::{
+            ChatFailure, ChatInput, ChatOutput, ChatPage, ChatSummary,
+        };
+        use crate::domain::models::command_safety::ModelOutcome;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        struct ConflictSyncApi {
+            calls: AtomicUsize,
+            expected_digest: String,
+        }
+        impl ChatApi for ConflictSyncApi {
+            fn send(
+                &self,
+                _chat: Option<&str>,
+                _text: &str,
+            ) -> std::result::Result<Box<dyn std::io::Read + Send>, ChatFailure> {
+                unreachable!()
+            }
+            fn chats(&self) -> std::result::Result<Vec<ChatSummary>, ChatFailure> {
+                unreachable!()
+            }
+            fn reconnect(
+                &self,
+                _chat: &str,
+                _output: &str,
+                _after: u64,
+            ) -> std::result::Result<Box<dyn std::io::Read + Send>, ChatFailure> {
+                unreachable!()
+            }
+            fn cancel(&self, _chat: &str, _output: &str) -> std::result::Result<(), ChatFailure> {
+                unreachable!()
+            }
+            fn history(&self, id: &str) -> std::result::Result<ChatPage, ChatFailure> {
+                let chat: ChatSummary = serde_json::from_value(serde_json::json!({
+                    "session_id": id,
+                    "app_id": "cortex",
+                    "title": "Sync",
+                    "updated_at": "t"
+                }))
+                .unwrap();
+                Ok(ChatPage {
+                    input_origins: Default::default(),
+                    input_attachments: Default::default(),
+                    chat,
+                    inputs: vec![
+                        ChatInput {
+                            input_id: "in-3".into(),
+                            text: "Check system info".into(),
+                        },
+                        ChatInput {
+                            input_id: "in-2".into(),
+                            text: "[steer:inject_next_step] check stderr".into(),
+                        },
+                        ChatInput {
+                            input_id: "in-1".into(),
+                            text: "Run uname".into(),
+                        },
+                    ],
+                    outputs: vec![ChatOutput {
+                        output_id: "out-1".into(),
+                        input_id: "in-3".into(),
+                        status: "running".into(),
+                        text: String::new(),
+                        run: None,
+                    }],
+                })
+            }
+            fn assess_command(
+                &self,
+                _remote: &str,
+                _chat: &str,
+                _output: &str,
+                _action: &str,
+                request: &Request,
+            ) -> std::result::Result<Assessment, ChatFailure> {
+                let n = self.calls.fetch_add(1, AtomicOrdering::SeqCst);
+                if n == 0 {
+                    return Err(ChatFailure::HttpStatus(409));
+                }
+                assert_eq!(
+                    request.task.human_messages,
+                    vec!["Run uname".to_owned(), "Check system info".to_owned()]
+                );
+                assert_eq!(request.operation_digest, self.expected_digest);
+                Ok(Assessment {
+                    schema_version: 1,
+                    worker_bundle_sha256: "b".repeat(64),
+                    operation_digest: request.operation_digest.clone(),
+                    location: "first_party".into(),
+                    lancet: ModelOutcome {
+                        model_id: "fingerthief/lancet-nano".into(),
+                        revision: "abcaec3ace31c33f45a142ac9ed982a76888f9da".into(),
+                        status: "ok".into(),
+                        supported: true,
+                        latency_ms: 5.0,
+                        verdict: Some("not_flagged".into()),
+                        risk_logit: None,
+                        ask_logit: None,
+                        unsafe_probability: None,
+                        probabilities: None,
+                        reason: None,
+                    },
+                    shellkeeper: ModelOutcome {
+                        model_id: "hizkifw/shellkeeper-0.6b".into(),
+                        revision: "f18972425907cfaedf9ad6eae8d2606c905b0030".into(),
+                        status: "ok".into(),
+                        supported: true,
+                        latency_ms: 6.0,
+                        verdict: Some("safe".into()),
+                        risk_logit: None,
+                        ask_logit: None,
+                        unsafe_probability: None,
+                        probabilities: None,
+                        reason: None,
+                    },
+                })
+            }
+        }
+
+        let tool = ToolRequest {
+            call_id: "01a268aa-501f-7691-849d-d1c2b194195a".into(),
+            name: ToolName::RunCommand,
+            arguments: serde_json::json!({
+                "argv": ["uname", "-a"],
+                "cwd": "/tmp"
+            }),
+        };
+        let preimage = ActionPreimage::Command {
+            cwd: std::path::PathBuf::from("/tmp"),
+        };
+        let stale_req = request(&tool, &preimage, &["Run uname".into()], &[]).unwrap();
+        let expected_req = request(
+            &tool,
+            &preimage,
+            &["Run uname".into(), "Check system info".into()],
+            &[],
+        )
+        .unwrap();
+        let api = ConflictSyncApi {
+            calls: AtomicUsize::new(0),
+            expected_digest: expected_req.operation_digest,
+        };
+        let binding = Binding {
+            remote: String::new(),
+            chat: "chat-1".into(),
+            output: "out-1".into(),
+            action: String::new(),
+            call_id: tool.call_id.clone(),
+            action_digest: tool.action_digest(),
+        };
+        let res = fallback(Some(&api), &binding, &stale_req).expect("409 retry succeeds");
+        assert_eq!(api.calls.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(
+            compact_badge(res.assessment.as_ref().unwrap()),
+            "First-party · no review flagged"
+        );
     }
 }
