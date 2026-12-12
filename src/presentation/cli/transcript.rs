@@ -1430,6 +1430,28 @@ pub fn public_work_to_turn_items(page: &WorkPage) -> Vec<TurnItem> {
     public_work_page_to_turn_items(page, &HashMap::new())
 }
 
+fn extract_commentary_text(summary: &str, details: &str) -> String {
+    let trimmed_details = details.trim();
+    if trimmed_details.starts_with('{')
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed_details)
+    {
+        for key in ["text", "message", "content", "summary"] {
+            if let Some(text) = value.get(key).and_then(serde_json::Value::as_str) {
+                let cleaned = clean(text).trim().to_owned();
+                if !cleaned.is_empty() {
+                    return cleaned;
+                }
+            }
+        }
+        return clean(summary).trim().to_owned();
+    }
+    if !trimmed_details.is_empty() {
+        clean(trimmed_details).trim().to_owned()
+    } else {
+        clean(summary).trim().to_owned()
+    }
+}
+
 pub fn public_work_page_to_turn_items(
     page: &WorkPage,
     child_items_by_call: &HashMap<String, Vec<ActionItem>>,
@@ -1462,13 +1484,9 @@ pub fn public_work_page_to_turn_items(
         }
         match record.kind.as_str() {
             "commentary" => {
-                let text = if !record.payload.details.trim().is_empty() {
-                    record.payload.details.as_str()
-                } else {
-                    record.payload.summary.as_str()
-                };
-                if !is_redundant_tool_commentary(text) {
-                    turn.push_commentary(text);
+                let text = extract_commentary_text(&record.payload.summary, &record.payload.details);
+                if !text.is_empty() && !is_redundant_tool_commentary(&text) {
+                    turn.push_commentary(&text);
                 }
             }
             "proposal" | "legacy_proposal" => {
@@ -2131,5 +2149,45 @@ mod tests {
         assert!(expanded.contains("│ Working directory: /tmp/work"));
         assert!(expanded.contains("│ Exit code: 0"));
         assert!(expanded.contains("└ Read: Cargo.toml (2 lines)"));
+    }
+
+    #[test]
+    fn public_work_commentary_unwraps_grounded_json_payload() {
+        let page: WorkPage = serde_json::from_value(json!({
+            "schema_version": 1,
+            "view_only": true,
+            "app_id": "cortex",
+            "session_id": "10000000-0000-4000-8000-000000000001",
+            "output_id": "20000000-0000-4000-8000-000000000001",
+            "output_status": "done",
+            "records": [
+                {
+                    "event_id": "30000000-0000-4000-8000-000000000010",
+                    "sequence": 1,
+                    "call_id": "40000000-0000-4000-8000-000000000010",
+                    "kind": "commentary",
+                    "tool_name": "commentary",
+                    "recorded_at": "2026-12-12T00:00:00Z",
+                    "payload": {
+                        "summary": "Reading notes.txt.",
+                        "details": "{\"source\":\"harness_grounded\",\"related_call_id\":\"40000000-0000-4000-8000-000000000010\",\"text\":\"Reading notes.txt.\"}",
+                        "truncated": false,
+                        "original_bytes": 112
+                    }
+                }
+            ],
+            "actions": [],
+            "limited": false,
+            "actions_limited": false,
+            "legacy_proposals_limited": false,
+            "legacy_results_unavailable": false
+        }))
+        .unwrap();
+        let items = public_work_to_turn_items(&page);
+        assert_eq!(items.len(), 1);
+        match &items[0] {
+            TurnItem::Commentary { text } => assert_eq!(text, "Reading notes.txt."),
+            other => panic!("expected Commentary, got {other:?}"),
+        }
     }
 }
