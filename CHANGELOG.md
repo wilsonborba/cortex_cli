@@ -1,3 +1,9 @@
+## 0.12.2
+
+- Enforce a unified `LayoutMetrics::from_terminal` right-edge guard across composer rules, footer, task progress, suggestions, approvals, and work inspect views so lines never wrap onto an unintended line.
+- Render expanded `Ctrl+O` and `/logs` inspect views in a dedicated alternate-screen pane while keeping the main conversation chronological above the input bar.
+- Emit turn completion once per turn in both primary output and `WorkLog`, and reset `task_progress` cleanly per turn without rendering finished checklists inside the active spinner.
+
 ## 0.12.1
 
 - Replace the blue-tinted input composer and user message bands with neutral grey backgrounds in dark and light terminal themes, including exact xterm-256 grayscale ramp values when truecolor is not active.
