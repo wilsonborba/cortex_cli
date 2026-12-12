@@ -23,6 +23,24 @@ use super::terminal::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnOutcome {
+    Completed,
+    Cancelled,
+    Failed,
+    Partial,
+}
+
+pub fn format_turn_outcome_line(outcome: TurnOutcome, elapsed_ms: u64) -> String {
+    let duration = crate::core::duration::milliseconds(elapsed_ms);
+    match outcome {
+        TurnOutcome::Completed => format!("  ✓ Completed · {duration}"),
+        TurnOutcome::Cancelled => format!("  ⊘ Cancelled · {duration}"),
+        TurnOutcome::Failed => format!("  ✗ Failed · {duration}"),
+        TurnOutcome::Partial => format!("  ◐ Partial · {duration}"),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolBlockStatus {
     Success,
     NoMatches,
@@ -69,6 +87,7 @@ pub enum TranscriptBlock {
         text: String,
     },
     CompletionSummary {
+        outcome: TurnOutcome,
         elapsed_ms: u64,
     },
 }
@@ -152,10 +171,10 @@ impl TranscriptStore {
             .push(TranscriptBlock::AssistantResponse { text: cleaned });
     }
 
-    pub fn push_completion(&mut self, elapsed_ms: u64) {
+    pub fn push_completion_with_outcome(&mut self, outcome: TurnOutcome, elapsed_ms: u64) {
         self.flush_explored();
         self.blocks
-            .push(TranscriptBlock::CompletionSummary { elapsed_ms });
+            .push(TranscriptBlock::CompletionSummary { outcome, elapsed_ms });
     }
 
     #[cfg(test)]
@@ -398,15 +417,32 @@ pub fn semantic_operation_title(entry: &OperationTranscriptEntry) -> (String, To
     }
     match entry.kind.as_str() {
         "Command" => {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(entry.output.trim())
-                && val["status"] == "running"
-                && let Some(pid) = val["pid"].as_u64().and_then(|n| u32::try_from(n).ok())
-            {
-                return (
-                    format!("Started background process {target} (PID {pid})"),
-                    ToolBlockStatus::BackgroundRunning,
-                    Some(pid),
-                );
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(entry.output.trim()) {
+                if val["status"] == "running"
+                    && let Some(pid) = val["pid"].as_u64().and_then(|n| u32::try_from(n).ok())
+                {
+                    return (
+                        format!("Started background process {target} (PID {pid})"),
+                        ToolBlockStatus::BackgroundRunning,
+                        Some(pid),
+                    );
+                }
+                if val.get("exit_code").is_some()
+                    || val.get("outcome_kind").is_some()
+                    || val.get("status").is_some()
+                {
+                    let failed = val["outcome_kind"] == "failed"
+                        || val["exit_code"].as_i64().is_some_and(|code| code != 0)
+                        || val["signal"].as_i64().is_some_and(|sig| sig > 0);
+                    let status = if val["outcome_kind"] == "no_matches" {
+                        ToolBlockStatus::NoMatches
+                    } else if failed {
+                        ToolBlockStatus::Failure
+                    } else {
+                        ToolBlockStatus::Success
+                    };
+                    return (format!("Ran {target}"), status, None);
+                }
             }
             let status = if entry.status.starts_with("signal ")
                 || matches!(
@@ -453,14 +489,35 @@ fn tool_block_from_operation(entry: &OperationTranscriptEntry) -> TranscriptBloc
     let (title, status, _) = semantic_operation_title(entry);
     let outcome = if let Some(msg) = is_no_matches_output(entry) {
         msg.to_owned()
-    } else if status == ToolBlockStatus::BackgroundRunning {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(entry.output.trim()) {
+    } else if entry.kind == "Command"
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(entry.output.trim())
+    {
+        if status == ToolBlockStatus::BackgroundRunning {
             format!(
                 "running in {}",
                 visible_literal(val["cwd"].as_str().unwrap_or("."))
             )
+        } else if let Some(code) = val["exit_code"].as_i64() {
+            let detail = val["stderr"]
+                .as_str()
+                .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
+                .or_else(|| {
+                    (code == 0)
+                        .then(|| {
+                            val["stdout"]
+                                .as_str()
+                                .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
+                        })
+                        .flatten()
+                });
+            match detail {
+                Some(line) => format!("exit {code} · {}", clipped(&clean(line), 48)),
+                None => format!("exit {code}"),
+            }
+        } else if let Some(sig) = val["signal"].as_i64() {
+            format!("signal {sig}")
         } else {
-            "running in background".to_owned()
+            clean(&entry.status)
         }
     } else {
         clean(&entry.status)
@@ -594,10 +651,10 @@ fn format_block_plain(block: &TranscriptBlock, cols: usize) -> Vec<String> {
             }
             out
         }
-        TranscriptBlock::CompletionSummary { elapsed_ms } => vec![format!(
-            "  ✓ Completed · {}",
-            crate::core::duration::milliseconds(*elapsed_ms)
-        )],
+        TranscriptBlock::CompletionSummary {
+            outcome,
+            elapsed_ms,
+        } => vec![format_turn_outcome_line(*outcome, *elapsed_ms)],
     }
 }
 
