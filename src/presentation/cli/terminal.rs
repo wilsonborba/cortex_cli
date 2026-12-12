@@ -1665,6 +1665,9 @@ fn inspection_root(request: &crate::domain::models::tools::ToolRequest) -> Optio
 fn operation_output_lines(
     entry: &crate::domain::services::chat::OperationTranscriptEntry,
 ) -> Vec<String> {
+    if super::transcript::is_no_matches_output(entry).is_some() {
+        return Vec::new();
+    }
     if let Some(data) = directory_measurement(entry) {
         return measurement_lines(&data);
     }
@@ -3124,9 +3127,11 @@ impl Surface {
     }
 
     pub fn complete_turn(&mut self, out: &mut impl Write, elapsed_ms: u64) -> io::Result<()> {
+        self.clear(out)?;
         self.flush_responses(out)?;
         self.flush_explored(out)?;
         self.clear(out)?;
+        self.line.clear();
         self.transcript.push_completion(elapsed_ms);
         let summary = format!(
             "  ✓ Completed · {}",
@@ -6110,8 +6115,40 @@ mod recording_row_update_tests {
         assert!(rendered.contains("• Ran lsof -i :8080"));
         assert!(rendered.contains("⎿ No matching process found."));
         assert!(!rendered.contains("exit code 1"));
+        assert!(!rendered.contains("exit code: 1"));
+        assert!(!rendered.contains("stdout:"));
         assert!(rendered.contains("✓ Completed · 1s"));
         assert!(rendered.contains("Task progress · 1 of 2"));
         assert!(rendered.contains("Working · Enter steer · Ctrl+P pause"));
+    }
+
+    #[test]
+    fn complete_turn_clears_panel_before_flushing_trailing_response_words() {
+        let mut surface = Surface::new(100, 30, false);
+        let mut out = Vec::new();
+        let state = ChatState::default();
+        let editor = Editor::default();
+        surface.text(&mut out, "  ● Running check").unwrap();
+        surface
+            .paint(
+                &mut out,
+                &state,
+                false,
+                Some(Duration::from_secs(1)),
+                Some(&editor),
+                None,
+            )
+            .unwrap();
+        surface.assistant_text(&mut out, " (exit code 0)").unwrap();
+        surface.complete_turn(&mut out, 1000).unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        let clear_pos = rendered
+            .rfind("\x1b[J")
+            .expect("panel clear before completion");
+        let tail_pos = rendered
+            .rfind("(exit code 0)")
+            .expect("trailing words flushed");
+        assert!(clear_pos < tail_pos);
+        assert!(rendered.contains("✓ Completed · 1s"));
     }
 }
