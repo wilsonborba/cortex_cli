@@ -1233,6 +1233,7 @@ impl ActionWorker {
             String,
             crate::domain::models::tools::ToolRequest,
         )>,
+        process_registry: crate::domain::services::tools::ManagedProcessRegistry,
     ) {
         let reuse_progress = progress_matches_action(
             self.progress_thread.is_some(),
@@ -1297,12 +1298,14 @@ impl ActionWorker {
                     })
                 });
         let handle = thread::spawn(move || {
-            let result = crate::domain::services::tools::execute_approved_action_with_deadline(
-                &request,
-                &preimage,
-                &worker_cancel,
-                deadline,
-            );
+            let result =
+                crate::domain::services::tools::execute_approved_action_with_deadline_and_registry(
+                    &request,
+                    &preimage,
+                    &worker_cancel,
+                    deadline,
+                    Some(&process_registry),
+                );
             let _ = sender.send(result);
         });
         self.cancel = Some(cancel);
@@ -1662,6 +1665,7 @@ fn reset_active_conversation(
     out: &mut impl Write,
     notice: &str,
 ) -> io::Result<()> {
+    let stopped_pids = state.process_registry.shutdown_all();
     *chat = None;
     *state = ChatState::default();
     *receiver = None;
@@ -1675,6 +1679,14 @@ fn reset_active_conversation(
     *started = None;
     local_attachments.clear();
     surface.reset_conversation_state();
+    if !stopped_pids.is_empty() {
+        let list = stopped_pids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        surface.text(out, &format!("\nStopped managed background process(es): {list}.\n"))?;
+    }
     surface.text(out, notice)
 }
 
@@ -2453,16 +2465,6 @@ fn begin_saved_work_page<G: ChatApi + 'static>(
                             }
                         }
                     }
-                    if let Some(run) = &output.run {
-                        for stage in &run.stages {
-                            lines.push(format!(
-                                "Saved phase · {} · {} · {}",
-                                clean(&stage.name),
-                                clean(&stage.status),
-                                crate::core::duration::milliseconds(stage.time_ms)
-                            ));
-                        }
-                    }
                     match saved_public_work(api.as_ref(), &source, &output.output_id) {
                         Ok(saved) => lines.extend(saved),
                         Err(ChatFailure::SourceUnavailable) => match api.retained_work(&source, &output.output_id) {
@@ -2523,11 +2525,18 @@ fn render_history(page: &ChatPage, surface: &mut Surface, out: &mut impl Write) 
         };
         surface.begin_input_turn(out, source)?;
         surface.user_prompt_text(out, &input.text)?;
+        let mut attachment_labels = Vec::new();
         if let Some(files) = page.input_attachments.get(&input.input_id) {
             for file in files {
                 show_attachment(surface, out, &file.file_id, Some(file))?;
+                attachment_labels.push(clean(
+                    file.name.as_deref().unwrap_or(&file.file_id),
+                ));
             }
         }
+        surface
+            .transcript
+            .push_user_message(source, &input.text, attachment_labels);
         for output in page
             .outputs
             .iter()
@@ -2535,14 +2544,18 @@ fn render_history(page: &ChatPage, surface: &mut Surface, out: &mut impl Write) 
         {
             surface.begin_assistant_turn(out)?;
             surface.assistant_text(out, &format!("{}\n", clean(&output.text)))?;
+            surface.transcript.push_assistant_response(&output.text);
             if let Some(run) = output.run.as_ref() {
                 for stage in &run.stages {
-                    surface.work(&format!(
+                    surface.diagnostic(&format!(
                         "Saved phase · {} · {} · {}",
                         clean(&stage.name),
                         clean(&stage.status),
                         crate::core::duration::milliseconds(stage.time_ms)
                     ));
+                }
+                if output.status == "done" && run.total_ms > 0 {
+                    surface.complete_turn(out, run.total_ms)?;
                 }
             }
             if output.status == "failed" {
@@ -2629,6 +2642,18 @@ fn switch_to_conversation<G: ChatApi + 'static>(
     let title = clean(&page.chat.title);
     *agent_options = restored_options;
 
+    let stopped_pids = state.process_registry.shutdown_all();
+    if !stopped_pids.is_empty() {
+        let list = stopped_pids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        surface.text(
+            out,
+            &format!("\nStopped managed background process(es): {list}.\n"),
+        )?;
+    }
     surface.text(out, &format!("\n-- Resuming: {title} --\n"))?;
     surface.reset_conversation_state();
     render_history(&page, surface, out)?;
@@ -4888,7 +4913,10 @@ fn defer_for_new_target_instructions(
                 .ok_or(ChatFailure::InvalidResponse)?;
             add_target(raw, &mut targets);
         }
-        ToolName::InvokeSubagent | ToolName::RequestDecision => {}
+        ToolName::InvokeSubagent
+        | ToolName::RequestDecision
+        | ToolName::ProcessStatus
+        | ToolName::ProcessStop => {}
     }
     let instructions = crate::domain::services::workspace::load_for_targets(root, &targets)
         .map_err(|_| ChatFailure::InvalidInput)?;
@@ -5022,7 +5050,30 @@ fn submit_tool_call(
     }
     let operation_started = Instant::now();
     let mut local_failure = false;
-    let output_text = match execute_readonly(&request) {
+    let session_process_result = if matches!(
+        request.name,
+        ToolName::ProcessStatus | ToolName::ProcessStop
+    ) {
+        if request.name == ToolName::ProcessStop && mode == ExecutionMode::ReadOnly {
+            Ok(Some(
+                "Not executed: stopping managed processes is outside read-only mode.".to_owned(),
+            ))
+        } else {
+            crate::domain::services::tools::execute_session_process_tool(
+                &request,
+                &state.process_registry,
+            )
+        }
+    } else {
+        Ok(None)
+    };
+    let output_text = match session_process_result.and_then(|res| {
+        if let Some(output) = res {
+            Ok(Some(output))
+        } else {
+            execute_readonly(&request)
+        }
+    }) {
         Ok(Some(output)) => output,
         Ok(None) => match request.name {
             ToolName::InvokeSubagent => {
@@ -5111,7 +5162,11 @@ fn submit_tool_call(
                     "Not executed: an active owner-bound session is required for approval.".into()
                 }
             }
-            ToolName::ViewFile | ToolName::GrepSearch | ToolName::RequestDecision => {
+            ToolName::ViewFile
+            | ToolName::GrepSearch
+            | ToolName::RequestDecision
+            | ToolName::ProcessStatus
+            | ToolName::ProcessStop => {
                 return Err(ChatFailure::InvalidResponse);
             }
         },
@@ -5245,7 +5300,6 @@ fn refresh_command_assessment(
             result.assessment.as_ref(),
         );
     }
-    surface.text(out, &format!("\n{}\n", result.summary))?;
     surface.work(&result.summary);
     auto_run_pending_action(api, state, session, worker).map_err(failure)?;
     if let Some(action) = state
@@ -5265,28 +5319,23 @@ fn show_permission_notice(
     mode: ExecutionMode,
 ) -> io::Result<()> {
     if let Some(request) = request {
-        let (verb, target) = match request.name {
-            ToolName::ViewFile | ToolName::GrepSearch | ToolName::RequestDecision => {
+        match request.name {
+            ToolName::ViewFile
+            | ToolName::GrepSearch
+            | ToolName::RequestDecision
+            | ToolName::ProcessStatus
+            | ToolName::ProcessStop => {
                 return Ok(());
             }
-            ToolName::RunCommand => (
-                "Run",
-                format!(
-                    "{} · {}",
-                    request.arguments["cwd"].as_str().unwrap_or("."),
-                    request.arguments["argv"]
-                ),
-            ),
-            ToolName::ReplaceFileContent => (
-                "Change",
-                request.arguments["path"].as_str().unwrap_or("").to_owned(),
-            ),
-            ToolName::InvokeSubagent => (
-                "Delegate",
-                request.arguments["role"].as_str().unwrap_or("").to_owned(),
-            ),
-        };
-        surface.operation_start(out, verb, &target)?;
+            ToolName::InvokeSubagent => {
+                surface.operation_start(
+                    out,
+                    "Delegate",
+                    request.arguments["role"].as_str().unwrap_or(""),
+                )?;
+            }
+            ToolName::RunCommand | ToolName::ReplaceFileContent => {}
+        }
 
         let root = std::env::current_dir()?;
         if let Ok(facts) = crate::domain::services::execution::facts_for_request(request, &root) {
@@ -5376,14 +5425,16 @@ fn record_cli_operation_status(
                 trusted_status,
             );
         }
-        ToolName::RunCommand => (
-            "Command",
-            format!(
-                "{} · {}",
-                request.arguments["cwd"].as_str().unwrap_or("."),
+        ToolName::RunCommand => {
+            let argv = request.arguments["argv"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let command = terminal::command_preview(&argv).unwrap_or_else(|| {
                 serde_json::to_string(&request.arguments["argv"]).unwrap_or_default()
-            ),
-        ),
+            });
+            ("Command", command)
+        }
         ToolName::ReplaceFileContent => (
             "File change",
             request.arguments["path"]
@@ -5401,6 +5452,26 @@ fn record_cli_operation_status(
                 .as_str()
                 .unwrap_or("")
                 .to_owned(),
+        ),
+        ToolName::ProcessStatus => (
+            "Process status",
+            request
+                .arguments
+                .get("process_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+                .or_else(|| request.arguments.get("pid").and_then(|v| v.as_u64()).map(|n| n.to_string()))
+                .unwrap_or_else(|| "unknown".into()),
+        ),
+        ToolName::ProcessStop => (
+            "Process stop",
+            request
+                .arguments
+                .get("process_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+                .or_else(|| request.arguments.get("pid").and_then(|v| v.as_u64()).map(|n| n.to_string()))
+                .unwrap_or_else(|| "unknown".into()),
         ),
     };
     record_cli_operation_with_target(
@@ -5481,7 +5552,16 @@ fn record_cli_operation_with_target(
     } else {
         match operation {
             ToolName::RunCommand => {
-                if let Some(code) = output
+                if output.contains("outcome_kind: no_matches")
+                    || output.contains("status: NoMatches")
+                {
+                    "No matches".to_owned()
+                } else if serde_json::from_str::<Value>(output.trim())
+                    .ok()
+                    .is_some_and(|val| val["status"] == "running")
+                {
+                    "Running".to_owned()
+                } else if let Some(code) = output
                     .strip_prefix("exit code: ")
                     .and_then(|s| s.lines().next())
                     .filter(|code| code.parse::<i32>().is_ok())
@@ -5522,7 +5602,9 @@ fn record_cli_operation_with_target(
             ToolName::ViewFile
             | ToolName::GrepSearch
             | ToolName::InvokeSubagent
-            | ToolName::RequestDecision => "Returned".into(),
+            | ToolName::RequestDecision
+            | ToolName::ProcessStatus
+            | ToolName::ProcessStop => "Returned".into(),
         }
     };
     let output = crate::core::terminal_text::tool_display(output);
@@ -5797,6 +5879,7 @@ fn answer_pending_action(
             true,
             deadline,
             progress,
+            state.process_registry.clone(),
         );
         return Ok(());
     } else {
@@ -6370,6 +6453,8 @@ fn is_redundant_tool_commentary(text: &str) -> bool {
         "Running replace_file_content on ",
         "Running run_command on ",
         "Running invoke_subagent on ",
+        "Running process_status on ",
+        "Running process_stop on ",
     ]
     .iter()
     .any(|prefix| trimmed.starts_with(prefix))
@@ -6951,6 +7036,7 @@ fn interactive<G: ChatApi + 'static>(
     let mut parent_done_pending = false;
     let mut finish_pending = false;
     let mut started: Option<Instant> = None;
+    let mut completion_rendered = false;
     let mut cleaner = TerminalText::default();
     let mut assistant_started = false;
     let mut child_answer_started = false;
@@ -7256,6 +7342,7 @@ fn interactive<G: ChatApi + 'static>(
                         workspace_context_file_id: state.workspace_context_file_id.clone(),
                         workspace_context_required: state.workspace_context_required,
                         workspace_context_known: state.workspace_context_known,
+                        process_registry: state.process_registry.clone(),
                         ..Default::default()
                     });
                     if child_tracker
@@ -7742,7 +7829,18 @@ fn interactive<G: ChatApi + 'static>(
                                     }
                                 }
                                 if state.complete {
-                                    surface.text(out, "\n")?;
+                                    if !completion_rendered {
+                                        let elapsed_ms = state.total_ms.unwrap_or_else(|| {
+                                            started.map_or(0, |s| {
+                                                s.elapsed()
+                                                    .as_millis()
+                                                    .min(u128::from(u64::MAX))
+                                                    as u64
+                                            })
+                                        });
+                                        surface.complete_turn(out, elapsed_ms)?;
+                                        completion_rendered = true;
+                                    }
                                     assistant_started = false;
                                     chat = state.chat_id.clone();
                                     parent_done_pending = true;
@@ -7907,7 +8005,19 @@ fn interactive<G: ChatApi + 'static>(
                         )?;
                         match action {
                             SlashAction::Quit => {
+                                let stopped_pids = state.process_registry.shutdown_all();
                                 surface.clear(out)?;
+                                if !stopped_pids.is_empty() {
+                                    let list = stopped_pids
+                                        .iter()
+                                        .map(u32::to_string)
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    surface.text(
+                                        out,
+                                        &format!("\nStopped managed background process(es): {list}.\n"),
+                                    )?;
+                                }
                                 return surface.text(out, "\n");
                             }
                             SlashAction::NewChat => {
@@ -8015,14 +8125,17 @@ fn interactive<G: ChatApi + 'static>(
             let command_observations = state.command_observations.clone();
             let mut human_messages = state.human_messages.clone();
             human_messages.push(prompt.text.clone());
+            let process_registry = state.process_registry.clone();
             state = ChatState {
                 human_messages,
                 command_observations,
                 command_assessor: Some(command_assessor.clone()),
                 command_safety_first_party: super::safety::first_party_allowed(),
                 chat_id: chat.clone(),
+                process_registry,
                 ..Default::default()
             };
+            completion_rendered = false;
             active_remote_turn = remote_publisher
                 .as_ref()
                 .map(|_| RemoteTurnContext::new(None, Some(prompt.command_id)));
@@ -8731,7 +8844,19 @@ fn interactive<G: ChatApi + 'static>(
                                 )?;
                                 match action {
                                     SlashAction::Quit => {
+                                        let stopped_pids = state.process_registry.shutdown_all();
                                         surface.clear(out)?;
+                                        if !stopped_pids.is_empty() {
+                                            let list = stopped_pids
+                                                .iter()
+                                                .map(u32::to_string)
+                                                .collect::<Vec<_>>()
+                                                .join(", ");
+                                            surface.text(
+                                                out,
+                                                &format!("\nStopped managed background process(es): {list}.\n"),
+                                            )?;
+                                        }
                                         return surface.text(out, "\n");
                                     }
                                     SlashAction::NewChat => {
@@ -8869,6 +8994,7 @@ fn interactive<G: ChatApi + 'static>(
                         let command_observations = state.command_observations.clone();
                         let mut human_messages = state.human_messages.clone();
                         human_messages.push(text.clone());
+                        let process_registry = state.process_registry.clone();
                         state = ChatState {
                             human_messages,
                             command_observations,
@@ -8880,8 +9006,10 @@ fn interactive<G: ChatApi + 'static>(
                             workspace_context_file_id: prepared_context.file_id.clone(),
                             workspace_context_required: true,
                             workspace_context_known: true,
+                            process_registry,
                             ..Default::default()
                         };
+                        completion_rendered = false;
                         cleaner = TerminalText::default();
                         started = Some(Instant::now());
                         receiver = Some(begin_agent_turn(
@@ -11197,7 +11325,7 @@ mod tests {
                 ));
                 Ok(())
             }
-            fn chats(&self) -> Result<Vec<ChatSummary>, ChatFailure> {
+            fn chats(&self) -> Result<Vec<crate::domain::models::chat::ChatSummary>, ChatFailure> {
                 Ok(Vec::new())
             }
             fn history(
@@ -11385,7 +11513,7 @@ mod tests {
                     max_chunk: 3,
                 }))
             }
-            fn chats(&self) -> Result<Vec<ChatSummary>, ChatFailure> {
+            fn chats(&self) -> Result<Vec<crate::domain::models::chat::ChatSummary>, ChatFailure> {
                 Ok(Vec::new())
             }
             fn history(
@@ -11569,7 +11697,7 @@ mod tests {
                 };
                 Ok(Box::new(Cursor::new(frames.into_bytes())))
             }
-            fn chats(&self) -> Result<Vec<ChatSummary>, ChatFailure> {
+            fn chats(&self) -> Result<Vec<crate::domain::models::chat::ChatSummary>, ChatFailure> {
                 Ok(Vec::new())
             }
             fn history(
@@ -11856,7 +11984,7 @@ mod tests {
             fn send(&self, _: Option<&str>, _: &str) -> Result<Box<dyn Read + Send>, ChatFailure> {
                 Err(ChatFailure::InvalidInput)
             }
-            fn chats(&self) -> Result<Vec<ChatSummary>, ChatFailure> {
+            fn chats(&self) -> Result<Vec<crate::domain::models::chat::ChatSummary>, ChatFailure> {
                 Ok(Vec::new())
             }
             fn history(&self, _: &str) -> Result<ChatPage, ChatFailure> {
@@ -11971,7 +12099,7 @@ mod tests {
             fn send(&self, _: Option<&str>, _: &str) -> Result<Box<dyn Read + Send>, ChatFailure> {
                 Err(ChatFailure::Connection)
             }
-            fn chats(&self) -> Result<Vec<ChatSummary>, ChatFailure> {
+            fn chats(&self) -> Result<Vec<crate::domain::models::chat::ChatSummary>, ChatFailure> {
                 Ok(Vec::new())
             }
             fn history(&self, _: &str) -> Result<ChatPage, ChatFailure> {
@@ -12067,7 +12195,7 @@ mod tests {
             fn send(&self, _: Option<&str>, _: &str) -> Result<Box<dyn Read + Send>, ChatFailure> {
                 Err(ChatFailure::InvalidInput)
             }
-            fn chats(&self) -> Result<Vec<ChatSummary>, ChatFailure> {
+            fn chats(&self) -> Result<Vec<crate::domain::models::chat::ChatSummary>, ChatFailure> {
                 Ok(Vec::new())
             }
             fn history(&self, _: &str) -> Result<ChatPage, ChatFailure> {
@@ -12158,7 +12286,7 @@ mod tests {
             fn send(&self, _: Option<&str>, _: &str) -> Result<Box<dyn Read + Send>, ChatFailure> {
                 Err(ChatFailure::InvalidInput)
             }
-            fn chats(&self) -> Result<Vec<ChatSummary>, ChatFailure> {
+            fn chats(&self) -> Result<Vec<crate::domain::models::chat::ChatSummary>, ChatFailure> {
                 Ok(Vec::new())
             }
             fn history(&self, _: &str) -> Result<ChatPage, ChatFailure> {
@@ -12376,7 +12504,7 @@ mod tests {
                 );
                 Ok(Box::new(FailAfterFrame(Cursor::new(frame.into_bytes()))))
             }
-            fn chats(&self) -> Result<Vec<ChatSummary>, ChatFailure> {
+            fn chats(&self) -> Result<Vec<crate::domain::models::chat::ChatSummary>, ChatFailure> {
                 Ok(Vec::new())
             }
             fn history(&self, _: &str) -> Result<ChatPage, ChatFailure> {
@@ -13037,7 +13165,7 @@ mod tests {
                     Ok(self.receipt("claimed"))
                 }
             }
-            fn chats(&self) -> Result<Vec<ChatSummary>, ChatFailure> {
+            fn chats(&self) -> Result<Vec<crate::domain::models::chat::ChatSummary>, ChatFailure> {
                 Ok(Vec::new())
             }
             fn history(&self, _: &str) -> Result<ChatPage, ChatFailure> {
@@ -15060,7 +15188,7 @@ mod remote_off_disconnect_tests {
 
     #[test]
     fn pre_stream_http_rejection_publishes_parent_error_and_error_turn_end() {
-        use crate::domain::models::chat::{ChatPage, ChatSummary};
+        use crate::domain::models::chat::ChatPage;
         struct Reject400Api;
         impl ChatApi for Reject400Api {
             fn send(&self, _: Option<&str>, _: &str) -> Result<Box<dyn Read + Send>, ChatFailure> {
@@ -15076,7 +15204,7 @@ mod remote_off_disconnect_tests {
             ) -> Result<Box<dyn Read + Send>, ChatFailure> {
                 Err(ChatFailure::Rejected(Some(1003)))
             }
-            fn chats(&self) -> Result<Vec<ChatSummary>, ChatFailure> {
+            fn chats(&self) -> Result<Vec<crate::domain::models::chat::ChatSummary>, ChatFailure> {
                 Ok(Vec::new())
             }
             fn history(&self, _: &str) -> Result<ChatPage, ChatFailure> {
@@ -15194,7 +15322,7 @@ mod remote_off_disconnect_tests {
 
     #[test]
     fn steer_and_pause_requests_patch_output() {
-        use crate::domain::models::chat::{ChatPage, ChatSummary};
+        use crate::domain::models::chat::ChatPage;
 
         struct SteerApi {
             calls: Mutex<Vec<(String, String, String, String)>>,
@@ -15203,7 +15331,7 @@ mod remote_off_disconnect_tests {
             fn send(&self, _: Option<&str>, _: &str) -> Result<Box<dyn Read + Send>, ChatFailure> {
                 Err(ChatFailure::InvalidInput)
             }
-            fn chats(&self) -> Result<Vec<ChatSummary>, ChatFailure> {
+            fn chats(&self) -> Result<Vec<crate::domain::models::chat::ChatSummary>, ChatFailure> {
                 Ok(Vec::new())
             }
             fn history(&self, _: &str) -> Result<ChatPage, ChatFailure> {
@@ -15302,7 +15430,7 @@ mod remote_off_disconnect_tests {
 
     #[test]
     fn headless_json_runner_emits_valid_json_with_tool_calls_and_zero_ansi() {
-        use crate::domain::models::chat::{ChatPage, ChatSummary};
+        use crate::domain::models::chat::ChatPage;
         use std::io::Cursor;
 
         struct HeadlessApi {
@@ -15342,7 +15470,7 @@ mod remote_off_disconnect_tests {
                 self.tool_results.lock().unwrap().push(result.clone());
                 Ok(())
             }
-            fn chats(&self) -> Result<Vec<ChatSummary>, ChatFailure> {
+            fn chats(&self) -> Result<Vec<crate::domain::models::chat::ChatSummary>, ChatFailure> {
                 Ok(Vec::new())
             }
             fn history(&self, _: &str) -> Result<ChatPage, ChatFailure> {
@@ -15402,7 +15530,151 @@ mod remote_off_disconnect_tests {
         let mut surface = Surface::new(80, 24, false);
         let mut out = Vec::new();
         surface.commentary(&mut out, state.commentary.last().unwrap()).unwrap();
+        surface.commentary(&mut out, state.commentary.last().unwrap()).unwrap();
         let rendered = String::from_utf8(out).unwrap();
-        assert!(rendered.contains("  ● Checking unit tests next"));
+        assert_eq!(rendered.matches("  ● Checking unit tests next").count(), 1);
+    }
+
+    #[test]
+    fn restored_history_omits_saved_phase_from_primary_view_and_formats_completion() {
+        let page: ChatPage = serde_json::from_value(json!({
+            "chat": {"session_id": "s", "app_id": "cortex", "title": "Clean", "updated_at": "t"},
+            "inputs": [{"input_id": "i1", "text": "Inspect repo"}],
+            "outputs": [{
+                "output_id": "o1",
+                "input_id": "i1",
+                "status": "done",
+                "text": "Repository looks clean.",
+                "run": {
+                    "total_ms": 2400,
+                    "stages": [{"name": "accept", "status": "ok", "time_ms": 12}]
+                }
+            }]
+        }))
+        .unwrap();
+        let mut surface = Surface::new(100, 30, false);
+        let mut out = Vec::new();
+        render_history(&page, &mut surface, &mut out).unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(!rendered.contains("Saved phase"));
+        assert!(rendered.contains("✓ Completed · 2s"));
+        let non_diag = surface.work.page(0, 40, 100, false).join("\n");
+        assert!(!non_diag.contains("Saved phase"));
+        let diag = surface.work.page(0, 40, 100, true).join("\n");
+        assert!(diag.contains("Saved phase · accept · ok"));
+    }
+
+    #[test]
+    fn command_safety_refresh_does_not_spam_stdout_and_embeds_badge_in_approval_card() {
+        struct NoOpApi;
+        impl ChatApi for NoOpApi {
+            fn send(&self, _: Option<&str>, _: &str) -> Result<Box<dyn Read + Send>, ChatFailure> {
+                unreachable!()
+            }
+            fn reconnect(&self, _: &str, _: &str, _: u64) -> Result<Box<dyn Read + Send>, ChatFailure> {
+                unreachable!()
+            }
+            fn cancel(&self, _: &str, _: &str) -> Result<(), ChatFailure> {
+                Ok(())
+            }
+            fn chats(&self) -> Result<Vec<crate::domain::models::chat::ChatSummary>, ChatFailure> {
+                Ok(Vec::new())
+            }
+            fn history(&self, _: &str) -> Result<ChatPage, ChatFailure> {
+                Err(ChatFailure::InvalidInput)
+            }
+        }
+        const SESSION: &str = "40000000-0000-4000-8000-000000000004";
+        let api = NoOpApi;
+        let request = crate::domain::models::tools::ToolRequest::from_event(&json!({
+            "call_id": "30000000-0000-4000-8000-000000000001",
+            "name": "run_command",
+            "arguments": {"cwd": ".", "argv": ["python3", "-m", "http.server", "8080"], "background": true}
+        }))
+        .unwrap();
+        let receipt = crate::domain::models::tools::OutputActionReceipt {
+            action_id: "20000000-0000-4000-8000-000000000002".into(),
+            call_id: request.call_id.clone(),
+            name: request.name.as_str().into(),
+            action_kind: "command".into(),
+            action_digest: request.action_digest(),
+            display: "Run background server".into(),
+            expires_at: "2030-01-01T00:00:00Z".into(),
+            status: "pending".into(),
+        };
+        let (gate, sender) = crate::domain::services::command_safety::Gate::controlled_fixture();
+        let mut state = ChatState {
+            pending_action: Some(crate::domain::services::chat::PendingOutputAction {
+                request,
+                receipt,
+                preimage: crate::domain::services::tools::ActionPreimage::Command {
+                    cwd: std::path::PathBuf::from("."),
+                },
+                completed_result: None,
+                assessment: Some(gate),
+                decision: crate::domain::models::execution::ExecutionDecision::Ask { notice: None },
+            }),
+            ..Default::default()
+        };
+        let mut worker = ActionWorker::default();
+        sender
+            .send(crate::domain::services::command_safety::Result {
+                assessment: None,
+                summary: "Manual command review · local-only; no fallback request.".into(),
+            })
+            .unwrap();
+        let mut surface = Surface::new(100, 30, false);
+        let mut out = Vec::new();
+        assert!(
+            refresh_command_assessment(
+                &api,
+                &mut state,
+                Some(SESSION),
+                &mut worker,
+                &mut surface,
+                &mut out,
+                false
+            )
+            .unwrap()
+        );
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(!rendered.contains("Assessing command"));
+        assert!(!rendered.contains("Neither model grants execution authority"));
+        assert!(rendered.contains("Action: Run command"));
+        assert!(rendered.contains("Mode: Background"));
+        assert!(rendered.contains("Safety: Local-only · manual review"));
+        assert!(rendered.contains("$ python3 -m http.server 8080"));
+        assert!(!rendered.contains("Cortex gave no reason."));
+        assert!(rendered.contains("Purpose: Start `python3 -m http.server 8080` as a managed background process"));
+    }
+
+    #[test]
+    fn operation_recording_formats_shell_command_no_matches_and_process_tools() {
+        let mut state = ChatState::default();
+        let cmd_req = crate::domain::models::tools::ToolRequest::from_event(&json!({
+            "call_id": "30000000-0000-4000-8000-000000000031",
+            "name": "run_command",
+            "arguments": {"cwd": "/tmp", "argv": ["lsof", "-i", ":8080"]}
+        }))
+        .unwrap();
+        let summary = record_cli_operation(
+            &mut state,
+            &cmd_req,
+            "exit code: 1\noutcome_kind: no_matches\nstdout:\n\nstderr:\n\nNo matching process found.",
+            Duration::from_millis(12),
+        );
+        assert!(summary.contains("lsof -i :8080"), "{summary}");
+        assert!(!summary.contains("[\"lsof\""), "{summary}");
+        assert_eq!(state.operations.last().unwrap().status, "No matches");
+
+        let proc_req = crate::domain::models::tools::ToolRequest::from_event(&json!({
+            "call_id": "30000000-0000-4000-8000-000000000032",
+            "name": "process_status",
+            "arguments": {"process_id": "1234"}
+        }))
+        .unwrap();
+        record_cli_operation(&mut state, &proc_req, "{\"status\":\"running\"}", Duration::from_millis(3));
+        assert_eq!(state.operations.last().unwrap().kind, "Process status");
+        assert_eq!(state.operations.last().unwrap().target, "1234");
     }
 }
