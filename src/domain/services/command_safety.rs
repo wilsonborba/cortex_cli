@@ -215,7 +215,7 @@ impl Gate {
     pub fn safety_badge(&self) -> Option<String> {
         let result = self.poll()?;
         if let Some(assessment) = result.assessment.as_ref() {
-            return Some(assessment.compact_badge());
+            return Some(compact_badge(assessment));
         }
         if result.summary.contains("local-only") {
             Some("Local-only · manual review".into())
@@ -225,6 +225,37 @@ impl Gate {
             Some("Manual review".into())
         }
     }
+}
+
+pub fn compact_badge(assessment: &Assessment) -> String {
+    let source = match assessment.location.as_str() {
+        "local" => "Local",
+        "first_party" => "First-party",
+        _ => "Advisory",
+    };
+    let verdict = match (
+        assessment.lancet.status.as_str(),
+        assessment.lancet.verdict.as_deref(),
+        assessment.shellkeeper.status.as_str(),
+        assessment.shellkeeper.verdict.as_deref(),
+    ) {
+        ("ok", Some("risky"), _, _) => "risk flagged",
+        ("ok", Some("review"), _, _) | (_, _, "ok", Some("unsafe")) => "review requested",
+        ("ok", Some("not_flagged"), "ok", Some("safe")) => "no review flagged",
+        ("ok", Some("not_flagged"), _, _) => "effects not flagged",
+        _ => "partial check",
+    };
+    format!("{source} · {verdict}")
+}
+
+fn valid_first_party_assessment(assessment: &Assessment, request: &Request) -> bool {
+    let valid_bundle = assessment.worker_bundle_sha256.len() == 64
+        && assessment
+            .worker_bundle_sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    valid_bundle
+        && assessment.valid_for(request, "first_party", &assessment.worker_bundle_sha256)
 }
 fn contains_credential_argument(argv: &[String]) -> bool {
     argv.iter().any(|argument| {
@@ -281,11 +312,7 @@ fn fallback(api: Option<&dyn ChatApi>, binding: &Binding, request: &Request) -> 
             request,
         )
         .ok()?;
-    if !assessment.valid_for(
-        request,
-        "first_party",
-        &crate::dal::local::command_safety::bundle_fingerprint(),
-    ) {
+    if !valid_first_party_assessment(&assessment, request) {
         return None;
     }
     Some(Result {
@@ -311,5 +338,62 @@ mod fallback_privacy_tests {
             assert_eq!(exact, before);
         }
         assert!(!contains_credential_argument(&["pwd".into()]));
+    }
+
+    #[test]
+    fn first_party_assessment_accepts_well_formed_sha256_bundle_difference() {
+        use crate::domain::models::command_safety::ModelOutcome;
+        let request = Request {
+            schema_version: 1,
+            operation_digest: "a".repeat(64),
+            command: Command {
+                argv: vec!["pwd".into()],
+                cwd: "/tmp".into(),
+                execution_kind: "argv".into(),
+                shell: None,
+            },
+            task: Task {
+                human_messages: vec![],
+            },
+            history: vec![],
+        };
+        let assessment = Assessment {
+            schema_version: 1,
+            worker_bundle_sha256: "b".repeat(64),
+            operation_digest: "a".repeat(64),
+            location: "first_party".into(),
+            lancet: ModelOutcome {
+                model_id: "fingerthief/lancet-nano".into(),
+                revision: "abcaec3ace31c33f45a142ac9ed982a76888f9da".into(),
+                status: "ok".into(),
+                supported: true,
+                latency_ms: 12.0,
+                verdict: Some("not_flagged".into()),
+                risk_logit: Some(0.1),
+                ask_logit: Some(0.1),
+                unsafe_probability: None,
+                probabilities: None,
+                reason: None,
+            },
+            shellkeeper: ModelOutcome {
+                model_id: "hizkifw/shellkeeper-0.6b".into(),
+                revision: "f18972425907cfaedf9ad6eae8d2606c905b0030".into(),
+                status: "ok".into(),
+                supported: true,
+                latency_ms: 14.0,
+                verdict: Some("safe".into()),
+                risk_logit: None,
+                ask_logit: None,
+                unsafe_probability: Some(0.05),
+                probabilities: None,
+                reason: None,
+            },
+        };
+        assert!(valid_first_party_assessment(&assessment, &request));
+        assert_eq!(compact_badge(&assessment), "First-party · no review flagged");
+
+        let mut malformed = assessment.clone();
+        malformed.worker_bundle_sha256 = "not-a-sha256".into();
+        assert!(!valid_first_party_assessment(&malformed, &request));
     }
 }
