@@ -1,3 +1,7 @@
+## 0.12.3
+
+- Remove all fixed 92, 96, 120, 144, and 160-column horizontal width clamps across user message bands, assistant prose, fenced code/diffs, task progress, explored groups, session logs, and `/resume` pickers so the entire conversation fills the dynamic terminal width identically to the input bar and separator rules.
+
 ## 0.12.2
 
 - Enforce a unified `LayoutMetrics::from_terminal` right-edge guard across composer rules, footer, task progress, suggestions, approvals, and work inspect views so lines never wrap onto an unintended line.

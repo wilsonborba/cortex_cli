@@ -338,7 +338,7 @@ pub fn format_task_progress_lines(progress: &TaskProgressState, cols: usize) -> 
     if progress.steps.len() < 2 || task_progress_is_finished(progress) {
         return Vec::new();
     }
-    let max_width = cols.min(96).max(1);
+    let max_width = cols.max(1);
     let mut lines = vec![clipped(
         &format!("  Task progress · {} of {}", progress.completed, progress.total),
         max_width,
@@ -363,7 +363,7 @@ pub fn format_explored_group_lines(items: &[ExploredEntry], cols: usize) -> Vec<
     if items.is_empty() {
         return Vec::new();
     }
-    let max_width = cols.min(120).max(1);
+    let max_width = cols.max(1);
     let mut lines = vec![clipped("  • Explored", max_width)];
     for (idx, item) in items.iter().enumerate() {
         let connector = if idx + 1 == items.len() { "└─" } else { "├─" };
@@ -556,8 +556,8 @@ fn tool_block_from_operation(entry: &OperationTranscriptEntry) -> TranscriptBloc
 
 #[cfg(test)]
 fn format_block_plain(block: &TranscriptBlock, cols: usize) -> Vec<String> {
-    let prose_width = cols.saturating_sub(4).clamp(20, 96);
-    let wide_width = cols.saturating_sub(2).clamp(20, 160);
+    let prose_width = cols.saturating_sub(4).max(1);
+    let wide_width = cols.saturating_sub(2).max(1);
     match block {
         TranscriptBlock::UserMessage {
             source,
@@ -680,8 +680,8 @@ pub fn render_commentary_bold(
     if cleaned.is_empty() {
         return Ok(());
     }
-    let width = cols.saturating_sub(4).clamp(16, 96);
-    let lines = display_wrap_words(&cleaned, width.saturating_sub(4).max(12));
+    let width = cols.saturating_sub(4).max(16);
+    let lines = display_wrap_words(&cleaned, width);
     if let Some((first, rest)) = lines.split_first() {
         if colour {
             queue!(out, SetAttribute(Attribute::Bold))?;
@@ -839,5 +839,59 @@ mod tests {
         };
         assert!(task_progress_is_finished(&finished));
         assert!(format_task_progress_lines(&finished, 80).is_empty());
+    }
+
+    #[test]
+    fn wide_terminals_do_not_clamp_transcript_components_at_96_or_120_or_160() {
+        let long_title = format!("Step title {}", "a".repeat(140));
+        let progress = TaskProgressState {
+            completed: 1,
+            total: 2,
+            steps: vec![
+                TaskProgressItem {
+                    id: "1".into(),
+                    title: long_title.clone(),
+                    status: TaskProgressStatus::Completed,
+                },
+                TaskProgressItem {
+                    id: "2".into(),
+                    title: "Next step".into(),
+                    status: TaskProgressStatus::InProgress,
+                },
+            ],
+        };
+        let task_lines = format_task_progress_lines(&progress, 200);
+        assert!(task_lines.iter().any(|l| l.contains(&long_title)));
+
+        let long_target = format!("src/{}/file.rs", "segment/".repeat(18));
+        let explored = format_explored_group_lines(
+            &[ExploredEntry {
+                verb: "Read".into(),
+                target: long_target.clone(),
+                summary: "12 lines".into(),
+            }],
+            200,
+        );
+        assert!(explored.iter().any(|l| l.contains(&long_target)));
+
+        let long_commentary = format!("Checking wide output without wrapping at 96 columns {}", "word ".repeat(28));
+        let mut out = Vec::new();
+        render_commentary_bold(&mut out, &long_commentary, 200, false, None).unwrap();
+        let commentary_text = String::from_utf8(out).unwrap();
+        assert_eq!(
+            commentary_text
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .count(),
+            1
+        );
+
+        let long_prose = format!("Assistant answer spanning 180 columns {}", "x".repeat(140));
+        let block = TranscriptBlock::AssistantResponse {
+            text: long_prose.clone(),
+        };
+        let plain = format_block_plain(&block, 200);
+        assert_eq!(plain.len(), 1);
+        assert!(plain[0].contains(&long_prose));
     }
 }
