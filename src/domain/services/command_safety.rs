@@ -212,6 +212,19 @@ impl Gate {
         let result = self.poll()?;
         (!self.reported.swap(true, Ordering::AcqRel)).then_some(result)
     }
+    pub fn safety_badge(&self) -> Option<String> {
+        let result = self.poll()?;
+        if let Some(assessment) = result.assessment.as_ref() {
+            return Some(assessment.compact_badge());
+        }
+        if result.summary.contains("local-only") {
+            Some("Local-only · manual review".into())
+        } else if result.summary.contains("unavailable") {
+            Some("Manual review · advisory unavailable".into())
+        } else {
+            Some("Manual review".into())
+        }
+    }
 }
 fn contains_credential_argument(argv: &[String]) -> bool {
     argv.iter().any(|argument| {

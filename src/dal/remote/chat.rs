@@ -1121,17 +1121,59 @@ impl ChatApi for CortexClient {
         action: &str,
         request: &crate::domain::models::command_safety::Request,
     ) -> Result<crate::domain::models::command_safety::Assessment, ChatFailure> {
-        if [remote, chat, output, action]
-            .iter()
-            .any(|id| !valid_id(id))
-        {
+        if !valid_id(chat) || !valid_id(output) {
             return Err(ChatFailure::InvalidInput);
         }
         let mut payload = serde_json::to_value(request).map_err(|_| ChatFailure::InvalidInput)?;
         payload["task"]["human_messages"] = json!([]);
-        let response = self.authenticated(self.client.post(format!(
-            "{}/remote/sessions/{remote}/outputs/{chat}/{output}/actions/{action}/assessment?human_message_count={}", self.base, request.task.human_messages.len()
-        )).timeout(Duration::from_secs(38)).json(&payload), true).send().map_err(|_|ChatFailure::Connection)?;
+        let count = request.task.human_messages.len();
+        let response = if !remote.is_empty() && !action.is_empty() {
+            if !valid_id(remote) || !valid_id(action) {
+                return Err(ChatFailure::InvalidInput);
+            }
+            let scoped = self
+                .authenticated(
+                    self.client
+                        .post(format!(
+                            "{}/remote/sessions/{remote}/outputs/{chat}/{output}/actions/{action}/assessment?human_message_count={count}",
+                            self.base
+                        ))
+                        .timeout(Duration::from_secs(38))
+                        .json(&payload),
+                    true,
+                )
+                .send()
+                .map_err(|_| ChatFailure::Connection)?;
+            if matches!(scoped.status().as_u16(), 404 | 405) {
+                self.authenticated(
+                    self.client
+                        .post(format!(
+                            "{}/chats/{chat}/outputs/{output}/command-safety?human_message_count={count}",
+                            self.base
+                        ))
+                        .timeout(Duration::from_secs(38))
+                        .json(&payload),
+                    true,
+                )
+                .send()
+                .map_err(|_| ChatFailure::Connection)?
+            } else {
+                scoped
+            }
+        } else {
+            self.authenticated(
+                self.client
+                    .post(format!(
+                        "{}/chats/{chat}/outputs/{output}/command-safety?human_message_count={count}",
+                        self.base
+                    ))
+                    .timeout(Duration::from_secs(38))
+                    .json(&payload),
+                true,
+            )
+            .send()
+            .map_err(|_| ChatFailure::Connection)?
+        };
         let response = Self::checked(response)?;
         if response.content_length().is_some_and(|n| n > 65536) {
             return Err(ChatFailure::InvalidResponse);
@@ -2914,5 +2956,95 @@ mod progress_retry_header_tests {
         assert!(recorded[0].get("execution_environment").is_some());
         assert!(recorded[1].get("execution_environment").is_none());
         assert!(recorded[2].get("execution_environment").is_none());
+    }
+
+    #[test]
+    fn command_safety_fallback_supports_direct_chat_output_route_when_remote_is_empty() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            sync::{Arc, Mutex},
+            thread,
+        };
+        const CHAT: &str = "10000000-0000-4000-8000-000000000001";
+        const OUTPUT: &str = "20000000-0000-4000-8000-000000000002";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_worker = seen.clone();
+        let assessment_body = json!({
+            "message": "Advisory command assessment",
+            "data": {
+                "schema_version": 1,
+                "worker_bundle_sha256": "b".repeat(64),
+                "operation_digest": "a".repeat(64),
+                "location": "first_party",
+                "lancet": {
+                    "model_id": "fingerthief/lancet-nano",
+                    "revision": "abcaec3ace31c33f45a142ac9ed982a76888f9da",
+                    "status": "ok",
+                    "supported": true,
+                    "latency_ms": 10.0,
+                    "verdict": "not_flagged"
+                },
+                "shellkeeper": {
+                    "model_id": "hizkifw/shellkeeper-0.6b",
+                    "revision": "f18972425907cfaedf9ad6eae8d2606c905b0030",
+                    "status": "ok",
+                    "supported": true,
+                    "latency_ms": 12.0,
+                    "verdict": "safe"
+                }
+            }
+        })
+        .to_string();
+        let worker = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                request.extend_from_slice(&buf[..n]);
+                if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let text = String::from_utf8_lossy(&request);
+            let first_line = text.lines().next().unwrap_or("").to_owned();
+            seen_worker.lock().unwrap().push(first_line);
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{assessment_body}",
+                assessment_body.len()
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+        });
+        let session = Arc::new(Session {
+            session_id: "fixture-session".into(),
+            csrf_token: "fixture-csrf".into(),
+        });
+        let client =
+            CortexClient::with_base(&format!("http://{addr}/apps/cortex/v1"), session).unwrap();
+        let req = crate::domain::models::command_safety::Request {
+            schema_version: 1,
+            operation_digest: "a".repeat(64),
+            command: crate::domain::models::command_safety::Command {
+                argv: vec!["pwd".into()],
+                cwd: "/tmp".into(),
+                execution_kind: "argv".into(),
+                shell: None,
+            },
+            task: crate::domain::models::command_safety::Task {
+                human_messages: vec!["inspect".into()],
+            },
+            history: vec![],
+        };
+        let assessment = client.assess_command("", CHAT, OUTPUT, "", &req).unwrap();
+        assert_eq!(assessment.location, "first_party");
+        worker.join().unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].starts_with(&format!(
+            "POST /apps/cortex/v1/chats/{CHAT}/outputs/{OUTPUT}/command-safety?human_message_count=1 HTTP/1.1"
+        )), "unexpected request line: {}", seen[0]);
     }
 }

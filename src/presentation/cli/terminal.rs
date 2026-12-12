@@ -475,19 +475,19 @@ fn visual_positions(text: &str, width: usize) -> Vec<(usize, usize, usize)> {
 }
 
 #[derive(Clone, Copy)]
-struct ThemeColors {
-    prompt: Color,
-    command: Color,
-    chrome: Color,
-    placeholder: Color,
-    path: Color,
-    success: Color,
-    pending: Color,
-    failure: Color,
-    composer: Color,
-    user_turn: Color,
-    added: Color,
-    removed: Color,
+pub(crate) struct ThemeColors {
+    pub(crate) prompt: Color,
+    pub(crate) command: Color,
+    pub(crate) chrome: Color,
+    pub(crate) placeholder: Color,
+    pub(crate) path: Color,
+    pub(crate) success: Color,
+    pub(crate) pending: Color,
+    pub(crate) failure: Color,
+    pub(crate) composer: Color,
+    pub(crate) user_turn: Color,
+    pub(crate) added: Color,
+    pub(crate) removed: Color,
 }
 
 fn display_pad(value: &str, width: usize) -> String {
@@ -511,7 +511,7 @@ fn display_wrap(value: &str, width: usize) -> Vec<String> {
     lines
 }
 
-fn display_wrap_words(value: &str, width: usize) -> Vec<String> {
+pub(crate) fn display_wrap_words(value: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut lines = Vec::new();
     let mut current = String::new();
@@ -538,7 +538,7 @@ fn display_wrap_words(value: &str, width: usize) -> Vec<String> {
     lines
 }
 
-fn terminal_theme() -> Option<ThemeColors> {
+pub(crate) fn terminal_theme() -> Option<ThemeColors> {
     let background = env::var("COLORFGBG")
         .ok()?
         .rsplit(';')
@@ -696,7 +696,7 @@ fn user_band_style(colour: bool, theme: Option<ThemeColors>) -> Option<(Color, O
     })
 }
 
-fn semantic_color(
+pub(crate) fn semantic_color(
     theme: Option<ThemeColors>,
     color: fn(ThemeColors) -> Color,
     fallback: Color,
@@ -729,7 +729,7 @@ pub(super) fn visible_literal(text: &str) -> String {
     visible
 }
 
-fn wrapped_indented(text: &str, cells: usize) -> Vec<String> {
+pub(crate) fn wrapped_indented(text: &str, cells: usize) -> Vec<String> {
     let indent_len = text.chars().take_while(|c| *c == ' ').count();
     let indent = &text[..indent_len];
     let body = &text[indent_len..];
@@ -807,7 +807,7 @@ fn wrapped_indented(text: &str, cells: usize) -> Vec<String> {
 
 /// POSIX argument quoting for printable argv. Controls retain the
 /// explicit JSON preview instead of pretending an escaped string is literal.
-fn command_preview(argv: &[serde_json::Value]) -> Option<String> {
+pub(crate) fn command_preview(argv: &[serde_json::Value]) -> Option<String> {
     if argv.is_empty() {
         return None;
     }
@@ -899,6 +899,17 @@ fn operation_outcome(entry: &crate::domain::services::chat::OperationTranscriptE
             format!("{count} {unit} · {}", clipped(first, 48))
         }
         "Command" => {
+            if let Some(msg) = super::transcript::is_no_matches_output(entry) {
+                return msg.to_owned();
+            }
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(entry.output.trim()) {
+                if val["status"] == "running"
+                    && let Some(pid) = val["pid"].as_u64()
+                {
+                    let cwd = val["cwd"].as_str().unwrap_or(".");
+                    return format!("running (PID {pid}) in {}", visible_literal(cwd));
+                }
+            }
             let exit = entry
                 .output
                 .strip_prefix("exit code: ")
@@ -946,6 +957,16 @@ fn operation_outcome_color(
     entry: &crate::domain::services::chat::OperationTranscriptEntry,
     theme: Option<ThemeColors>,
 ) -> Color {
+    if super::transcript::is_no_matches_output(entry).is_some() {
+        return theme.map_or(Color::Reset, |theme| theme.chrome);
+    }
+    if entry.kind == "Command"
+        && serde_json::from_str::<serde_json::Value>(entry.output.trim())
+            .ok()
+            .is_some_and(|val| val["status"] == "running")
+    {
+        return theme.map_or(Color::Green, |theme| theme.success);
+    }
     if entry.status.starts_with("signal ")
         || entry.status == "Denied"
         || entry.status == "Failed"
@@ -1023,10 +1044,11 @@ fn action_task_description(
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
-            let argv = serde_json::to_string(&argv).unwrap_or_else(|_| "[]".into());
+            let command = command_preview(&argv)
+                .unwrap_or_else(|| serde_json::to_string(&argv).unwrap_or_else(|_| "[]".into()));
             (
                 "Run".into(),
-                crate::core::terminal_text::tool_display(&format!("{argv} · {cwd}")),
+                crate::core::terminal_text::tool_display(&format!("{command} · {cwd}")),
             )
         }
         ToolName::ReplaceFileContent => (
@@ -1040,6 +1062,44 @@ fn action_task_description(
         ToolName::RequestDecision => (
             "Decision".into(),
             visible_literal(request.arguments["question"].as_str().unwrap_or("")),
+        ),
+        ToolName::ProcessStatus => (
+            "Check process".into(),
+            visible_literal(
+                request
+                    .arguments
+                    .get("process_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        request
+                            .arguments
+                            .get("pid")
+                            .and_then(|v| v.as_u64())
+                            .map(|n| n.to_string())
+                    })
+                    .as_deref()
+                    .unwrap_or("unknown"),
+            ),
+        ),
+        ToolName::ProcessStop => (
+            "Stop process".into(),
+            visible_literal(
+                request
+                    .arguments
+                    .get("process_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        request
+                            .arguments
+                            .get("pid")
+                            .and_then(|v| v.as_u64())
+                            .map(|n| n.to_string())
+                    })
+                    .as_deref()
+                    .unwrap_or("unknown"),
+            ),
         ),
     }
 }
@@ -1150,7 +1210,7 @@ fn active_status(state: &ChatState, elapsed: Option<Duration>, expanded: bool) -
 /// Only the work view owns these lines. Redrawing or closing it never commits
 /// them to terminal scrollback. Keep memory bounded for long-running sessions.
 #[derive(Default)]
-struct WorkLog {
+pub(crate) struct WorkLog {
     lines: std::collections::VecDeque<(String, bool, u64)>,
     sequence: u64,
     bytes: usize,
@@ -1275,7 +1335,13 @@ impl WorkLog {
                 .map(|(id, part, _)| (*id, *part))
         }
     }
-    fn page(&self, offset: usize, capacity: usize, width: usize, diagnostics: bool) -> Vec<String> {
+    pub(crate) fn page(
+        &self,
+        offset: usize,
+        capacity: usize,
+        width: usize,
+        diagnostics: bool,
+    ) -> Vec<String> {
         if capacity == 0 {
             return vec![];
         }
@@ -1475,9 +1541,26 @@ fn operation_verb(entry: &crate::domain::services::chat::OperationTranscriptEntr
         ("Command", "Denied" | "Not executed" | "Not run") => "Skipped command".to_owned(),
         ("Command", "Outcome unknown") => "Command outcome unknown".to_owned(),
         ("Command", "Stopped at time limit") => "Stopped command".to_owned(),
-        ("File change", "Applied") => "Updated".to_owned(),
+        ("Command", _) => {
+            if serde_json::from_str::<serde_json::Value>(entry.output.trim())
+                .ok()
+                .is_some_and(|val| val["status"] == "running" && val["pid"].is_u64())
+            {
+                "Started background process".to_owned()
+            } else {
+                "Ran".to_owned()
+            }
+        }
+        ("File change", "Applied") => {
+            if entry.output.contains("@@ -0,0") {
+                "Created".to_owned()
+            } else {
+                "Edited".to_owned()
+            }
+        }
         ("File change", _) => "Proposed".to_owned(),
-        ("Command", _) => "Ran".to_owned(),
+        ("Process status", _) => "Checked process".to_owned(),
+        ("Process stop", _) => "Stopped process".to_owned(),
         ("Search", _) => "Searched".to_owned(),
         ("Read", _) => "Read".to_owned(),
         _ => clean(&entry.kind),
@@ -1591,8 +1674,10 @@ fn operation_output_lines(
         .output
         .lines()
         .filter(|line| {
-            entry.kind != "File change"
-                || (*line != "File change applied." && !line.starts_with("Updated "))
+            !line.starts_with("outcome_kind: ")
+                && *line != "status: NoMatches"
+                && (entry.kind != "File change"
+                    || (*line != "File change applied." && !line.starts_with("Updated ")))
         })
         .map(|line| {
             if entry.kind == "File change" {
@@ -1634,7 +1719,7 @@ fn operation_output_lines(
 
 fn operation_branch_prefix(entry: &crate::domain::services::chat::OperationTranscriptEntry) -> &'static str {
     if entry.depth == 0 {
-        "  ● "
+        "  • "
     } else if entry.is_last_child {
         "  └─ "
     } else {
@@ -1763,10 +1848,10 @@ fn render_activity_line(
         let branch = operation_branch_prefix(entry);
         if entry.depth == 0 {
             write!(out, "  ")?;
-            if let Some(color) = marker_color {
+            if let Some(color) = marker_color.or_else(|| fg(|theme| theme.chrome, Color::DarkGrey)) {
                 queue!(out, SetForegroundColor(color))?;
             }
-            write!(out, "●")?;
+            write!(out, "•")?;
             if colour {
                 queue!(out, ResetColor)?;
                 queue!(out, SetAttribute(Attribute::Bold))?;
@@ -1833,7 +1918,10 @@ fn render_activity_line(
             .rev()
             .find(|entry| operation_outcome(entry) == outcome);
         let color = matching_entry.map(|entry| {
-            if outcome.starts_with("No matches") || outcome.starts_with("No lines") {
+            if outcome.starts_with("No matches")
+                || outcome.starts_with("No matching")
+                || outcome.starts_with("No lines")
+            {
                 semantic_color(theme, |theme| theme.chrome, Color::Reset)
             } else {
                 operation_outcome_color(entry, theme)
@@ -1926,17 +2014,54 @@ fn render_activity_line(
         }
         return Ok(());
     }
-    if line.starts_with("  ✓ Completed") {
+    if line.starts_with("  ✓ Completed") || line.starts_with("    ✓ ") {
         if let Some(color) = fg(|theme| theme.success, Color::Green) {
             queue!(out, SetForegroundColor(color))?;
         }
-        write!(out, "  ✓")?;
-        if colour {
-            queue!(out, ResetColor, SetAttribute(Attribute::Bold))?;
+        if line.starts_with("  ✓ Completed") {
+            write!(out, "  ✓")?;
+            if colour {
+                queue!(out, ResetColor, SetAttribute(Attribute::Bold))?;
+            }
+            write!(out, "{}", line.strip_prefix("  ✓").unwrap_or(line))?;
+            if colour {
+                queue!(out, SetAttribute(Attribute::Reset))?;
+            }
+        } else {
+            write!(out, "{line}")?;
+            if colour {
+                queue!(out, ResetColor)?;
+            }
         }
-        write!(out, "{}", line.strip_prefix("  ✓").unwrap_or(line))?;
+        return Ok(());
+    }
+    if line.starts_with("  Task progress") || line == "  • Explored" {
+        if colour {
+            queue!(out, SetAttribute(Attribute::Bold))?;
+        }
+        write!(out, "{line}")?;
         if colour {
             queue!(out, SetAttribute(Attribute::Reset))?;
+        }
+        return Ok(());
+    }
+    if line.starts_with("    ├─ ") || line.starts_with("    └─ ") || line.starts_with("    ○ ") {
+        if let Some(color) = fg(|theme| theme.chrome, Color::DarkGrey) {
+            queue!(out, SetForegroundColor(color))?;
+        }
+        write!(out, "{line}")?;
+        if colour {
+            queue!(out, ResetColor)?;
+        }
+        return Ok(());
+    }
+    if line.starts_with("    ◐ ") {
+        if let Some(color) = fg(|theme| theme.pending, Color::Yellow) {
+            queue!(out, SetForegroundColor(color))?;
+        }
+        write!(out, "{line}")?;
+        if colour {
+            queue!(out, ResetColor)?;
         }
         return Ok(());
     }
@@ -2191,7 +2316,8 @@ pub struct Surface {
     detail_capacity: usize,
     stats_view: Option<Vec<StatsDisplayLine>>,
     stats_offset: usize,
-    work: WorkLog,
+    pub(crate) work: WorkLog,
+    pub(crate) transcript: super::transcript::TranscriptStore,
     diagnostics: bool,
     title: String,
     directory: String,
@@ -2236,6 +2362,7 @@ impl Surface {
             stats_view: None,
             stats_offset: 0,
             work: WorkLog::default(),
+            transcript: super::transcript::TranscriptStore::default(),
             diagnostics: false,
             title: String::new(),
             directory: std::env::current_dir()
@@ -2272,6 +2399,7 @@ impl Surface {
         self.active_code_lang = None;
         self.prose_wrap = false;
         self.work = WorkLog::default();
+        self.transcript.clear();
         self.title.clear();
         self.diagnostics = false;
     }
@@ -2971,6 +3099,49 @@ impl Surface {
         out.flush()
     }
 
+    pub fn flush_explored(&mut self, out: &mut impl Write) -> io::Result<()> {
+        let Some(block) = self.transcript.flush_explored() else {
+            return Ok(());
+        };
+        let super::transcript::TranscriptBlock::ExploredGroup { items } = block else {
+            return Ok(());
+        };
+        self.clear(out)?;
+        let theme = if self.colour { terminal_theme() } else { None };
+        let render_state = ChatState::default();
+        let rows = super::transcript::format_explored_group_lines(&items, self.columns);
+        if self.has_transcript_block {
+            write!(out, "\r\n")?;
+        }
+        for row in rows {
+            write!(out, "\r\n")?;
+            render_activity_line(out, &row, &render_state, theme, self.colour)?;
+        }
+        write!(out, "\r\n")?;
+        out.flush()?;
+        self.has_transcript_block = true;
+        Ok(())
+    }
+
+    pub fn complete_turn(&mut self, out: &mut impl Write, elapsed_ms: u64) -> io::Result<()> {
+        self.flush_responses(out)?;
+        self.flush_explored(out)?;
+        self.clear(out)?;
+        self.transcript.push_completion(elapsed_ms);
+        let summary = format!(
+            "  ✓ Completed · {}",
+            crate::core::duration::milliseconds(elapsed_ms)
+        );
+        self.work.push(&summary);
+        let theme = if self.colour { terminal_theme() } else { None };
+        let render_state = ChatState::default();
+        write!(out, "\r\n")?;
+        render_activity_line(out, &summary, &render_state, theme, self.colour)?;
+        write!(out, "\r\n")?;
+        self.has_transcript_block = true;
+        out.flush()
+    }
+
     pub fn operation_result(
         &mut self,
         out: &mut impl Write,
@@ -2984,6 +3155,11 @@ impl Surface {
         let entry = &entry;
         self.work.result(entry);
         self.flush_responses(out)?;
+        if self.transcript.push_operation(entry).is_none() {
+            // Consecutive depth-0 Read/Search operations group into one live `• Explored` block.
+            return Ok(());
+        }
+        self.flush_explored(out)?;
         self.clear(out)?;
         self.message_indent.clear();
         self.line.clear();
@@ -3058,34 +3234,20 @@ impl Surface {
     }
 
     pub fn commentary(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
-        let cleaned = clean(text).trim().to_owned();
-        if cleaned.is_empty() {
+        if !self.transcript.push_commentary(text) {
             return Ok(());
         }
+        let cleaned = clean(text).trim().to_owned();
         self.work.activity(&format!("● {cleaned}"));
         self.flush_responses(out)?;
+        self.flush_explored(out)?;
         self.clear(out)?;
         self.message_indent.clear();
         self.line.clear();
-        let max_width = self.prose_column_limit();
-        let mut lines = display_wrap_words(&cleaned, max_width.saturating_sub(4).max(12));
-        if let Some(first) = lines.first() {
-            if self.colour {
-                if let Some(color) = terminal_theme().map(|t| t.chrome) {
-                    queue!(out, SetForegroundColor(color))?;
-                }
-            }
-            write!(out, "\r\n  ● {first}")?;
-            for rest in lines.drain(1..) {
-                write!(out, "\r\n    {rest}")?;
-            }
-            if self.colour {
-                queue!(out, ResetColor)?;
-            }
-            write!(out, "\r\n")?;
-            out.flush()?;
-            self.has_transcript_block = true;
-        }
+        let theme = if self.colour { terminal_theme() } else { None };
+        super::transcript::render_commentary_bold(out, &cleaned, self.columns, self.colour, theme)?;
+        out.flush()?;
+        self.has_transcript_block = true;
         Ok(())
     }
 
@@ -3164,6 +3326,7 @@ impl Surface {
             self.text(out, "\n  • Approval details unavailable\n")?;
             return Ok(());
         }
+        self.flush_explored(out)?;
         if self.message_band {
             queue!(out, ResetColor)?;
             self.message_band = false;
@@ -3176,6 +3339,14 @@ impl Surface {
             ToolName::RunCommand => "Run this command?",
             ToolName::ReplaceFileContent => "Apply this file change?",
             _ => "Allow this action?",
+        };
+        let action_label = match action.request.name {
+            ToolName::RunCommand if inspection_root(&action.request).is_some() => {
+                "Inspect directory metadata"
+            }
+            ToolName::RunCommand => "Run command",
+            ToolName::ReplaceFileContent => "Edit file",
+            _ => "Execute action",
         };
         self.text(
             out,
@@ -3199,6 +3370,7 @@ impl Surface {
         if self.colour {
             queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
         }
+        self.approval_line(out, 4, &format!("Action: {action_label}"))?;
         match action.request.name {
             ToolName::RunCommand => {
                 let cwd = action.request.arguments["cwd"].as_str().unwrap_or(".");
@@ -3206,7 +3378,14 @@ impl Surface {
                     .as_array()
                     .cloned()
                     .unwrap_or_default();
+                let mode_label = if action.request.arguments["background"].as_bool() == Some(true)
+                {
+                    "Background"
+                } else {
+                    "Foreground"
+                };
                 self.approval_line(out, 4, &format!("Directory: {}", visible_literal(cwd)))?;
+                self.approval_line(out, 4, &format!("Mode: {mode_label}"))?;
                 if let Some(root) = inspection_root(&action.request) {
                     self.approval_line(out, 4, &format!("Inspect: {}", visible_literal(root)))?;
                     self.approval_line(out,4,"Reads filesystem metadata for counts and sizes; no file contents. Coverage can be incomplete.")?;
@@ -3241,13 +3420,16 @@ impl Surface {
             }
             _ => self.text(out, "\n    Unsupported action details")?,
         }
-        // Why and how risky (Cortex 1.7). The reason is model text, so it is
-        // shown as a visible literal like the command.
-        let reason = action
+        if let Some(badge) = action.safety_badge() {
+            self.approval_line(out, 4, &format!("Safety: {}", visible_literal(&badge)))?;
+        }
+        // Grounded purpose comes from the model reason when present or
+        // deterministically from the command, directory, and active context.
+        let purpose = action
             .reason()
             .map(visible_literal)
-            .unwrap_or_else(|| "Cortex gave no reason.".to_owned());
-        self.approval_line(out, 4, &format!("Reason: {reason}"))?;
+            .unwrap_or_else(|| super::transcript::synthesize_approval_purpose(&action.request, None));
+        self.approval_line(out, 4, &format!("Purpose: {purpose}"))?;
         let (level, explanation) = action.decision.risk();
         if self.colour {
             let color = match level {
@@ -3467,6 +3649,7 @@ impl Surface {
         }
         self.clear(out)?;
         self.flush_responses(out)?;
+        self.flush_explored(out)?;
         if self.has_transcript_block {
             write!(out, "\r\n\r\n")?;
         } else {
@@ -3636,6 +3819,20 @@ impl Surface {
             ));
         }
         lines.extend(active_status(state, elapsed, expanded));
+        if elapsed.is_some() && !state.complete {
+            if let Some(progress) = state.task_progress.as_ref() {
+                lines.extend(super::transcript::format_task_progress_lines(
+                    progress,
+                    self.columns,
+                ));
+            }
+            if let Some(explored) = self.transcript.open_explored() {
+                lines.extend(super::transcript::format_explored_group_lines(
+                    explored,
+                    self.columns,
+                ));
+            }
+        }
         let has_active_status = !lines.is_empty();
         if !expanded {
             for line in &mut lines {
@@ -3710,69 +3907,36 @@ impl Surface {
             let content_width = self.panel_content_width();
             let editor_cols = (margin.len() + content_width + 2).min(self.columns);
             let tinted = theme.is_some();
-            let spacious_empty = editor.text.is_empty() && self.height >= 18 && tinted;
-            if tinted {
-                let start = lines.len();
-                if spacious_empty {
-                    lines.push(margin.to_owned());
-                }
-                let max_rows = if self.height >= 18 {
-                    6
-                } else if self.height >= 12 {
-                    3
-                } else {
-                    1
-                };
-                let placeholder = if self.execution_paused {
-                    "› Steer Cortex (R to resume, Esc to cancel)"
-                } else if elapsed.is_some() {
-                    "› Steer active turn (Ctrl+P pause, Ctrl+C stop)"
-                } else {
-                    "› Message Cortex"
-                };
-                let (draft, column, row) = if editor.text.is_empty() {
-                    (placeholder.to_owned(), 4, 0)
-                } else {
-                    editor_view(editor, editor_cols, max_rows)
-                };
-                let draft_lines = draft.lines().collect::<Vec<_>>();
-                let draft_start = lines.len();
-                lines.extend(draft_lines.iter().map(|line| format!("{margin}{line}")));
-                composer_draft = Some(draft_start..lines.len());
-                if spacious_empty {
-                    lines.push(margin.to_owned());
-                }
-                composer_band = Some(start..lines.len());
-                cursor = Some((column, row + start as u16 + u16::from(spacious_empty)));
+            let rule_width = content_width.max(1);
+            lines.push(format!("{margin}{}", "─".repeat(rule_width)));
+            let max_rows = if self.height >= 18 {
+                6
+            } else if self.height >= 12 {
+                3
             } else {
-                let rule_width = content_width.max(1);
-                lines.push(format!("{margin}{}", "─".repeat(rule_width)));
-                let max_rows = if self.height >= 18 {
-                    6
-                } else if self.height >= 12 {
-                    3
-                } else {
-                    1
-                };
-                let placeholder = if self.execution_paused {
-                    "› Steer Cortex (R to resume, Esc to cancel)"
-                } else if elapsed.is_some() {
-                    "› Steer active turn (Ctrl+P pause, Ctrl+C stop)"
-                } else {
-                    "› Message Cortex"
-                };
-                let (draft, column, row) = if editor.text.is_empty() {
-                    (placeholder.to_owned(), 4, 0)
-                } else {
-                    editor_view(editor, editor_cols, max_rows)
-                };
-                let draft_lines = draft.lines().collect::<Vec<_>>();
-                let draft_start = lines.len();
-                lines.extend(draft_lines.iter().map(|line| format!("{margin}{line}")));
-                composer_draft = Some(draft_start..lines.len());
-                cursor = Some((column, row + draft_start as u16));
-                lines.push(format!("{margin}{}", "─".repeat(rule_width)));
+                1
+            };
+            let placeholder = if self.execution_paused {
+                "› Steer Cortex (R to resume, Esc to cancel)"
+            } else if elapsed.is_some() {
+                "› Steer active turn (Ctrl+P pause, Ctrl+C stop)"
+            } else {
+                "› Message Cortex"
+            };
+            let (draft, column, row) = if editor.text.is_empty() {
+                (placeholder.to_owned(), 4, 0)
+            } else {
+                editor_view(editor, editor_cols, max_rows)
+            };
+            let draft_lines = draft.lines().collect::<Vec<_>>();
+            let draft_start = lines.len();
+            lines.extend(draft_lines.iter().map(|line| format!("{margin}{line}")));
+            composer_draft = Some(draft_start..lines.len());
+            if tinted {
+                composer_band = Some(draft_start..lines.len());
             }
+            cursor = Some((column, row + draft_start as u16));
+            lines.push(format!("{margin}{}", "─".repeat(rule_width)));
             let hint = if suggestion_count > 0 {
                 if self.columns >= 64 {
                     "    ↑↓ choose · Enter run · Tab complete · Esc close"
@@ -3781,10 +3945,12 @@ impl Surface {
                 } else {
                     "    ↑↓ run · Tab · Esc"
                 }
+            } else if self.awaiting_approval {
+                "    Waiting for approval · ↑↓ choose · Enter confirm · Y yes · N no"
             } else if self.execution_paused {
-                "    Enter steer · R resume · Esc cancel · Ctrl+O work"
+                "    Paused · Enter steer · R resume · Esc cancel · Ctrl+O work"
             } else if elapsed.is_some() {
-                "    Enter steer · Ctrl+P pause · Ctrl+C stop · Ctrl+O work"
+                "    Working · Enter steer · Ctrl+P pause · Ctrl+C stop · Ctrl+O work"
             } else if editor.text.contains('\n')
                 || self.columns < 64
                 || cfg!(target_os = "android")
@@ -3795,11 +3961,15 @@ impl Surface {
             } else {
                 "    Enter send   Ctrl+J newline   Hold Space dictate"
             };
-            let hint = if suggestion_count == 0 && !expanded && elapsed.is_none() {
+            let hint = if suggestion_count == 0
+                && !expanded
+                && elapsed.is_none()
+                && !self.awaiting_approval
+            {
                 if self.columns < 64 {
-                    format!("{margin}Enter send · Ctrl+J · Ctrl+O")
+                    format!("{margin}Ready · Enter send · Ctrl+J · Ctrl+O")
                 } else {
-                    format!("    Ctrl+O work · {}", hint.trim_start())
+                    format!("    Ready · Ctrl+O work · {}", hint.trim_start())
                 }
             } else {
                 hint.to_owned()
@@ -4702,7 +4872,7 @@ mod editor_tests {
         assert!(!collapsed.contains("⎿ 2 lines"));
         assert!(!collapsed.contains("2: second line"));
         let expanded = activity_lines(&state, true, Some(Duration::from_secs(2)), 24).join("\n");
-        assert!(expanded.contains("● Read example.txt · 1s"));
+        assert!(expanded.contains("• Read example.txt · 1s"));
         assert!(expanded.contains("⎿ 2 lines"));
         assert!(expanded.contains("1: first line"));
         assert!(expanded.contains("2: second line"));
@@ -4821,7 +4991,7 @@ mod editor_tests {
 
     #[test]
     fn operation_start_is_transient_and_result_is_committed_once() {
-        let mut surface = Surface::new(24, 8, false);
+        let mut surface = Surface::new(80, 24, false);
         let mut output = Vec::new();
         let target = "workspace/path/with/a/long/filename.rs";
         surface
@@ -4852,10 +5022,12 @@ mod editor_tests {
                 },
             )
             .unwrap();
+        surface.flush_explored(&mut output).unwrap();
         let output = String::from_utf8(output).unwrap();
-        // The raw stream contains the cleared live indicator and committed result.
-        assert_eq!(output.matches("● Read").count(), 2);
-        assert!(output.contains("⎿ 2 lines"));
+        // The raw stream contains the transient start and committed grouped Explored result.
+        assert!(output.contains("• Explored"));
+        assert!(output.contains("└─ Read"));
+        assert!(output.contains("(2 lines)"));
         let work = surface.work.page(0, 20, 80, false).join("\n");
         assert!(work.contains(target));
         assert_eq!(work.matches("⎿ 2 lines").count(), 1);
@@ -4952,9 +5124,11 @@ mod editor_tests {
         surface.approval(&mut output, &action, false).unwrap();
         let card = String::from_utf8(output).unwrap();
         assert!(card.contains("Run this command?"));
+        assert!(card.contains("Action: Run command"));
+        assert!(card.contains("Mode: Foreground"));
         assert!(card.contains("$ find /tmp -size +100M"), "{card}");
         assert!(
-            card.contains("Reason: Find big files\\u{1b}[31m in /tmp."),
+            card.contains("Purpose: Find big files\\u{1b}[31m in /tmp."),
             "model text must not reach the terminal as control codes: {card}"
         );
         assert!(!card.contains('\u{1b}'));
@@ -5011,8 +5185,10 @@ mod editor_tests {
         assert!(output.contains("\\n"));
         assert!(output.contains("+ new"));
         assert!(output.contains("\\u{202e}"));
-        // Cortex 1.7: reason, risk and an arrow choice list.
-        assert!(output.contains("Reason: Cortex gave no reason."));
+        // Cortex 1.7: grounded purpose, risk and an arrow choice list.
+        assert!(!output.contains("Cortex gave no reason."));
+        assert!(output.contains("Purpose: Update src/example.rs\\u{1b}[31m with the proposed replacement"));
+        assert!(output.contains("Action: Edit file"));
         assert!(
             output
                 .contains("Risk: Low · It stays inside the project folder and removes no content.")
@@ -5034,7 +5210,7 @@ mod editor_tests {
         assert!(output.contains("Child · Apply this file change?"));
         let path_rows = output
             .lines()
-            .skip(2)
+            .skip(3)
             .take_while(|line| !line.contains("Proposed exact replacement"));
         let reconstructed = path_rows.map(str::trim).collect::<String>();
         assert_eq!(reconstructed, path);
@@ -5667,10 +5843,10 @@ mod recording_row_update_tests {
         surface.operation_result(&mut out, &entry).unwrap();
         let rendered = String::from_utf8(out).unwrap();
         assert!(!rendered.contains('\u{1b}'));
-        assert!(rendered.contains("● Updated src/main.rs"));
+        assert!(rendered.contains("• Edited src/main.rs"));
         assert!(rendered.contains("⎿ Applied · +1 -1"));
         assert!(!rendered.contains("File change applied."));
-        assert_eq!(rendered.matches("Updated src/main.rs").count(), 1);
+        assert_eq!(rendered.matches("Edited src/main.rs").count(), 1);
         assert!(rendered.contains("  11 - let b = 2;"));
         assert!(rendered.contains("  11 + let b = 3;"));
     }
@@ -5884,5 +6060,58 @@ mod recording_row_update_tests {
         for row in code_rows {
             assert!(row.width() <= 80);
         }
+    }
+
+    #[test]
+    fn no_matches_and_completion_summary_and_framed_composer_render_cleanly() {
+        let mut surface = Surface::new(100, 30, false);
+        let mut out = Vec::new();
+        let entry = crate::domain::services::chat::OperationTranscriptEntry {
+            kind: "Command".into(),
+            target: "lsof -i :8080".into(),
+            status: "exit code 1".into(),
+            elapsed_ms: 15,
+            output: "exit code: 1\noutcome_kind: no_matches\nstdout:\n\nstderr:\n\nNo matching process found.".into(),
+            ..Default::default()
+        };
+        surface.operation_result(&mut out, &entry).unwrap();
+        surface.complete_turn(&mut out, 1450).unwrap();
+        let state = ChatState {
+            task_progress: Some(crate::domain::services::chat::TaskProgressState {
+                completed: 1,
+                total: 2,
+                steps: vec![
+                    crate::domain::services::chat::TaskProgressItem {
+                        id: "1".into(),
+                        title: "Check port".into(),
+                        status: crate::domain::services::chat::TaskProgressStatus::Completed,
+                    },
+                    crate::domain::services::chat::TaskProgressItem {
+                        id: "2".into(),
+                        title: "Start server".into(),
+                        status: crate::domain::services::chat::TaskProgressStatus::InProgress,
+                    },
+                ],
+            }),
+            ..Default::default()
+        };
+        let editor = Editor::default();
+        surface
+            .paint(
+                &mut out,
+                &state,
+                false,
+                Some(Duration::from_secs(2)),
+                Some(&editor),
+                None,
+            )
+            .unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("• Ran lsof -i :8080"));
+        assert!(rendered.contains("⎿ No matching process found."));
+        assert!(!rendered.contains("exit code 1"));
+        assert!(rendered.contains("✓ Completed · 1s"));
+        assert!(rendered.contains("Task progress · 1 of 2"));
+        assert!(rendered.contains("Working · Enter steer · Ctrl+P pause"));
     }
 }
