@@ -2645,6 +2645,7 @@ fn switch_to_conversation<G: ChatApi + 'static>(
         human_messages: page
             .inputs
             .iter()
+            .filter(|input| !input.text.starts_with("[steer:"))
             .rev()
             .map(|input| input.text.clone())
             .collect(),
@@ -5126,6 +5127,8 @@ fn submit_tool_call(
                                     chat: chat.clone(),
                                     output: output.clone(),
                                     action: receipt.action_id.clone(),
+                                    call_id: request.call_id.clone(),
+                                    action_digest: request.action_digest(),
                                 },
                                 state.command_safety_first_party,
                             )
@@ -5326,7 +5329,7 @@ fn show_permission_notice(
                 ExecutionDecision::Deny(_) => None,
             };
             if let Some(notice) = notice {
-                surface.text(out, &format!("\n{}\n", notice.message()))?;
+                surface.text(out, &format!("\n  {}\n", notice.message()))?;
             }
         }
     }
@@ -5930,6 +5933,54 @@ fn answer_pending_action(
         .ok_or(ChatFailure::InvalidResponse)?;
     action.completed_result = Some(output_text);
     submit_completed_action_result(api, state, &chat, &output, worker)
+}
+
+fn is_stale_approval_error(error: ChatFailure) -> bool {
+    matches!(
+        error,
+        ChatFailure::InvalidResponse
+            | ChatFailure::HttpStatus(404 | 409 | 410)
+            | ChatFailure::ExecutionOutcomeUncertain
+            | ChatFailure::AgentProtocolUnavailable
+            | ChatFailure::ChatDeleted
+            | ChatFailure::Unauthorized
+    )
+}
+
+fn clear_stale_pending_approval(
+    target: &mut ChatState,
+    worker: &mut ActionWorker,
+    surface: &mut Surface,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    target.pending_action = None;
+    target.tool_request = None;
+    worker.cancel();
+    worker.join();
+    surface.set_awaiting_approval(false);
+    surface.text(
+        out,
+        "\n  The pending approval expired or this turn already ended.\n",
+    )
+}
+
+fn recover_stale_approval_on_error(
+    target: &mut ChatState,
+    worker: &mut ActionWorker,
+    surface: &mut Surface,
+    out: &mut impl Write,
+    error: ChatFailure,
+) -> io::Result<bool> {
+    let awaiting_before_execution = target
+        .pending_action
+        .as_ref()
+        .is_some_and(|action| action.completed_result.is_none());
+    if awaiting_before_execution && is_stale_approval_error(error) {
+        clear_stale_pending_approval(target, worker, surface, out)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
 }
 
 fn submit_completed_action_result(
@@ -6997,6 +7048,7 @@ fn interactive<G: ChatApi + 'static>(
         .map(|page| {
             page.inputs
                 .iter()
+                .filter(|input| !input.text.starts_with("[steer:"))
                 .rev()
                 .map(|input| input.text.clone())
                 .collect()
@@ -7161,7 +7213,6 @@ fn interactive<G: ChatApi + 'static>(
         if let Some(child) = child_state.as_mut() {
             child.command_assessor = Some(command_assessor.clone());
             child.command_safety_first_party = state.command_safety_first_party;
-            child.human_messages = state.human_messages.clone();
         }
         dirty |= refresh_local_execution_indicator(&mut local_actions, &mut surface);
         let assessment_session = remote
@@ -7295,10 +7346,28 @@ fn interactive<G: ChatApi + 'static>(
             match message {
                 BoundChildMessage::Bound(chat, output) => {
                     child_answer_started = false;
+                    let child_human_messages = api
+                        .history(&chat)
+                        .map(|page| {
+                            page.inputs
+                                .iter()
+                                .filter(|input| !input.text.starts_with("[steer:"))
+                                .rev()
+                                .map(|input| input.text.clone())
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_else(|_| {
+                            state
+                                .pending_delegation
+                                .as_ref()
+                                .and_then(|d| d.arguments["task"].as_str())
+                                .map(|t| vec![t.to_owned()])
+                                .unwrap_or_default()
+                        });
                     child_state = Some(ChatState {
                         command_assessor: Some(command_assessor.clone()),
                         command_safety_first_party: super::safety::first_party_allowed(),
-                        human_messages: state.human_messages.clone(),
+                        human_messages: child_human_messages,
                         chat_id: Some(chat),
                         output_id: Some(output),
                         awaiting_replay_boundary: true,
@@ -7905,6 +7974,10 @@ fn interactive<G: ChatApi + 'static>(
                 state.tool_request = None;
                 state.pending_delegation = None;
                 state.pending_decision = None;
+                surface.set_awaiting_approval(false);
+                if state.output_id.is_none() && started.is_some() {
+                    state.human_messages.pop();
+                }
                 // A finished/failed stream cannot authorize new work. A
                 // previously claimed operation is stopped and drained by its
                 // worker; it must never be recreated by a later Y key.
@@ -8146,6 +8219,7 @@ fn interactive<G: ChatApi + 'static>(
                 Ok(context) => context,
                 Err(error) => {
                     surface.error(out, &format!("Phone prompt was not sent: project context could not be prepared: {error}"))?;
+                    state.human_messages.pop();
                     remote_commands.prompts.push_front(prompt);
                     started = None;
                     // No chat POST was sent. Back off preflight retries instead
@@ -8468,10 +8542,21 @@ fn interactive<G: ChatApi + 'static>(
                     && state.pending_decision.is_some()
                 {
                     let pending = state.pending_decision.take().expect("decision pending");
-                    let summary = answer_decision(api.as_ref(), &mut state, &pending, outcome)
-                        .map_err(failure)?;
                     surface.set_awaiting_approval(false);
-                    surface.text(out, &format!("\n{summary}\n"))?;
+                    match answer_decision(api.as_ref(), &mut state, &pending, outcome) {
+                        Ok(summary) => surface.text(out, &format!("\n{summary}\n"))?,
+                        Err(error) if is_stale_approval_error(error) => {
+                            surface.text(
+                                out,
+                                "\n  The pending approval expired or this turn already ended.\n",
+                            )?;
+                        }
+                        Err(error) => {
+                            state.pending_decision = Some(pending);
+                            surface.set_awaiting_approval(true);
+                            return Err(failure(error));
+                        }
+                    }
                     dirty = true;
                     continue;
                 }
@@ -8483,6 +8568,7 @@ fn interactive<G: ChatApi + 'static>(
                     && state.pending_delegation.is_some()
                 {
                     let request = state.pending_delegation.take().expect("delegation pending");
+                    surface.set_awaiting_approval(false);
                     if *approved {
                         state.tool_request = Some(request);
                         let session = action_session_for(
@@ -8492,16 +8578,26 @@ fn interactive<G: ChatApi + 'static>(
                             mode,
                         )
                         .map_err(failure)?;
-                        submit_tool_call(
+                        match submit_tool_call(
                             api.as_ref(),
                             &mut state,
                             session.as_deref(),
                             true,
                             mode,
                             true,
-                        )
-                        .map_err(failure)?;
-                        surface.text(out, "\nChild task approved and registered.\n")?;
+                        ) {
+                            Ok(_) => {
+                                surface.text(out, "\n  Child task approved and registered.\n")?
+                            }
+                            Err(error) if is_stale_approval_error(error) => {
+                                state.tool_request = None;
+                                surface.text(
+                                    out,
+                                    "\n  The pending approval expired or this turn already ended.\n",
+                                )?;
+                            }
+                            Err(error) => return Err(failure(error)),
+                        }
                     } else {
                         let typed;
                         let result = match note {
@@ -8513,26 +8609,40 @@ fn interactive<G: ChatApi + 'static>(
                             }
                             None => "Not executed: child delegation was denied.",
                         };
-                        api.submit_tool_result(
-                            state
-                                .chat_id
-                                .as_deref()
-                                .ok_or_else(|| failure(ChatFailure::InvalidResponse))?,
-                            state
-                                .output_id
-                                .as_deref()
-                                .ok_or_else(|| failure(ChatFailure::InvalidResponse))?,
+                        let (Some(chat_id), Some(output_id)) =
+                            (state.chat_id.as_deref(), state.output_id.as_deref())
+                        else {
+                            surface.text(
+                                out,
+                                "\n  The pending approval expired or this turn already ended.\n",
+                            )?;
+                            dirty = true;
+                            continue;
+                        };
+                        match api.submit_tool_result(
+                            chat_id,
+                            output_id,
                             &ToolResult {
                                 call_id: request.call_id.clone(),
                                 name: request.name,
                                 output: result.into(),
                             },
-                        )
-                        .map_err(failure)?;
-                        let summary =
-                            record_cli_operation(&mut state, &request, result, Duration::ZERO);
-                        surface.text(out, &format!("\n{summary}\n"))?;
+                        ) {
+                            Ok(()) => {
+                                let summary =
+                                    record_cli_operation(&mut state, &request, result, Duration::ZERO);
+                                surface.text(out, &format!("\n{summary}\n"))?;
+                            }
+                            Err(error) if is_stale_approval_error(error) => {
+                                surface.text(
+                                    out,
+                                    "\n  The pending approval expired or this turn already ended.\n",
+                                )?;
+                            }
+                            Err(error) => return Err(failure(error)),
+                        }
                     }
+                    dirty = true;
                     continue;
                 }
                 if let Some((approved, note)) = approval_answer {
@@ -8541,14 +8651,21 @@ fn interactive<G: ChatApi + 'static>(
                         .map(|remote| remote.session_id.as_str())
                         .or(local_actions.session_id.as_deref());
                     let Some(session) = session else {
-                        surface.error(out, "Approval session unavailable; action not executed.")?;
-                        if let Some(child) = child_state.as_mut()
-                            && child.pending_action.is_some()
+                        let target = if let Some(child) = child_state
+                            .as_mut()
+                            .filter(|c| c.pending_action.is_some())
                         {
-                            child.pending_action = None;
+                            child
                         } else {
-                            state.pending_action = None;
-                        }
+                            &mut state
+                        };
+                        clear_stale_pending_approval(
+                            target,
+                            &mut action_worker,
+                            &mut surface,
+                            out,
+                        )?;
+                        dirty = true;
                         continue;
                     };
                     let target = if state.pending_action.is_some() {
@@ -8575,19 +8692,28 @@ fn interactive<G: ChatApi + 'static>(
                             },
                         )?,
                         Err(error) => {
-                            surface.error(
+                            if !recover_stale_approval_on_error(
+                                target,
+                                &mut action_worker,
+                                &mut surface,
                                 out,
-                                &format!(
-                                    "{}: {error}",
-                                    if state.pending_action.as_ref().is_some_and(|action| action.completed_result.is_some()) {
-                                        "Action result delivery is pending; the action will not run again"
-                                    } else {
-                                        "Approval or claim was not confirmed; this client will not retry execution automatically"
-                                    }
-                                ),
-                            )?
+                                error,
+                            )? {
+                                surface.error(
+                                    out,
+                                    &format!(
+                                        "{}: {error}",
+                                        if target.pending_action.as_ref().is_some_and(|action| action.completed_result.is_some()) {
+                                            "Action result delivery is pending; the action will not run again"
+                                        } else {
+                                            "Approval or claim was not confirmed; this client will not retry execution automatically"
+                                        }
+                                    ),
+                                )?;
+                            }
                         }
                     }
+                    dirty = true;
                     continue;
                 }
                 if receiver.is_some() {
@@ -15367,8 +15493,16 @@ mod remote_off_disconnect_tests {
             true,
         )
         .unwrap();
-        dispatch_pending_steers(&api, &state, &mut controls, &mut pending, &mut surface, &mut out)
-            .unwrap();
+        dispatch_pending_steers(
+            &api,
+            &state,
+            &mut controls,
+            &mut pending,
+            &mut surface,
+            &mut out,
+        )
+        .unwrap();
+        assert!(state.human_messages.is_empty());
         assert!(!controls.paused);
         assert!(pending.is_empty());
         let recorded = api.calls.lock().unwrap().clone();
@@ -15731,5 +15865,67 @@ mod remote_off_disconnect_tests {
         };
         assert!(state.apply(&done).unwrap());
         assert!(state.task_progress.is_none());
+    }
+
+    #[test]
+    fn stale_approval_recovery_clears_modal_and_stops_worker_without_looping() {
+        let mut state = ChatState {
+            chat_id: Some("10000000-0000-4000-8000-000000000001".into()),
+            output_id: Some("20000000-0000-4000-8000-000000000002".into()),
+            pending_action: Some(crate::domain::services::chat::PendingOutputAction {
+                request: crate::domain::models::tools::ToolRequest::from_event(&json!({
+                    "call_id": "30000000-0000-4000-8000-000000000003",
+                    "name": "run_command",
+                    "arguments": {"cwd": "/tmp", "argv": ["pwd"]}
+                }))
+                .unwrap(),
+                receipt: crate::domain::models::tools::OutputActionReceipt {
+                    action_id: "40000000-0000-4000-8000-000000000004".into(),
+                    call_id: "30000000-0000-4000-8000-000000000003".into(),
+                    name: "run_command".into(),
+                    action_kind: "command".into(),
+                    action_digest: String::new(),
+                    display: "Fixture".into(),
+                    expires_at: "2099-01-01T00:00:00Z".into(),
+                    status: "pending".into(),
+                },
+                preimage: crate::domain::services::tools::ActionPreimage::Command {
+                    cwd: std::path::PathBuf::from("/tmp"),
+                },
+                completed_result: None,
+                assessment: None,
+                decision: ExecutionDecision::Ask { notice: None },
+            }),
+            ..Default::default()
+        };
+        let mut worker = ActionWorker::default();
+        let mut surface = Surface::new(100, 30, false);
+        let mut out = Vec::new();
+        surface.set_awaiting_approval(true);
+
+        // CommandAssessmentPending must NOT drop the pending action.
+        assert!(!recover_stale_approval_on_error(
+            &mut state,
+            &mut worker,
+            &mut surface,
+            &mut out,
+            ChatFailure::CommandAssessmentPending,
+        )
+        .unwrap());
+        assert!(state.pending_action.is_some());
+
+        // InvalidResponse (e.g. after server 1062 idle timeout) immediately clears the stale modal.
+        assert!(recover_stale_approval_on_error(
+            &mut state,
+            &mut worker,
+            &mut surface,
+            &mut out,
+            ChatFailure::InvalidResponse,
+        )
+        .unwrap());
+        assert!(state.pending_action.is_none());
+        let plain = String::from_utf8(out).unwrap();
+        assert!(plain.contains("The pending approval expired or this turn already ended."));
+        assert!(!plain.contains("Approval or claim was not confirmed"));
     }
 }
