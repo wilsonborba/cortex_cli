@@ -323,11 +323,22 @@ pub fn synthesize_approval_purpose(
     }
 }
 
+pub fn task_progress_is_finished(progress: &TaskProgressState) -> bool {
+    progress.total > 0
+        && progress.completed >= progress.total
+        && !progress.steps.iter().any(|item| {
+            matches!(
+                item.status,
+                TaskProgressStatus::InProgress | TaskProgressStatus::Pending
+            )
+        })
+}
+
 pub fn format_task_progress_lines(progress: &TaskProgressState, cols: usize) -> Vec<String> {
-    if progress.steps.len() < 2 {
+    if progress.steps.len() < 2 || task_progress_is_finished(progress) {
         return Vec::new();
     }
-    let max_width = cols.saturating_sub(2).clamp(20, 96);
+    let max_width = cols.min(96).max(1);
     let mut lines = vec![clipped(
         &format!("  Task progress · {} of {}", progress.completed, progress.total),
         max_width,
@@ -352,8 +363,8 @@ pub fn format_explored_group_lines(items: &[ExploredEntry], cols: usize) -> Vec<
     if items.is_empty() {
         return Vec::new();
     }
-    let max_width = cols.saturating_sub(2).clamp(20, 120);
-    let mut lines = vec!["  • Explored".to_owned()];
+    let max_width = cols.min(120).max(1);
+    let mut lines = vec![clipped("  • Explored", max_width)];
     for (idx, item) in items.iter().enumerate() {
         let connector = if idx + 1 == items.len() { "└─" } else { "├─" };
         let summary = if item.summary.is_empty() {
@@ -804,5 +815,29 @@ mod tests {
         assert!(lines.contains("✓ Check port"));
         assert!(lines.contains("◐ Start server"));
         assert!(lines.contains("○ Stop server"));
+
+        let finished = TaskProgressState {
+            completed: 3,
+            total: 3,
+            steps: vec![
+                TaskProgressItem {
+                    id: "s1".into(),
+                    title: "Inspect port 8080".into(),
+                    status: TaskProgressStatus::Completed,
+                },
+                TaskProgressItem {
+                    id: "s2".into(),
+                    title: "Start local server".into(),
+                    status: TaskProgressStatus::Completed,
+                },
+                TaskProgressItem {
+                    id: "s3".into(),
+                    title: "Verify HTTP response".into(),
+                    status: TaskProgressStatus::Completed,
+                },
+            ],
+        };
+        assert!(task_progress_is_finished(&finished));
+        assert!(format_task_progress_lines(&finished, 80).is_empty());
     }
 }
