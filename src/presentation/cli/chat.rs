@@ -6,6 +6,7 @@ use super::{
     commands::ChatOptions,
     slash::{self, SlashCommand, StatsGroup},
     terminal::{self, Editor, RawTerminal, StatsBarColor, StatsDisplayLine, Surface, clipped},
+    transcript::TurnOutcome,
 };
 use crate::{
     core::{
@@ -2542,9 +2543,36 @@ fn render_history(page: &ChatPage, surface: &mut Surface, out: &mut impl Write) 
             .iter()
             .filter(|output| output.input_id == input.input_id && output.status != "running")
         {
-            surface.begin_assistant_turn(out)?;
-            surface.assistant_text(out, &format!("{}\n", clean(&output.text)))?;
-            surface.transcript.push_assistant_response(&output.text);
+            let error = output.run.as_ref().and_then(|run| run.error_number);
+            if output.status == "failed" && error == Some(1014) {
+                if let Some(run) = output.run.as_ref() {
+                    for stage in &run.stages {
+                        surface.diagnostic(&format!(
+                            "Saved phase · {} · {} · {}",
+                            clean(&stage.name),
+                            clean(&stage.status),
+                            crate::core::duration::milliseconds(stage.time_ms)
+                        ));
+                    }
+                }
+                surface.error(
+                    out,
+                    &format!("Blocked input (error 1014): {}", ChatFailure::Rejected(error)),
+                )?;
+                surface.work("Blocked input (error 1014).");
+                if let Some(run) = output.run.as_ref()
+                    && run.total_ms > 0
+                {
+                    surface.finish_turn(out, TurnOutcome::Failed, run.total_ms)?;
+                }
+                continue;
+            }
+            let has_text = !output.text.trim().is_empty();
+            if output.status != "failed" || has_text {
+                surface.begin_assistant_turn(out)?;
+                surface.assistant_text(out, &format!("{}\n", clean(&output.text)))?;
+                surface.transcript.push_assistant_response(&output.text);
+            }
             if let Some(run) = output.run.as_ref() {
                 for stage in &run.stages {
                     surface.diagnostic(&format!(
@@ -2554,22 +2582,40 @@ fn render_history(page: &ChatPage, surface: &mut Surface, out: &mut impl Write) 
                         crate::core::duration::milliseconds(stage.time_ms)
                     ));
                 }
-                if output.status == "done" && run.total_ms > 0 {
-                    surface.complete_turn(out, run.total_ms)?;
-                }
             }
             if output.status == "failed" {
-                let error = output.run.as_ref().and_then(|run| run.error_number);
                 surface.error(
                     out,
                     &format!("Saved response failed: {}", ChatFailure::Rejected(error)),
                 )?;
+                if let Some(run) = output.run.as_ref()
+                    && run.total_ms > 0
+                {
+                    surface.finish_turn(out, TurnOutcome::Failed, run.total_ms)?;
+                }
             } else if output.status == "cancelled" {
                 surface.text(
                     out,
                     "\nSaved response cancelled; displayed text is partial.\n",
                 )?;
                 surface.work("Saved response cancelled; displayed text is partial.");
+                if let Some(run) = output.run.as_ref()
+                    && run.total_ms > 0
+                {
+                    surface.finish_turn(out, TurnOutcome::Cancelled, run.total_ms)?;
+                }
+            } else if output.status == "done"
+                && let Some(run) = output.run.as_ref()
+                && run.total_ms > 0
+            {
+                let outcome = if output.text.contains("INCOMPLETE_TOOL_VERIFICATION")
+                    || matches!(error, Some(1074 | 1076))
+                {
+                    TurnOutcome::Partial
+                } else {
+                    TurnOutcome::Completed
+                };
+                surface.finish_turn(out, outcome, run.total_ms)?;
             }
         }
     }
@@ -5556,11 +5602,29 @@ fn record_cli_operation_with_target(
                     || output.contains("status: NoMatches")
                 {
                     "No matches".to_owned()
-                } else if serde_json::from_str::<Value>(output.trim())
-                    .ok()
-                    .is_some_and(|val| val["status"] == "running")
+                } else if let Ok(val) = serde_json::from_str::<Value>(output.trim())
+                    && (val["status"] == "running"
+                        || val["status"] == "exited"
+                        || val["status"] == "stopped"
+                        || val.get("exit_code").is_some()
+                        || val.get("signal").is_some()
+                        || val.get("outcome_kind").is_some())
                 {
-                    "Running".to_owned()
+                    if val["status"] == "running" {
+                        "Running".to_owned()
+                    } else if val["outcome_kind"] == "no_matches" {
+                        "No matches".to_owned()
+                    } else if let Some(code) = val["exit_code"].as_i64() {
+                        format!("exit code {code}")
+                    } else if let Some(sig) = val["signal"].as_i64().filter(|s| *s > 0) {
+                        format!("signal {sig}")
+                    } else if val["status"] == "stopped" {
+                        "Stopped".to_owned()
+                    } else if val["outcome_kind"] == "failed" {
+                        "Failed".to_owned()
+                    } else {
+                        "Returned".to_owned()
+                    }
                 } else if let Some(code) = output
                     .strip_prefix("exit code: ")
                     .and_then(|s| s.lines().next())
@@ -6962,6 +7026,7 @@ fn interactive<G: ChatApi + 'static>(
     }
     let (width, mut height) = crossterm::terminal::size()?;
     let mut surface = Surface::new(width, height, colour);
+    surface.enable_tty_size_sync();
     let running = history
         .as_ref()
         .map(running_output)
@@ -7838,9 +7903,24 @@ fn interactive<G: ChatApi + 'static>(
                                                     as u64
                                             })
                                         });
-                                        surface.complete_turn(out, elapsed_ms)?;
+                                        let outcome = if controls.stop_requested {
+                                            TurnOutcome::Cancelled
+                                        } else if state
+                                            .answer
+                                            .contains("INCOMPLETE_TOOL_VERIFICATION")
+                                        {
+                                            TurnOutcome::Partial
+                                        } else {
+                                            TurnOutcome::Completed
+                                        };
+                                        surface.finish_turn(out, outcome, elapsed_ms)?;
                                         completion_rendered = true;
                                     }
+                                    state.task_progress = None;
+                                    state.child_id = None;
+                                    state.child_call_id = None;
+                                    state.active_tool = None;
+                                    state.task = None;
                                     assistant_started = false;
                                     chat = state.chat_id.clone();
                                     parent_done_pending = true;
@@ -7944,6 +8024,27 @@ fn interactive<G: ChatApi + 'static>(
                 {
                     state.pending_action = None;
                 }
+                if !completion_rendered && let Some(started_at) = started {
+                    let elapsed_ms = state.total_ms.unwrap_or_else(|| {
+                        started_at
+                            .elapsed()
+                            .as_millis()
+                            .min(u128::from(u64::MAX)) as u64
+                    });
+                    let outcome = if controls.stop_requested {
+                        TurnOutcome::Cancelled
+                    } else {
+                        TurnOutcome::Failed
+                    };
+                    surface.finish_turn(out, outcome, elapsed_ms)?;
+                    completion_rendered = true;
+                }
+                state.task_progress = None;
+                state.child_id = None;
+                state.child_call_id = None;
+                state.active_tool = None;
+                state.task = None;
+                state.stage.clear();
                 active_remote_turn = None;
                 started = None;
                 parent_done_pending = false;
@@ -7963,7 +8064,7 @@ fn interactive<G: ChatApi + 'static>(
             let prompt_intent = slash::classify(&prompt.text);
             if prompt_intent != slash::InputIntent::Prompt {
                 surface.begin_input_turn(out, prompt.source)?;
-                surface.text(out, &format!("{}\n", clean(&prompt.text)))?;
+                surface.user_prompt_text(out, &prompt.text)?;
                 match prompt_intent {
                     slash::InputIntent::Command(command) => {
                         if matches!(command, SlashCommand::Resume(_))
@@ -8207,10 +8308,16 @@ fn interactive<G: ChatApi + 'static>(
                     && !r.publisher.failed.load(Ordering::Relaxed)
             }));
             surface.set_permission_mode(mode);
-            surface.set_runtime_metadata(
+            surface.set_runtime_metadata_full(
                 agent_options.model_id.as_deref().unwrap_or("default model"),
                 agent_options.effort.as_deref().unwrap_or("default effort"),
                 state.context_usage,
+                agent_options.needs_web,
+                agent_options
+                    .use_memory
+                    .then(|| agent_options.memory_scope.as_deref())
+                    .flatten(),
+                child_state.is_some() || state.child_id.is_some(),
             );
             let background_status = background_tasks.indicator();
             let awaiting_modal = receiver.is_some()
@@ -8686,12 +8793,10 @@ fn interactive<G: ChatApi + 'static>(
                         KeyCode::Left => editor.left(),
                         KeyCode::Right => editor.right(),
                         KeyCode::Up => {
-                            let width = crossterm::terminal::size()?.0.saturating_sub(4) as usize;
-                            editor.up(width);
+                            editor.up(surface.editor_wrap_width());
                         }
                         KeyCode::Down => {
-                            let width = crossterm::terminal::size()?.0.saturating_sub(4) as usize;
-                            editor.down(width);
+                            editor.down(surface.editor_wrap_width());
                         }
                         KeyCode::Home => editor.home(),
                         KeyCode::End => editor.end(),
@@ -9060,12 +9165,10 @@ fn interactive<G: ChatApi + 'static>(
                         command_selection.move_by(1, slash::suggestions(&editor.text).len());
                     }
                     KeyCode::Up => {
-                        let width = crossterm::terminal::size()?.0.saturating_sub(4) as usize;
-                        editor.up(width);
+                        editor.up(surface.editor_wrap_width());
                     }
                     KeyCode::Down => {
-                        let width = crossterm::terminal::size()?.0.saturating_sub(4) as usize;
-                        editor.down(width);
+                        editor.down(surface.editor_wrap_width());
                     }
                     KeyCode::Esc if editor.text.starts_with('/') => {
                         command_selection.dismiss();
@@ -15676,5 +15779,36 @@ mod remote_off_disconnect_tests {
         record_cli_operation(&mut state, &proc_req, "{\"status\":\"running\"}", Duration::from_millis(3));
         assert_eq!(state.operations.last().unwrap().kind, "Process status");
         assert_eq!(state.operations.last().unwrap().target, "1234");
+
+        let fail_bg_req = crate::domain::models::tools::ToolRequest::from_event(&json!({
+            "call_id": "30000000-0000-4000-8000-000000000033",
+            "name": "run_command",
+            "arguments": {"cwd": "/tmp", "argv": ["python3", "-m", "http.server", "18923"], "background": true}
+        }))
+        .unwrap();
+        record_cli_operation(
+            &mut state,
+            &fail_bg_req,
+            r#"{"exit_code":1,"outcome_kind":"failed","pid":16483,"status":"exited","stderr":"OSError: [Errno 48] Address already in use"}"#,
+            Duration::from_millis(810),
+        );
+        assert_eq!(state.operations.last().unwrap().status, "exit code 1");
+    }
+
+    #[test]
+    fn restored_1014_blocked_input_renders_error_without_misleading_assistant_text() {
+        let page: ChatPage = serde_json::from_value(json!({
+            "chat": {"session_id": "s", "app_id": "cortex", "title": "Blocked", "updated_at": "t"},
+            "inputs": [{"input_id": "i", "text": "Blocked prompt"}],
+            "outputs": [{"output_id": "o", "input_id": "i", "status": "failed", "text": "Should not render as answer", "run": {"total_ms": 50, "error_number": 1014}}]
+        }))
+        .unwrap();
+        let mut out = Vec::new();
+        render_history(&page, &mut Surface::new(100, 24, false), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Blocked input (error 1014)"));
+        assert!(text.contains("security policy"));
+        assert!(!text.contains("Should not render as answer"));
+        assert!(text.contains("✗ Failed · 0s"));
     }
 }
