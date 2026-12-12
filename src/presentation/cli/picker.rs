@@ -160,11 +160,7 @@ impl<T: Clone> PickerState<T> {
     pub fn render_lines(&mut self, width: u16, height: u16) -> Vec<PickerLine> {
         let cols = usize::from(width.max(20));
         let margin = if cols >= 24 { "  " } else { "" };
-        let content_width = if cols >= 24 {
-            cols.saturating_sub(margin.len() + 2).min(144).max(16)
-        } else {
-            cols.saturating_sub(margin.len() + 2).max(16)
-        };
+        let content_width = cols.saturating_sub(margin.len() + 2).max(16);
         let narrow = cols < 64;
         let filtered = self.filtered_indices();
         let total = self.total_rows(&filtered);
@@ -723,7 +719,7 @@ mod tests {
             colour: false,
         };
         let mut state = PickerState::new(config, sample_items());
-        for (w, h) in [(40, 16), (80, 24), (120, 40)] {
+        for (w, h) in [(40, 16), (80, 24), (120, 40), (200, 45), (240, 50)] {
             let lines = state.render_lines(w, h);
             let joined = lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
             assert!(joined.contains("New conversation"));
