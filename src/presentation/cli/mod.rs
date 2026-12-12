@@ -17,6 +17,7 @@ pub mod picker;
 pub mod providers;
 pub mod slash;
 pub mod terminal;
+mod transcript;
 mod update;
 pub mod outputs {}
 
