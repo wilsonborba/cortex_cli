@@ -970,6 +970,7 @@ impl ChatState {
                 self.notices.push(format!("{number} · {}", event.message));
             }
             "error" => {
+                self.task_progress = None;
                 return Err(ChatFailure::Rejected(
                     event.data["error_number"]
                         .as_u64()
@@ -993,6 +994,7 @@ impl ChatState {
                         .as_u64()
                         .ok_or(ChatFailure::InvalidResponse)?,
                 );
+                self.task_progress = None;
                 self.complete = true;
             }
             _ => {}
@@ -1182,5 +1184,30 @@ mod task_progress_tests {
         assert_eq!((p2.completed, p2.total), (2, 3));
         assert_eq!(p2.steps[1].status, TaskProgressStatus::Completed);
         assert_eq!(p2.steps[2].status, TaskProgressStatus::InProgress);
+
+        let done = StreamEvent {
+            id: Some(3),
+            name: "done".into(),
+            message: "Done".into(),
+            data: json!({
+                "session_id": "10000000-0000-4000-8000-000000000001",
+                "output_id": "20000000-0000-4000-8000-000000000002",
+                "total_ms": 150
+            }),
+        };
+        assert!(state.apply(&done).unwrap());
+        assert!(state.task_progress.is_none());
+
+        let mut err_state = ChatState::default();
+        assert!(err_state.apply(&ev1).unwrap());
+        assert!(err_state.task_progress.is_some());
+        let err = StreamEvent {
+            id: Some(4),
+            name: "error".into(),
+            message: "Failed".into(),
+            data: json!({"error_number": 1003}),
+        };
+        assert!(err_state.apply(&err).is_err());
+        assert!(err_state.task_progress.is_none());
     }
 }
