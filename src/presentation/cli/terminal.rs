@@ -1,7 +1,7 @@
 //! Inline terminal rendering. No alternate screen and no mouse capture.
 
-use super::highlight::{Language, detect_language, render_diff_code, render_token_runs};
-use super::markdown::{Markdown, Style as ResponseStyle};
+use super::highlight::{Language, detect_language, render_diff_code};
+use super::markdown::{MarkdownRenderOptions, MarkdownStream, render_document};
 use super::slash::CommandSuggestion;
 use crate::{core::terminal_text::clean, domain::services::chat::ChatState};
 use crossterm::{
@@ -476,7 +476,7 @@ fn visual_positions(text: &str, width: usize) -> Vec<(usize, usize, usize)> {
     positions
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct ThemeColors {
     pub(crate) prompt: Color,
     pub(crate) command: Color,
@@ -515,20 +515,54 @@ fn display_wrap(value: &str, width: usize) -> Vec<String> {
 }
 
 pub(crate) fn display_wrap_words(value: &str, width: usize) -> Vec<String> {
-    let width = width.max(1);
+    display_wrap_words_with_first_width(value, width, width)
+}
+
+pub(crate) fn display_wrap_words_with_first_width(
+    value: &str,
+    first_width: usize,
+    rest_width: usize,
+) -> Vec<String> {
+    let first_width = first_width.max(1);
+    let rest_width = rest_width.max(1);
     let mut lines = Vec::new();
     let mut current = String::new();
     for word in value.split_whitespace() {
-        if word.width() > width {
+        let active_width = if lines.is_empty() {
+            first_width
+        } else {
+            rest_width
+        };
+        if word.width() > active_width {
             if !current.is_empty() {
                 lines.push(std::mem::take(&mut current));
+                let next_width = if lines.is_empty() {
+                    first_width
+                } else {
+                    rest_width
+                };
+                if word.width() > next_width {
+                    lines.extend(display_wrap(word, next_width));
+                } else {
+                    current.push_str(word);
+                }
+            } else {
+                lines.extend(display_wrap(word, active_width));
             }
-            lines.extend(display_wrap(word, width));
             continue;
         }
         let required = word.width() + usize::from(!current.is_empty());
-        if current.width() + required > width {
+        if current.width() + required > active_width {
             lines.push(std::mem::take(&mut current));
+            let next_width = if lines.is_empty() {
+                first_width
+            } else {
+                rest_width
+            };
+            if word.width() > next_width {
+                lines.extend(display_wrap(word, next_width));
+                continue;
+            }
         }
         if !current.is_empty() {
             current.push(' ');
@@ -2334,12 +2368,6 @@ impl LayoutMetrics {
     pub(crate) fn prose_limit_for_indent(&self, _indent_width: usize) -> usize {
         self.available_width.max(1)
     }
-
-    pub(crate) fn code_width_for_indent(&self, indent_width: usize) -> usize {
-        self.columns
-            .saturating_sub(indent_width + self.right_guard)
-            .max(1)
-    }
 }
 
 pub struct Surface {
@@ -2355,10 +2383,6 @@ pub struct Surface {
     message_band: bool,
     prose_wrap: bool,
     word_buffer: String,
-    in_fenced_code: bool,
-    fence_line_buf: String,
-    code_line_prefix: String,
-    active_code_lang: Option<Language>,
     colour: bool,
     truecolor: bool,
     tty_size_sync: bool,
@@ -2387,8 +2411,8 @@ pub struct Surface {
     queued_steers: Vec<String>,
     /// The tool call of the decision the choice list shows (Cortex 1.8).
     decision_call: Option<String>,
-    response: Markdown,
-    child_response: Markdown,
+    response_stream: MarkdownStream,
+    child_stream: MarkdownStream,
 }
 impl Surface {
     pub fn new(columns: u16, height: u16, colour: bool) -> Self {
@@ -2405,10 +2429,6 @@ impl Surface {
             message_band: false,
             prose_wrap: false,
             word_buffer: String::new(),
-            in_fenced_code: false,
-            fence_line_buf: String::new(),
-            code_line_prefix: String::new(),
-            active_code_lang: None,
             colour,
             truecolor: supports_truecolor(),
             tty_size_sync: false,
@@ -2437,8 +2457,8 @@ impl Surface {
             execution_paused: false,
             queued_steers: Vec::new(),
             decision_call: None,
-            response: Markdown::default(),
-            child_response: Markdown::default(),
+            response_stream: MarkdownStream::default(),
+            child_stream: MarkdownStream::default(),
         }
     }
 
@@ -2450,13 +2470,9 @@ impl Surface {
         self.execution_paused = false;
         self.queued_steers.clear();
         self.decision_call = None;
-        self.response = Markdown::default();
-        self.child_response = Markdown::default();
+        self.response_stream.reset();
+        self.child_stream.reset();
         self.word_buffer.clear();
-        self.in_fenced_code = false;
-        self.fence_line_buf.clear();
-        self.code_line_prefix.clear();
-        self.active_code_lang = None;
         self.prose_wrap = false;
         self.work = WorkLog::default();
         self.transcript.clear();
@@ -2506,13 +2522,9 @@ impl Surface {
     }
 
     fn reset_streaming_cursors(&mut self) {
-        self.response = Markdown::default();
-        self.child_response = Markdown::default();
+        self.response_stream.reset();
+        self.child_stream.reset();
         self.word_buffer.clear();
-        self.in_fenced_code = false;
-        self.fence_line_buf.clear();
-        self.code_line_prefix.clear();
-        self.active_code_lang = None;
         self.prose_wrap = false;
         self.message_indent.clear();
         self.message_band = false;
@@ -2614,12 +2626,12 @@ impl Surface {
                 self.render_action_item_inner(out, action, mode)?;
             }
             TurnItem::AssistantResponse { text } => {
-                self.response = Markdown::default();
-                self.active_code_lang = None;
+                self.response_stream.reset();
                 self.begin_turn_rendered(out, "●", false, false)?;
-                let chunks = self.response.push(&format!("{}\n", clean(text)));
-                self.response_chunks(out, chunks)?;
-                self.flush_responses_inner(out)?;
+                let first_w = self.line.width().min(self.available_width().saturating_sub(1));
+                let opts = self.markdown_render_options(first_w);
+                let rendered = render_document(&clean(text), opts);
+                self.write_markdown_lines(out, &rendered, true)?;
                 self.has_transcript_block = true;
             }
             TurnItem::Notice { text } => {
@@ -3133,10 +3145,6 @@ impl Surface {
         self.layout().user_band_width
     }
 
-    fn code_or_diff_width(&self) -> usize {
-        self.layout().code_width_for_indent(self.message_indent.width())
-    }
-
     fn prose_column_limit(&self) -> usize {
         self.layout().prose_limit_for_indent(self.message_indent.width())
     }
@@ -3202,20 +3210,36 @@ impl Surface {
         let margin = self.panel_margin();
         let margin_w = margin.width();
         let band_width = self.user_band_width();
-        let text_width = band_width.saturating_sub(2).max(1);
+        let first_prefix_w = if self.line.width() > margin_w {
+            self.line.width().saturating_sub(margin_w)
+        } else {
+            2
+        };
+        let first_text_width = band_width.saturating_sub(first_prefix_w).max(1);
+        let cont_text_width = band_width.saturating_sub(2).max(1);
         let cleaned = clean(text);
         let paragraphs = cleaned.split('\n').collect::<Vec<_>>();
         let mut first_line = true;
         let mut band_open_on_current_line =
             self.message_band && user_style.is_some() && self.line.width() > margin_w;
-        for paragraph in paragraphs {
+        for (para_idx, paragraph) in paragraphs.into_iter().enumerate() {
+            let line1_width = if para_idx == 0 && first_line {
+                first_text_width
+            } else {
+                cont_text_width
+            };
             let wrapped_rows = if paragraph.trim().is_empty() {
                 vec![String::new()]
             } else {
-                display_wrap_words(paragraph.trim(), text_width)
+                display_wrap_words_with_first_width(paragraph.trim(), line1_width, cont_text_width)
             };
-            for row in wrapped_rows {
-                let row = clipped(&row, text_width);
+            for (row_idx, row) in wrapped_rows.into_iter().enumerate() {
+                let row_limit = if first_line && row_idx == 0 && self.line.width() > margin_w {
+                    first_text_width
+                } else {
+                    cont_text_width
+                };
+                let row = clipped(&row, row_limit);
                 if first_line && self.line.width() > margin_w {
                     write!(out, "{row}")?;
                     self.line.push_str(&row);
@@ -3255,15 +3279,69 @@ impl Surface {
         out.flush()
     }
 
+    fn markdown_render_options(&self, first_line_prefix_width: usize) -> MarkdownRenderOptions {
+        let layout = self.layout();
+        MarkdownRenderOptions {
+            available_width: layout.available_width,
+            code_width: layout.code_width.saturating_add(layout.margin_width),
+            first_line_prefix_width,
+            indent: "    ",
+            colour: self.colour,
+            osc8: self.colour,
+            theme: self.surface_theme(),
+        }
+    }
+
+    fn write_markdown_lines(
+        &mut self,
+        out: &mut impl Write,
+        lines: &[String],
+        trailing_newline: bool,
+    ) -> io::Result<()> {
+        if lines.is_empty() {
+            return Ok(());
+        }
+        self.clear(out)?;
+        for (idx, row) in lines.iter().enumerate() {
+            if idx == 0 {
+                write!(out, "{row}")?;
+            } else {
+                write!(out, "\r\n{row}")?;
+            }
+            if idx + 1 < lines.len() || trailing_newline {
+                write!(out, "\r\n")?;
+                self.line.clear();
+            } else {
+                self.line = clean(row);
+            }
+        }
+        if trailing_newline {
+            self.line.clear();
+        }
+        out.flush()
+    }
+
     pub fn assistant_text(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
         self.transcript.append_assistant_chunk(text);
-        let chunks = self.response.push(text);
-        self.response_chunks(out, chunks)
+        let first_w = if self.response_stream.emitted_any_line() {
+            0
+        } else {
+            self.line.width().min(self.available_width().saturating_sub(1))
+        };
+        let opts = self.markdown_render_options(first_w);
+        let lines = self.response_stream.push_chunk(text, opts);
+        self.write_markdown_lines(out, &lines, true)
     }
 
     pub fn child_text(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
-        let chunks = self.child_response.push(text);
-        self.response_chunks(out, chunks)
+        let first_w = if self.child_stream.emitted_any_line() {
+            0
+        } else {
+            self.line.width().min(self.available_width().saturating_sub(1))
+        };
+        let opts = self.markdown_render_options(first_w);
+        let lines = self.child_stream.push_chunk(text, opts);
+        self.write_markdown_lines(out, &lines, true)
     }
 
     pub fn flush_for_menu(&mut self, out: &mut impl Write) -> io::Result<()> {
@@ -3277,145 +3355,27 @@ impl Surface {
     }
 
     fn flush_responses_inner(&mut self, out: &mut impl Write) -> io::Result<()> {
-        let chunks = self.response.flush();
-        self.response_chunks(out, chunks)?;
-        let chunks = self.child_response.flush();
-        self.response_chunks(out, chunks)?;
+        let first_w = if self.response_stream.emitted_any_line() {
+            0
+        } else {
+            self.line.width().min(self.available_width().saturating_sub(1))
+        };
+        let opts = self.markdown_render_options(first_w);
+        let lines = self.response_stream.flush(opts);
+        self.write_markdown_lines(out, &lines, false)?;
+
+        let child_first_w = if self.child_stream.emitted_any_line() {
+            0
+        } else {
+            self.line.width().min(self.available_width().saturating_sub(1))
+        };
+        let child_opts = self.markdown_render_options(child_first_w);
+        let child_lines = self.child_stream.flush(child_opts);
+        self.write_markdown_lines(out, &child_lines, false)?;
+
         self.flush_word_buffer(out)?;
         self.prose_wrap = false;
         Ok(())
-    }
-
-    fn response_chunks(
-        &mut self,
-        out: &mut impl Write,
-        chunks: Vec<(ResponseStyle, String)>,
-    ) -> io::Result<()> {
-        for (style, text) in chunks {
-            self.clear(out)?;
-            let is_inline_code = style == ResponseStyle::Code && !self.in_fenced_code;
-            let want_prose_wrap =
-                matches!(style, ResponseStyle::Body | ResponseStyle::Heading) || is_inline_code;
-            if !want_prose_wrap || is_inline_code {
-                self.flush_word_buffer(out)?;
-            }
-            self.prose_wrap = want_prose_wrap;
-            if style == ResponseStyle::Fence {
-                for ch in text.chars() {
-                    if ch == '\n' {
-                        let tag = self
-                            .fence_line_buf
-                            .trim()
-                            .trim_start_matches('`')
-                            .trim_start_matches('~')
-                            .trim();
-                        if !self.in_fenced_code {
-                            self.in_fenced_code = true;
-                            self.active_code_lang = Some(if tag.is_empty() {
-                                Language::Plain
-                            } else {
-                                detect_language(tag)
-                            });
-                        } else {
-                            self.in_fenced_code = false;
-                            self.active_code_lang = None;
-                        }
-                        self.fence_line_buf.clear();
-                        self.code_line_prefix.clear();
-                    } else {
-                        self.fence_line_buf.push(ch);
-                    }
-                }
-            }
-            if style == ResponseStyle::Code && self.in_fenced_code {
-                let lang = self.active_code_lang.unwrap_or(Language::Plain);
-                self.highlighted_code_text(out, &text, lang)?;
-                continue;
-            }
-            if self.colour {
-                queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
-                match style {
-                    ResponseStyle::Heading => queue!(out, SetAttribute(Attribute::Bold))?,
-                    ResponseStyle::Code => queue!(
-                        out,
-                        SetForegroundColor(semantic_color(
-                            self.surface_theme(),
-                            |theme| theme.path,
-                            Color::Cyan
-                        ))
-                    )?,
-                    ResponseStyle::Fence => queue!(
-                        out,
-                        SetForegroundColor(semantic_color(
-                            self.surface_theme(),
-                            |theme| theme.chrome,
-                            Color::Reset
-                        ))
-                    )?,
-                    ResponseStyle::Body => {}
-                }
-            }
-            self.raw_text(out, &text)?;
-            if is_inline_code {
-                self.flush_word_buffer(out)?;
-            }
-            if self.colour {
-                queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
-            }
-        }
-        Ok(())
-    }
-
-    fn highlighted_code_text(
-        &mut self,
-        out: &mut impl Write,
-        text: &str,
-        lang: Language,
-    ) -> io::Result<()> {
-        let code_width = self.code_or_diff_width();
-        let mut parts = text.split('\n').peekable();
-        while let Some(part) = parts.next() {
-            if !part.is_empty() {
-                let used = self.line.width().saturating_sub(self.message_indent.width());
-                let first_remaining = code_width.saturating_sub(used);
-                let wrapped = super::highlight::wrap_highlighted_tokens_with_prefix(
-                    &self.code_line_prefix,
-                    part,
-                    lang,
-                    first_remaining,
-                    code_width,
-                );
-                let mut rows = wrapped.iter().peekable();
-                while let Some(runs) = rows.next() {
-                    if runs.is_empty() && rows.peek().is_some() {
-                        write!(out, "\r\n")?;
-                        self.line.clear();
-                        continue;
-                    }
-                    if self.line.is_empty() && !self.message_indent.is_empty() {
-                        write!(out, "{}", self.message_indent)?;
-                        self.line.clone_from(&self.message_indent);
-                    }
-                    render_token_runs(out, runs, self.colour)?;
-                    for (_, piece) in runs {
-                        self.line.push_str(piece);
-                    }
-                    if rows.peek().is_some() {
-                        write!(out, "\r\n")?;
-                        self.line.clear();
-                    }
-                }
-                if self.code_line_prefix.len() + part.len() <= 512 {
-                    self.code_line_prefix.push_str(part);
-                }
-            }
-            if parts.peek().is_some() {
-                write!(out, "\r\n")?;
-                self.line.clear();
-                self.code_line_prefix.clear();
-            }
-        }
-        out.flush()
     }
 
     pub fn error(&mut self, out: &mut impl Write, message: &str) -> io::Result<()> {
@@ -4374,8 +4334,7 @@ impl Surface {
 
     pub fn begin_assistant_turn(&mut self, out: &mut impl Write) -> io::Result<()> {
         self.flush_responses(out)?;
-        self.response = Markdown::default();
-        self.active_code_lang = None;
+        self.response_stream.reset();
         self.begin_turn(out, "●", false, false)
     }
 
@@ -4391,8 +4350,7 @@ impl Surface {
 
     pub fn begin_child_turn(&mut self, out: &mut impl Write) -> io::Result<()> {
         self.flush_responses(out)?;
-        self.child_response = Markdown::default();
-        self.active_code_lang = None;
+        self.child_stream.reset();
         self.begin_turn(out, "● Child", false, true)
     }
 
@@ -4598,6 +4556,17 @@ impl Surface {
         }
         lines.extend(active_status(state, elapsed, expanded));
         if elapsed.is_some() && !state.complete {
+            let preview_opts = MarkdownRenderOptions {
+                colour: false,
+                osc8: false,
+                theme: None,
+                ..self.markdown_render_options(0)
+            };
+            let preview = self.response_stream.preview_lines(preview_opts);
+            if !preview.is_empty() {
+                let keep = preview.len().saturating_sub(6);
+                lines.extend(preview.into_iter().skip(keep));
+            }
             if let Some(progress) = state.task_progress.as_ref() {
                 lines.extend(super::transcript::format_task_progress_lines(
                     progress,
@@ -5552,9 +5521,11 @@ mod editor_tests {
             .error(&mut out, "Request failed.\nTry again.\u{1b}[31m")
             .unwrap();
         let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("## Result"));
-        assert!(text.contains("```rust"));
-        assert!(text.contains("let x = 1;"));
+        assert!(text.contains("  ● Result"));
+        assert!(!text.contains("## Result"));
+        assert!(text.contains("┌ rust"));
+        assert!(text.contains("│ let x = 1;"));
+        assert!(text.contains("└─"));
         assert!(text.contains("    ##\r\n\r\n  ! Error"));
         assert!(text.contains("    Request failed.\r\n    Try again."));
         assert!(!text.contains('\u{1b}'));
@@ -7484,6 +7455,69 @@ mod recording_row_update_tests {
             surface.flush_responses(&mut code_out).unwrap();
             let code_plain = crate::core::terminal_text::clean(&String::from_utf8(code_out).unwrap());
             assert!(code_plain.contains(&comment_180), "code clipped at {cols}: {code_plain:?}");
+        }
+    }
+
+    #[test]
+    fn input_prefix_wraps_first_line_on_word_boundary_without_exceeding_band_width() {
+        let mut surface = Surface::new(160, 45, true);
+        surface.set_truecolor(true);
+        let mut out = Vec::new();
+        surface.begin_turn_rendered(&mut out, "Input ›", true, false).unwrap();
+        let prompt = "Read notes.txt and config.toml in this directory, append 'gamma = 30' to config.toml, and run python3 -c \"print(10+20+30)\" to verify the sum. Summarize concisely.";
+        surface.user_prompt_text(&mut out, prompt).unwrap();
+        let plain = crate::core::terminal_text::clean(&String::from_utf8(out).unwrap());
+        let rows: Vec<&str> = plain.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(rows.len(), 2, "expected 2 wrapped rows, got: {rows:?}");
+        assert!(!rows[0].contains("Summariz"), "broken word on row 0: {:?}", rows[0]);
+        assert!(rows[1].trim_start().starts_with("Summarize concisely."));
+        let expected_row_w = 2 + LayoutMetrics::from_terminal(160, 45).user_band_width;
+        for row in rows {
+            assert_eq!(row.width(), expected_row_w, "row width mismatch at 160 cols: {:?}", row);
+        }
+    }
+
+    #[test]
+    fn surface_renders_rich_markdown_across_streaming_ctrl_o_and_resize() {
+        let mut surface = Surface::new(100, 35, true);
+        let mut out = Vec::new();
+        surface.begin_input_turn(&mut out, "CLI").unwrap();
+        surface.user_prompt_text(&mut out, "Show summary table").unwrap();
+        surface.begin_assistant_turn(&mut out).unwrap();
+        let md = "## Summary\n\nUse **bold**, *italic*, [https://asodya.com](https://asodya.com), `snake_case`:\n\n| Item | Status |\n| :--- | ---: |\n| Build | PASS |\n";
+        for chunk in md.as_bytes().chunks(17) {
+            surface
+                .assistant_text(&mut out, std::str::from_utf8(chunk).unwrap())
+                .unwrap();
+        }
+        surface
+            .finish_live_turn(&mut out, super::super::transcript::TurnOutcome::Completed, 900)
+            .unwrap();
+        let live_raw = String::from_utf8(out).unwrap();
+        let live_plain = crate::core::terminal_text::clean(&live_raw);
+        assert!(!live_plain.contains("## Summary"));
+        assert!(!live_plain.contains("**bold**"));
+        assert_eq!(live_plain.matches("https://asodya.com").count(), 1);
+        assert!(live_plain.contains("┌"));
+        assert!(live_plain.contains("│ Build"));
+        assert!(live_raw.contains("\x1b[4m"), "link underline missing");
+
+        // Ctrl+O in-place expand keeps rich Markdown formatting intact.
+        let mut exp_out = Vec::new();
+        surface.toggle_detail_in_place(&mut exp_out).unwrap();
+        let exp_plain = crate::core::terminal_text::clean(&String::from_utf8(exp_out).unwrap());
+        assert!(!exp_plain.contains("## Summary"));
+        assert!(!exp_plain.contains("**bold**"));
+        assert!(exp_plain.contains("│ Build"));
+
+        // Narrow resize + re-render collapses box table cleanly within 60 cols.
+        let mut narrow_out = Vec::new();
+        surface.resize(&mut narrow_out, 60, 24).unwrap();
+        surface.render_transcript(&mut narrow_out).unwrap();
+        let narrow_plain = crate::core::terminal_text::clean(&String::from_utf8(narrow_out).unwrap());
+        assert!(narrow_plain.contains("│ Build"));
+        for line in narrow_plain.lines() {
+            assert!(line.width() <= 60, "table/markdown overflowed 60 cols: {line:?}");
         }
     }
 }
