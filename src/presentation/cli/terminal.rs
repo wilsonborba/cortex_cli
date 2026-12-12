@@ -482,6 +482,7 @@ pub(crate) struct ThemeColors {
     pub(crate) command: Color,
     pub(crate) chrome: Color,
     pub(crate) placeholder: Color,
+    pub(crate) text: Color,
     pub(crate) path: Color,
     pub(crate) success: Color,
     pub(crate) pending: Color,
@@ -540,9 +541,177 @@ pub(crate) fn display_wrap_words(value: &str, width: usize) -> Vec<String> {
     lines
 }
 
-pub(crate) fn terminal_theme() -> Option<ThemeColors> {
-    let background = env::var("COLORFGBG")
-        .ok()?
+pub(crate) fn supports_truecolor_env(colorterm: &str) -> bool {
+    let trimmed = colorterm.trim();
+    trimmed.eq_ignore_ascii_case("truecolor") || trimmed.eq_ignore_ascii_case("24bit")
+}
+
+pub(crate) fn supports_truecolor() -> bool {
+    env::var("COLORTERM").is_ok_and(|value| supports_truecolor_env(&value))
+}
+
+const fn neutral_grey(truecolor: bool, rgb: u8, ansi: u8) -> Color {
+    if truecolor {
+        Color::Rgb {
+            r: rgb,
+            g: rgb,
+            b: rgb,
+        }
+    } else {
+        Color::AnsiValue(ansi)
+    }
+}
+
+pub(crate) fn dark_theme_colors(truecolor: bool) -> ThemeColors {
+    ThemeColors {
+        prompt: neutral_grey(truecolor, 168, 248),
+        command: if truecolor {
+            Color::Rgb {
+                r: 147,
+                g: 184,
+                b: 245,
+            }
+        } else {
+            Color::AnsiValue(111)
+        },
+        chrome: neutral_grey(truecolor, 118, 242),
+        placeholder: neutral_grey(truecolor, 136, 244),
+        text: neutral_grey(truecolor, 224, 253),
+        path: if truecolor {
+            Color::Rgb {
+                r: 137,
+                g: 180,
+                b: 250,
+            }
+        } else {
+            Color::AnsiValue(110)
+        },
+        success: if truecolor {
+            Color::Rgb {
+                r: 180,
+                g: 189,
+                b: 104,
+            }
+        } else {
+            Color::AnsiValue(114)
+        },
+        pending: if truecolor {
+            Color::Rgb {
+                r: 217,
+                g: 189,
+                b: 122,
+            }
+        } else {
+            Color::AnsiValue(180)
+        },
+        failure: if truecolor {
+            Color::Rgb {
+                r: 231,
+                g: 150,
+                b: 145,
+            }
+        } else {
+            Color::AnsiValue(174)
+        },
+        composer: neutral_grey(truecolor, 38, 235),
+        user_turn: neutral_grey(truecolor, 48, 236),
+        added: if truecolor {
+            Color::Rgb {
+                r: 34,
+                g: 58,
+                b: 43,
+            }
+        } else {
+            Color::AnsiValue(22)
+        },
+        removed: if truecolor {
+            Color::Rgb {
+                r: 74,
+                g: 34,
+                b: 29,
+            }
+        } else {
+            Color::AnsiValue(52)
+        },
+    }
+}
+
+pub(crate) fn light_theme_colors(truecolor: bool) -> ThemeColors {
+    ThemeColors {
+        prompt: neutral_grey(truecolor, 96, 241),
+        command: if truecolor {
+            Color::Rgb {
+                r: 44,
+                g: 92,
+                b: 162,
+            }
+        } else {
+            Color::AnsiValue(25)
+        },
+        chrome: neutral_grey(truecolor, 110, 243),
+        placeholder: neutral_grey(truecolor, 122, 244),
+        text: neutral_grey(truecolor, 36, 235),
+        path: if truecolor {
+            Color::Rgb {
+                r: 40,
+                g: 94,
+                b: 134,
+            }
+        } else {
+            Color::AnsiValue(24)
+        },
+        success: if truecolor {
+            Color::Rgb {
+                r: 98,
+                g: 111,
+                b: 34,
+            }
+        } else {
+            Color::AnsiValue(28)
+        },
+        pending: if truecolor {
+            Color::Rgb {
+                r: 121,
+                g: 85,
+                b: 14,
+            }
+        } else {
+            Color::AnsiValue(130)
+        },
+        failure: if truecolor {
+            Color::Rgb {
+                r: 153,
+                g: 63,
+                b: 69,
+            }
+        } else {
+            Color::AnsiValue(124)
+        },
+        composer: neutral_grey(truecolor, 238, 255),
+        user_turn: neutral_grey(truecolor, 228, 254),
+        added: if truecolor {
+            Color::Rgb {
+                r: 216,
+                g: 236,
+                b: 220,
+            }
+        } else {
+            Color::AnsiValue(194)
+        },
+        removed: if truecolor {
+            Color::Rgb {
+                r: 245,
+                g: 221,
+                b: 221,
+            }
+        } else {
+            Color::AnsiValue(224)
+        },
+    }
+}
+
+pub(crate) fn terminal_theme_for(colorfgbg: Option<&str>, truecolor: bool) -> Option<ThemeColors> {
+    let background = colorfgbg?
         .rsplit(';')
         .next()?
         .parse::<u8>()
@@ -553,181 +722,39 @@ pub(crate) fn terminal_theme() -> Option<ThemeColors> {
         return None;
     }
     Some(if dark {
-        ThemeColors {
-            prompt: Color::Rgb {
-                r: 148,
-                g: 148,
-                b: 158,
-            },
-            command: Color::Rgb {
-                r: 190,
-                g: 159,
-                b: 255,
-            },
-            chrome: Color::Rgb {
-                r: 129,
-                g: 129,
-                b: 140,
-            },
-            placeholder: Color::Rgb {
-                r: 143,
-                g: 143,
-                b: 153,
-            },
-            path: Color::Rgb {
-                r: 137,
-                g: 180,
-                b: 250,
-            },
-            success: Color::Rgb {
-                r: 180,
-                g: 189,
-                b: 104,
-            },
-            pending: Color::Rgb {
-                r: 217,
-                g: 189,
-                b: 122,
-            },
-            failure: Color::Rgb {
-                r: 231,
-                g: 150,
-                b: 145,
-            },
-            composer: Color::Rgb {
-                r: 44,
-                g: 44,
-                b: 55,
-            },
-            user_turn: Color::Rgb {
-                r: 54,
-                g: 54,
-                b: 64,
-            },
-            added: Color::Rgb {
-                r: 34,
-                g: 58,
-                b: 43,
-            },
-            removed: Color::Rgb {
-                r: 74,
-                g: 34,
-                b: 29,
-            },
-        }
+        dark_theme_colors(truecolor)
     } else {
-        ThemeColors {
-            prompt: Color::Rgb {
-                r: 91,
-                g: 91,
-                b: 105,
-            },
-            command: Color::Rgb {
-                r: 105,
-                g: 58,
-                b: 181,
-            },
-            chrome: Color::Rgb {
-                r: 96,
-                g: 99,
-                b: 112,
-            },
-            placeholder: Color::Rgb {
-                r: 105,
-                g: 108,
-                b: 120,
-            },
-            path: Color::Rgb {
-                r: 40,
-                g: 94,
-                b: 134,
-            },
-            success: Color::Rgb {
-                r: 98,
-                g: 111,
-                b: 34,
-            },
-            pending: Color::Rgb {
-                r: 121,
-                g: 85,
-                b: 14,
-            },
-            failure: Color::Rgb {
-                r: 153,
-                g: 63,
-                b: 69,
-            },
-            composer: Color::Rgb {
-                r: 233,
-                g: 233,
-                b: 239,
-            },
-            user_turn: Color::Rgb {
-                r: 232,
-                g: 232,
-                b: 237,
-            },
-            added: Color::Rgb {
-                r: 216,
-                g: 236,
-                b: 220,
-            },
-            removed: Color::Rgb {
-                r: 245,
-                g: 221,
-                b: 221,
-            },
-        }
+        light_theme_colors(truecolor)
     })
 }
 
+fn user_band_style_for(
+    colour: bool,
+    theme: Option<ThemeColors>,
+    truecolor: bool,
+) -> Option<(Color, Option<Color>)> {
+    if !colour {
+        return None;
+    }
+    let palette = theme.unwrap_or_else(|| dark_theme_colors(truecolor));
+    Some((palette.user_turn, Some(palette.text)))
+}
+
+#[cfg(test)]
 fn user_band_style(colour: bool, theme: Option<ThemeColors>) -> Option<(Color, Option<Color>)> {
-    if !colour {
-        return None;
-    }
-    Some(match theme {
-        Some(theme) => {
-            let light = matches!(
-                theme.user_turn,
-                Color::Rgb { r, g, b } if u16::from(r) + u16::from(g) + u16::from(b) > 384
-            );
-            let fg = if light {
-                Color::Rgb {
-                    r: 24,
-                    g: 24,
-                    b: 32,
-                }
-            } else {
-                Color::White
-            };
-            (theme.user_turn, Some(fg))
-        }
-        None => (
-            Color::Rgb {
-                r: 54,
-                g: 54,
-                b: 64,
-            },
-            Some(Color::White),
-        ),
-    })
+    user_band_style_for(colour, theme, supports_truecolor())
 }
 
-fn composer_band_style(colour: bool, theme: Option<ThemeColors>) -> Option<(Color, Option<Color>)> {
+fn composer_band_style_for(
+    colour: bool,
+    theme: Option<ThemeColors>,
+    truecolor: bool,
+) -> Option<(Color, Option<Color>)> {
     if !colour {
         return None;
     }
-    Some(match theme {
-        Some(theme) => (theme.composer, None),
-        None => (
-            Color::Rgb {
-                r: 44,
-                g: 44,
-                b: 55,
-            },
-            Some(Color::White),
-        ),
-    })
+    let palette = theme.unwrap_or_else(|| dark_theme_colors(truecolor));
+    Some((palette.composer, Some(palette.text)))
 }
 
 pub(crate) fn semantic_color(
@@ -2410,6 +2437,7 @@ pub struct Surface {
     code_line_prefix: String,
     active_code_lang: Option<Language>,
     colour: bool,
+    truecolor: bool,
     tty_size_sync: bool,
     detail_anchor: Option<(u64, usize)>,
     last_panel_stamp: Option<RenderStamp>,
@@ -2456,6 +2484,7 @@ impl Surface {
             code_line_prefix: String::new(),
             active_code_lang: None,
             colour,
+            truecolor: supports_truecolor(),
             tty_size_sync: false,
             detail_anchor: None,
             last_panel_stamp: None,
@@ -2597,6 +2626,19 @@ impl Surface {
         self.tty_size_sync = true;
     }
 
+    fn surface_theme(&self) -> Option<ThemeColors> {
+        if !self.colour {
+            return None;
+        }
+        let colorfgbg = env::var("COLORFGBG").ok();
+        terminal_theme_for(colorfgbg.as_deref(), self.truecolor)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_truecolor(&mut self, truecolor: bool) {
+        self.truecolor = truecolor;
+    }
+
     pub fn clear(&mut self, out: &mut impl Write) -> io::Result<()> {
         self.last_panel_stamp = None;
         self.last_voice_layout = None;
@@ -2713,8 +2755,8 @@ impl Surface {
     pub fn user_prompt_text(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
         self.flush_responses(out)?;
         self.flush_word_buffer(out)?;
-        let theme = if self.colour { terminal_theme() } else { None };
-        let user_style = user_band_style(self.colour && self.message_band, theme);
+        let theme = self.surface_theme();
+        let user_style = user_band_style_for(self.colour && self.message_band, theme, self.truecolor);
         let margin = self.panel_margin();
         let margin_w = margin.width();
         let band_width = self.user_band_width();
@@ -2850,7 +2892,7 @@ impl Surface {
                     ResponseStyle::Code => queue!(
                         out,
                         SetForegroundColor(semantic_color(
-                            terminal_theme(),
+                            self.surface_theme(),
                             |theme| theme.path,
                             Color::Cyan
                         ))
@@ -2858,7 +2900,7 @@ impl Surface {
                     ResponseStyle::Fence => queue!(
                         out,
                         SetForegroundColor(semantic_color(
-                            terminal_theme(),
+                            self.surface_theme(),
                             |theme| theme.chrome,
                             Color::Reset
                         ))
@@ -2943,7 +2985,7 @@ impl Surface {
             queue!(
                 out,
                 SetForegroundColor(semantic_color(
-                    terminal_theme(),
+                    self.surface_theme(),
                     |theme| theme.failure,
                     Color::Red
                 )),
@@ -2979,7 +3021,7 @@ impl Surface {
     fn write_newline(&mut self, out: &mut impl Write, is_end: bool) -> io::Result<()> {
         if self.message_band
             && let Some((background, foreground)) =
-                user_band_style(self.colour, if self.colour { terminal_theme() } else { None })
+                user_band_style_for(self.colour, self.surface_theme(), self.truecolor)
         {
             let target = self.panel_margin().width() + self.user_band_width();
             self.finish_user_band_row(out, target, background, foreground)?;
@@ -3013,7 +3055,7 @@ impl Surface {
         if next.width() >= limit {
             if self.message_band
                 && let Some((background, foreground)) =
-                    user_band_style(self.colour, if self.colour { terminal_theme() } else { None })
+                    user_band_style_for(self.colour, self.surface_theme(), self.truecolor)
             {
                 let target = self.panel_margin().width() + self.user_band_width();
                 self.finish_user_band_row(out, target, background, foreground)?;
@@ -3050,9 +3092,10 @@ impl Surface {
                 && self.line.width() > self.message_indent.width()
             {
                 if self.message_band
-                    && let Some((background, foreground)) = user_band_style(
+                    && let Some((background, foreground)) = user_band_style_for(
                         self.colour,
-                        if self.colour { terminal_theme() } else { None },
+                        self.surface_theme(),
+                        self.truecolor,
                     )
                 {
                     let target = self.panel_margin().width() + self.user_band_width();
@@ -3115,9 +3158,10 @@ impl Surface {
                 }
                 if self.line.width() >= limit {
                     if self.message_band
-                        && let Some((background, foreground)) = user_band_style(
+                        && let Some((background, foreground)) = user_band_style_for(
                             self.colour,
-                            if self.colour { terminal_theme() } else { None },
+                            self.surface_theme(),
+                            self.truecolor,
                         )
                     {
                         let target = self.panel_margin().width() + self.user_band_width();
@@ -3357,7 +3401,7 @@ impl Surface {
             return Ok(());
         };
         self.clear(out)?;
-        let theme = if self.colour { terminal_theme() } else { None };
+        let theme = self.surface_theme();
         let render_state = ChatState::default();
         let rows = super::transcript::format_explored_group_lines(&items, self.columns);
         if self.has_transcript_block {
@@ -3392,7 +3436,7 @@ impl Surface {
             .push_completion_with_outcome(outcome, elapsed_ms);
         let summary = super::transcript::format_turn_outcome_line(outcome, elapsed_ms);
         self.work.push(&summary);
-        let theme = if self.colour { terminal_theme() } else { None };
+        let theme = self.surface_theme();
         let render_state = ChatState::default();
         write!(out, "\r\n")?;
         render_activity_line(out, &summary, &render_state, theme, self.colour)?;
@@ -3422,7 +3466,7 @@ impl Surface {
         self.clear(out)?;
         self.message_indent.clear();
         self.line.clear();
-        let theme = if self.colour { terminal_theme() } else { None };
+        let theme = self.surface_theme();
         let render_state = ChatState {
             operations: vec![entry.clone()],
             ..Default::default()
@@ -3503,7 +3547,7 @@ impl Surface {
         self.clear(out)?;
         self.message_indent.clear();
         self.line.clear();
-        let theme = if self.colour { terminal_theme() } else { None };
+        let theme = self.surface_theme();
         super::transcript::render_commentary_bold(out, &cleaned, self.columns, self.colour, theme)?;
         out.flush()?;
         self.has_transcript_block = true;
@@ -3619,7 +3663,7 @@ impl Surface {
             queue!(out, SetAttribute(Attribute::Bold))?;
             queue!(
                 out,
-                SetForegroundColor(terminal_theme().map_or(Color::Yellow, |theme| theme.pending))
+                SetForegroundColor(self.surface_theme().map_or(Color::Yellow, |theme| theme.pending))
             )?;
         }
         if child {
@@ -3663,7 +3707,7 @@ impl Surface {
                     queue!(
                         out,
                         SetForegroundColor(
-                            terminal_theme().map_or(Color::Cyan, |theme| theme.path)
+                            self.surface_theme().map_or(Color::Cyan, |theme| theme.path)
                         )
                     )?;
                 }
@@ -3693,13 +3737,13 @@ impl Surface {
         if self.colour {
             let color = match level {
                 crate::domain::models::execution::RiskLevel::High => {
-                    terminal_theme().map_or(Color::Red, |theme| theme.failure)
+                    self.surface_theme().map_or(Color::Red, |theme| theme.failure)
                 }
                 crate::domain::models::execution::RiskLevel::Medium => {
-                    terminal_theme().map_or(Color::Yellow, |theme| theme.pending)
+                    self.surface_theme().map_or(Color::Yellow, |theme| theme.pending)
                 }
                 crate::domain::models::execution::RiskLevel::Low => {
-                    terminal_theme().map_or(Color::Green, |theme| theme.success)
+                    self.surface_theme().map_or(Color::Green, |theme| theme.success)
                 }
             };
             queue!(out, SetForegroundColor(color))?;
@@ -3740,7 +3784,7 @@ impl Surface {
             queue!(out, SetAttribute(Attribute::Bold))?;
             queue!(
                 out,
-                SetForegroundColor(terminal_theme().map_or(Color::Yellow, |theme| theme.pending))
+                SetForegroundColor(self.surface_theme().map_or(Color::Yellow, |theme| theme.pending))
             )?;
         }
         self.text(out, "Cortex needs your decision")?;
@@ -3834,9 +3878,9 @@ impl Surface {
         added: bool,
     ) -> io::Result<()> {
         let color = if added {
-            terminal_theme().map_or(Color::Green, |theme| theme.success)
+            self.surface_theme().map_or(Color::Green, |theme| theme.success)
         } else {
-            terminal_theme().map_or(Color::Red, |theme| theme.failure)
+            self.surface_theme().map_or(Color::Red, |theme| theme.failure)
         };
         let lines = fragment.split('\n').collect::<Vec<_>>();
         for (index, line) in lines.iter().enumerate() {
@@ -3852,7 +3896,7 @@ impl Surface {
                     queue!(
                         out,
                         SetForegroundColor(semantic_color(
-                            terminal_theme(),
+                            self.surface_theme(),
                             |theme| theme.chrome,
                             Color::Reset
                         ))
@@ -3914,8 +3958,8 @@ impl Surface {
         } else {
             write!(out, "\r\n")?;
         }
-        let theme = if self.colour { terminal_theme() } else { None };
-        let user_style = user_band_style(self.colour && user_band, theme);
+        let theme = self.surface_theme();
+        let user_style = user_band_style_for(self.colour && user_band, theme, self.truecolor);
         let margin = self.panel_margin();
         if let Some((background, foreground)) = user_style {
             self.begin_user_band_row(out, background, foreground, false)?;
@@ -3925,9 +3969,10 @@ impl Surface {
         }
         if user_band && self.colour {
             queue!(out, SetAttribute(Attribute::Bold))?;
-            if let Some(theme) = theme {
-                queue!(out, SetForegroundColor(theme.prompt))?;
-            }
+            let prompt_color = theme
+                .unwrap_or_else(|| dark_theme_colors(self.truecolor))
+                .prompt;
+            queue!(out, SetForegroundColor(prompt_color))?;
         } else if self.colour && (marker.starts_with('•') || marker.starts_with('●')) {
             queue!(out, SetAttribute(Attribute::Bold))?;
         }
@@ -4069,7 +4114,7 @@ impl Surface {
         if state.complete || (editor.is_some() && elapsed.is_none()) {
             self.flush_responses(out)?;
         }
-        let theme = if self.colour { terminal_theme() } else { None };
+        let theme = self.surface_theme();
         let mut lines = Vec::new();
         for steer in &self.queued_steers {
             lines.push(clipped(
@@ -4164,7 +4209,8 @@ impl Surface {
         let margin = self.panel_margin();
         let margin_w = margin.width();
         let inner_width = available_width.saturating_sub(margin_w).max(1);
-        let composer_style = composer_band_style(self.colour, theme);
+        let composer_style = composer_band_style_for(self.colour, theme, self.truecolor);
+        let is_placeholder = editor.is_some_and(|editor| editor.text.is_empty());
         let voice_logical_row = voice_status.map(|_| lines.len());
         if let Some(status) = voice_status {
             lines.push(clipped(&format!("{margin}{status}"), available_width));
@@ -4470,14 +4516,28 @@ impl Surface {
                 )?;
                 physical_widths.push(chunk.width());
             } else if *banded {
-                self.paint_composer_line(out, chunk, theme, composer_style, command_token)?;
+                self.paint_composer_line_kind(
+                    out,
+                    chunk,
+                    theme,
+                    composer_style,
+                    command_token,
+                    is_placeholder,
+                )?;
                 physical_widths.push(available_width);
             } else if composer_draft
                 .as_ref()
                 .is_some_and(|range| range.contains(&logical))
                 && command_token.is_some()
             {
-                self.paint_composer_line(out, chunk, None, None, command_token)?;
+                self.paint_composer_line_kind(
+                    out,
+                    chunk,
+                    None,
+                    None,
+                    command_token,
+                    is_placeholder,
+                )?;
                 physical_widths.push(chunk.width());
             } else {
                 write!(out, "\r\n")?;
@@ -4511,6 +4571,16 @@ impl Surface {
         out.flush()
     }
 
+    fn is_composer_placeholder(body: &str) -> bool {
+        let Some(rest) = body.strip_prefix("› ") else {
+            return false;
+        };
+        rest == "Message Cortex"
+            || rest.starts_with("Steer active turn")
+            || rest.starts_with("Steer Cortex")
+    }
+
+    #[cfg(test)]
     fn paint_composer_line(
         &self,
         out: &mut impl Write,
@@ -4519,11 +4589,25 @@ impl Surface {
         band_style: Option<(Color, Option<Color>)>,
         command_token: Option<&str>,
     ) -> io::Result<()> {
+        self.paint_composer_line_kind(out, line, theme, band_style, command_token, false)
+    }
+
+    fn paint_composer_line_kind(
+        &self,
+        out: &mut impl Write,
+        line: &str,
+        theme: Option<ThemeColors>,
+        band_style: Option<(Color, Option<Color>)>,
+        command_token: Option<&str>,
+        is_placeholder: bool,
+    ) -> io::Result<()> {
         let available_width = self.available_width();
         let margin = self.panel_margin();
         let width = available_width.saturating_sub(margin.width()).max(1);
         let body = line.strip_prefix(margin).unwrap_or(line);
         let body = clipped(body, width);
+        let palette = theme.unwrap_or_else(|| dark_theme_colors(self.truecolor));
+        let placeholder_line = is_placeholder || Self::is_composer_placeholder(&body);
         write!(out, "\r\n{margin}")?;
         if let Some((bg, fg)) = band_style {
             queue!(out, SetBackgroundColor(bg))?;
@@ -4531,57 +4615,45 @@ impl Surface {
                 queue!(out, SetForegroundColor(fg))?;
             }
         }
-        if body == "› Message Cortex" {
-            if let Some(theme) = theme.filter(|_| self.colour) {
-                queue!(out, SetForegroundColor(theme.prompt))?;
+        if let Some(draft) = body.strip_prefix("› ") {
+            if self.colour {
+                queue!(out, SetForegroundColor(palette.prompt))?;
             }
             write!(out, "› ")?;
-            if let Some(theme) = theme.filter(|_| self.colour) {
-                queue!(out, SetForegroundColor(theme.placeholder))?;
-            }
-            write!(out, "Message Cortex")?;
-        } else if let Some(draft) = body.strip_prefix("› ") {
-            if let Some(theme) = theme.filter(|_| self.colour) {
-                queue!(out, SetForegroundColor(theme.prompt))?;
-            }
-            write!(out, "› ")?;
-            if let Some(token) = command_token.filter(|token| {
+            if placeholder_line {
+                if self.colour {
+                    queue!(out, SetForegroundColor(palette.placeholder))?;
+                }
+                write!(out, "{draft}")?;
+            } else if let Some(token) = command_token.filter(|token| {
                 draft.strip_prefix(token).is_some_and(|rest| {
                     rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace)
                 })
             }) {
                 if self.colour {
-                    queue!(
-                        out,
-                        SetForegroundColor(theme.map_or(Color::Magenta, |theme| theme.command))
-                    )?;
+                    queue!(out, SetForegroundColor(palette.command))?;
                 }
                 write!(out, "{token}")?;
                 if self.colour {
-                    if let Some((_, Some(fg))) = band_style {
-                        queue!(out, SetForegroundColor(fg))?;
-                    } else {
-                        queue!(out, SetForegroundColor(Color::Reset))?;
-                    }
+                    let text_fg = band_style.and_then(|(_, fg)| fg).unwrap_or(palette.text);
+                    queue!(out, SetForegroundColor(text_fg))?;
                 }
                 write!(out, "{}", &draft[token.len()..])?;
             } else {
                 if self.colour {
-                    if let Some((_, Some(fg))) = band_style {
-                        queue!(out, SetForegroundColor(fg))?;
-                    } else {
-                        queue!(out, SetForegroundColor(Color::Reset))?;
-                    }
+                    let text_fg = band_style.and_then(|(_, fg)| fg).unwrap_or(palette.text);
+                    queue!(out, SetForegroundColor(text_fg))?;
                 }
                 write!(out, "{draft}")?;
             }
         } else {
             if self.colour {
-                if let Some((_, Some(fg))) = band_style {
-                    queue!(out, SetForegroundColor(fg))?;
+                let text_fg = if placeholder_line {
+                    palette.placeholder
                 } else {
-                    queue!(out, SetForegroundColor(Color::Reset))?;
-                }
+                    band_style.and_then(|(_, fg)| fg).unwrap_or(palette.text)
+                };
+                queue!(out, SetForegroundColor(text_fg))?;
             }
             write!(out, "{body}")?;
         }
@@ -4604,10 +4676,11 @@ impl Surface {
     ) -> io::Result<()> {
         write!(out, "\r\n")?;
         if self.colour {
+            let palette = theme.unwrap_or_else(|| dark_theme_colors(self.truecolor));
             let color = if selected {
-                theme.map_or(Color::Magenta, |theme| theme.command)
+                palette.command
             } else {
-                semantic_color(theme, |theme| theme.chrome, Color::DarkGrey)
+                palette.chrome
             };
             queue!(out, SetForegroundColor(color))?;
             if selected {
@@ -4779,8 +4852,8 @@ mod editor_tests {
     #[test]
     fn command_accent_requires_a_registered_exact_token_and_respects_no_color() {
         let colored = Surface::new(42, 8, true);
-        let theme = terminal_theme();
-        let band = composer_band_style(colored.colour, theme);
+        let theme = colored.surface_theme();
+        let band = composer_band_style_for(colored.colour, theme, colored.truecolor);
         let mut valid = Vec::new();
         colored
             .paint_composer_line(&mut valid, "› /settings now", theme, band, Some("/settings"))
@@ -5260,16 +5333,26 @@ mod editor_tests {
 
     #[test]
     fn user_band_fallback_is_contrasting_and_no_color_stays_plain() {
-        let (background, foreground) = user_band_style(true, None).unwrap();
+        let (background, foreground) = user_band_style_for(true, None, true).unwrap();
         assert_eq!(
             background,
             Color::Rgb {
-                r: 54,
-                g: 54,
-                b: 64
+                r: 48,
+                g: 48,
+                b: 48
             }
         );
-        assert_eq!(foreground, Some(Color::White));
+        assert_eq!(
+            foreground,
+            Some(Color::Rgb {
+                r: 224,
+                g: 224,
+                b: 224
+            })
+        );
+        let (ansi_bg, ansi_fg) = user_band_style_for(true, None, false).unwrap();
+        assert_eq!(ansi_bg, Color::AnsiValue(236));
+        assert_eq!(ansi_fg, Some(Color::AnsiValue(253)));
         assert_eq!(user_band_style(false, None), None);
 
         let mut no_color = Surface::new(24, 5, false);
@@ -6302,26 +6385,30 @@ mod recording_row_update_tests {
 
     #[test]
     fn colored_user_band_pads_band_width_and_resets_before_newline() {
-        let mut surface = Surface::new(160, 45, true);
-        let mut out = Vec::new();
-        surface.begin_user_turn(&mut out).unwrap();
-        surface.user_prompt_text(&mut out, "[Steer] check tests").unwrap();
-        let raw = String::from_utf8(out).unwrap();
-        let plain = crate::core::terminal_text::clean(&raw);
-        assert!(plain.contains("\n  › [Steer] check tests"));
-        assert!(!raw.contains("\x1b[K"), "must pad explicitly instead of BCE clear: {raw:?}");
-        assert!(raw.contains("\x1b[48;2;54;54;64m"), "expected subtle dark band: {raw:?}");
-        // ResetColor / Reset attribute must appear before the trailing \r\n of the band,
-        // and the band row must be padded exactly once (never appended after reset).
-        let band_line = plain.lines().find(|l| l.contains("› [Steer]")).unwrap();
-        assert_eq!(band_line.width(), 2 + surface.user_band_width());
-        let reset_pos = raw.rfind("\x1b[0m").or_else(|| raw.rfind("\x1b[39;49m")).expect("reset before newline");
-        let end_nl = raw.rfind("\r\n").expect("trailing newline");
-        assert!(reset_pos < end_nl, "reset must precede newline: {raw:?}");
-        assert!(
-            crate::core::terminal_text::clean(&raw[reset_pos..end_nl]).is_empty(),
-            "no trailing spaces or text after reset: {raw:?}"
-        );
+        for (truecolor, expected_bg) in [(true, "\x1b[48;2;48;48;48m"), (false, "\x1b[48;5;236m")] {
+            let mut surface = Surface::new(160, 45, true);
+            surface.set_truecolor(truecolor);
+            let mut out = Vec::new();
+            surface.begin_user_turn(&mut out).unwrap();
+            surface.user_prompt_text(&mut out, "[Steer] check tests").unwrap();
+            let raw = String::from_utf8(out).unwrap();
+            let plain = crate::core::terminal_text::clean(&raw);
+            assert!(plain.contains("\n  › [Steer] check tests"));
+            assert!(!raw.contains("\x1b[K"), "must pad explicitly instead of BCE clear: {raw:?}");
+            assert!(raw.contains(expected_bg), "expected subtle neutral dark band {expected_bg}: {raw:?}");
+            assert!(!raw.contains("54;54;64"), "blue-tinted band must not appear: {raw:?}");
+            // ResetColor / Reset attribute must appear before the trailing \r\n of the band,
+            // and the band row must be padded exactly once (never appended after reset).
+            let band_line = plain.lines().find(|l| l.contains("› [Steer]")).unwrap();
+            assert_eq!(band_line.width(), 2 + surface.user_band_width());
+            let reset_pos = raw.rfind("\x1b[0m").or_else(|| raw.rfind("\x1b[39;49m")).expect("reset before newline");
+            let end_nl = raw.rfind("\r\n").expect("trailing newline");
+            assert!(reset_pos < end_nl, "reset must precede newline: {raw:?}");
+            assert!(
+                crate::core::terminal_text::clean(&raw[reset_pos..end_nl]).is_empty(),
+                "no trailing spaces or text after reset: {raw:?}"
+            );
+        }
     }
 
     #[test]
@@ -6518,29 +6605,33 @@ mod recording_row_update_tests {
 
     #[test]
     fn user_message_sources_emit_subtle_band_and_reset_before_newline() {
-        for source in ["CLI", "Phone", "Web", "Input"] {
-            let mut surface = Surface::new(80, 24, true);
-            let mut out = Vec::new();
-            surface.begin_input_turn(&mut out, source).unwrap();
-            surface
-                .user_prompt_text(
-                    &mut out,
-                    "A long wrapped user message spanning multiple words across the conversation width.",
-                )
-                .unwrap();
-            let raw = String::from_utf8(out).unwrap();
-            let plain = crate::core::terminal_text::clean(&raw);
-            if source != "CLI" {
-                assert!(plain.contains(&format!("{source} ›")));
-            } else {
-                assert!(plain.contains("› A long wrapped"));
-            }
-            assert!(raw.contains("\x1b[48;2;54;54;64m"));
-            assert!(!raw.contains("\x1b[K"));
-            for row in raw.split("\r\n").filter(|line| line.contains("\x1b[48;2;")) {
-                let bg = row.rfind("\x1b[48;2;").unwrap();
-                let reset = row.rfind("\x1b[0m").or_else(|| row.rfind("\x1b[39;49m")).unwrap();
-                assert!(bg < reset, "missing SGR reset on row: {row:?}");
+        for (truecolor, prefix) in [(true, "\x1b[48;2;48;48;48m"), (false, "\x1b[48;5;236m")] {
+            for source in ["CLI", "Phone", "Web", "Input"] {
+                let mut surface = Surface::new(80, 24, true);
+                surface.set_truecolor(truecolor);
+                let mut out = Vec::new();
+                surface.begin_input_turn(&mut out, source).unwrap();
+                surface
+                    .user_prompt_text(
+                        &mut out,
+                        "A long wrapped user message spanning multiple words across the conversation width.",
+                    )
+                    .unwrap();
+                let raw = String::from_utf8(out).unwrap();
+                let plain = crate::core::terminal_text::clean(&raw);
+                if source != "CLI" {
+                    assert!(plain.contains(&format!("{source} ›")));
+                } else {
+                    assert!(plain.contains("› A long wrapped"));
+                }
+                assert!(raw.contains(prefix), "expected {prefix} in {raw:?}");
+                assert!(!raw.contains("\x1b[K"));
+                let tag = if truecolor { "\x1b[48;2;" } else { "\x1b[48;5;" };
+                for row in raw.split("\r\n").filter(|line| line.contains(tag)) {
+                    let bg = row.rfind(tag).unwrap();
+                    let reset = row.rfind("\x1b[0m").or_else(|| row.rfind("\x1b[39;49m")).unwrap();
+                    assert!(bg < reset, "missing SGR reset on row: {row:?}");
+                }
             }
         }
     }
@@ -6570,5 +6661,101 @@ mod recording_row_update_tests {
         assert!(rendered.contains("⊘ Cancelled · 2s"));
         assert!(rendered.contains("✗ Failed · 3s"));
         assert!(rendered.contains("◐ Partial · 4s"));
+    }
+
+    #[test]
+    fn neutral_grey_palette_and_non_truecolor_fallback_avoid_purple() {
+        assert!(supports_truecolor_env("truecolor"));
+        assert!(supports_truecolor_env("24bit"));
+        assert!(supports_truecolor_env(" TrueColor "));
+        assert!(!supports_truecolor_env(""));
+        assert!(!supports_truecolor_env("xterm-256color"));
+
+        for colorfgbg in [Some("15;0"), Some("0;15")] {
+            let tc = terminal_theme_for(colorfgbg, true).unwrap();
+            for color in [tc.composer, tc.user_turn, tc.text, tc.prompt, tc.placeholder, tc.chrome] {
+                match color {
+                    Color::Rgb { r, g, b } => assert!(r == g && g == b, "expected neutral grey, got ({r},{g},{b})"),
+                    other => panic!("expected Rgb neutral grey in truecolor, got {other:?}"),
+                }
+            }
+            let c256 = terminal_theme_for(colorfgbg, false).unwrap();
+            for color in [c256.composer, c256.user_turn, c256.text, c256.prompt, c256.placeholder, c256.chrome] {
+                match color {
+                    Color::AnsiValue(code) => assert!((232..=255).contains(&code), "expected grayscale ramp 232..=255, got {code}"),
+                    other => panic!("expected AnsiValue grayscale in 256-color fallback, got {other:?}"),
+                }
+            }
+        }
+
+        let dark_tc = dark_theme_colors(true);
+        assert_eq!(dark_tc.composer, Color::Rgb { r: 38, g: 38, b: 38 });
+        assert_eq!(dark_tc.user_turn, Color::Rgb { r: 48, g: 48, b: 48 });
+        assert_eq!(dark_tc.text, Color::Rgb { r: 224, g: 224, b: 224 });
+
+        let dark_256 = dark_theme_colors(false);
+        assert_eq!(dark_256.composer, Color::AnsiValue(235));
+        assert_eq!(dark_256.user_turn, Color::AnsiValue(236));
+        assert_eq!(dark_256.text, Color::AnsiValue(253));
+
+        let light_tc = light_theme_colors(true);
+        assert_eq!(light_tc.composer, Color::Rgb { r: 238, g: 238, b: 238 });
+        assert_eq!(light_tc.user_turn, Color::Rgb { r: 228, g: 228, b: 228 });
+        assert_eq!(light_tc.text, Color::Rgb { r: 36, g: 36, b: 36 });
+
+        let light_256 = light_theme_colors(false);
+        assert_eq!(light_256.composer, Color::AnsiValue(255));
+        assert_eq!(light_256.user_turn, Color::AnsiValue(254));
+        assert_eq!(light_256.text, Color::AnsiValue(235));
+    }
+
+    #[test]
+    fn composer_placeholder_and_typed_text_contrast_without_colorfgbg() {
+        for (truecolor, bg, text_fg, prompt_fg, placeholder_fg) in [
+            (
+                true,
+                "\x1b[48;2;38;38;38m",
+                "\x1b[38;2;224;224;224m",
+                "\x1b[38;2;168;168;168m",
+                "\x1b[38;2;136;136;136m",
+            ),
+            (
+                false,
+                "\x1b[48;5;235m",
+                "\x1b[38;5;253m",
+                "\x1b[38;5;248m",
+                "\x1b[38;5;244m",
+            ),
+        ] {
+            let band = composer_band_style_for(true, None, truecolor);
+            for placeholder in [
+                "› Message Cortex",
+                "› Steer active turn (Ctrl+P pause, Ctrl+C stop)",
+                "› Steer Cortex (R to resume, Esc to cancel)",
+            ] {
+                let mut surface = Surface::new(80, 24, true);
+                surface.set_truecolor(truecolor);
+                let mut out = Vec::new();
+                surface
+                    .paint_composer_line_kind(&mut out, placeholder, None, band, None, true)
+                    .unwrap();
+                let raw = String::from_utf8(out).unwrap();
+                assert!(raw.contains(bg), "{placeholder}: missing {bg} in {raw:?}");
+                assert!(raw.contains(prompt_fg), "{placeholder}: missing {prompt_fg} in {raw:?}");
+                assert!(raw.contains(placeholder_fg), "{placeholder}: missing {placeholder_fg} in {raw:?}");
+                assert!(!raw.contains("44;44;55"), "purple composer tint leaked: {raw:?}");
+            }
+
+            let mut surface = Surface::new(80, 24, true);
+            surface.set_truecolor(truecolor);
+            let mut typed_out = Vec::new();
+            surface
+                .paint_composer_line_kind(&mut typed_out, "› check logs", None, band, None, false)
+                .unwrap();
+            let typed_raw = String::from_utf8(typed_out).unwrap();
+            assert!(typed_raw.contains(bg), "typed missing {bg}: {typed_raw:?}");
+            assert!(typed_raw.contains(prompt_fg), "typed missing {prompt_fg}: {typed_raw:?}");
+            assert!(typed_raw.contains(text_fg), "typed missing {text_fg}: {typed_raw:?}");
+        }
     }
 }
