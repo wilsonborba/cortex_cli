@@ -397,6 +397,10 @@ impl PendingOutputAction {
             .map(str::trim)
             .filter(|reason| !reason.is_empty())
     }
+
+    pub fn safety_badge(&self) -> Option<String> {
+        self.assessment.as_ref().and_then(|gate| gate.safety_badge())
+    }
 }
 
 pub fn latest_chat(api: &impl ChatApi) -> Result<Option<String>, ChatFailure> {
@@ -553,6 +557,7 @@ pub struct ChatState {
     /// Exact server-provided thinking deltas, kept out of answer text/history.
     pub thinking: String,
     pub commentary: Vec<String>,
+    pub task_progress: Option<TaskProgressState>,
     pub activity: Vec<String>,
     pub notices: Vec<String>,
     pub operations: Vec<OperationTranscriptEntry>,
@@ -590,6 +595,83 @@ pub struct ChatState {
     pub workspace_context_known: bool,
     pub accepted_context_calls: Vec<(String, ToolName, String, String)>,
     pub session_tainted: bool,
+    pub process_registry: crate::domain::services::tools::ManagedProcessRegistry,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TaskProgressStatus {
+    #[default]
+    Pending,
+    InProgress,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TaskProgressItem {
+    pub id: String,
+    pub title: String,
+    pub status: TaskProgressStatus,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TaskProgressState {
+    pub completed: usize,
+    pub total: usize,
+    pub steps: Vec<TaskProgressItem>,
+}
+
+fn parse_task_progress(data: &Value) -> Option<TaskProgressState> {
+    let raw_steps = data.get("steps").and_then(Value::as_array)?;
+    let mut steps = Vec::with_capacity(raw_steps.len().min(32));
+    for item in raw_steps.iter().take(32) {
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_owned();
+        let title = item
+            .get("title")
+            .and_then(Value::as_str)
+            .map(crate::core::terminal_text::tool_display)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())?;
+        let status = match item
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("pending")
+        {
+            "completed" | "done" => TaskProgressStatus::Completed,
+            "in_progress" | "running" => TaskProgressStatus::InProgress,
+            "failed" => TaskProgressStatus::Failed,
+            "cancelled" => TaskProgressStatus::Cancelled,
+            _ => TaskProgressStatus::Pending,
+        };
+        steps.push(TaskProgressItem { id, title, status });
+    }
+    let completed = data
+        .get("completed")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or_else(|| {
+            steps
+                .iter()
+                .filter(|step| step.status == TaskProgressStatus::Completed)
+                .count()
+        });
+    let total = data
+        .get("total")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(steps.len());
+    Some(TaskProgressState {
+        completed: completed.min(total.max(steps.len())),
+        total: total.max(steps.len()),
+        steps,
+    })
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -824,6 +906,11 @@ impl ChatState {
                     }
                 }
             }
+            "task_progress" => {
+                if let Some(progress) = parse_task_progress(&event.data) {
+                    self.task_progress = Some(progress);
+                }
+            }
             "step" => {
                 let step = event.data["step"]
                     .as_str()
@@ -1044,5 +1131,56 @@ fn follow_impl(
             }
             result => return result,
         }
+    }
+}
+
+#[cfg(test)]
+mod task_progress_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn task_progress_event_parses_statuses_and_updates_in_place() {
+        let mut state = ChatState::default();
+        let ev1 = StreamEvent {
+            id: Some(1),
+            name: "task_progress".into(),
+            message: "Task progress".into(),
+            data: json!({
+                "completed": 1,
+                "total": 3,
+                "steps": [
+                    {"id": "s1", "title": "Inspect port 8080", "status": "completed"},
+                    {"id": "s2", "title": "Start local server", "status": "in_progress"},
+                    {"id": "s3", "title": "Verify HTTP response", "status": "pending"}
+                ]
+            }),
+        };
+        assert!(state.apply(&ev1).unwrap());
+        let p1 = state.task_progress.as_ref().unwrap();
+        assert_eq!((p1.completed, p1.total, p1.steps.len()), (1, 3, 3));
+        assert_eq!(p1.steps[0].status, TaskProgressStatus::Completed);
+        assert_eq!(p1.steps[1].status, TaskProgressStatus::InProgress);
+        assert_eq!(p1.steps[2].status, TaskProgressStatus::Pending);
+
+        let ev2 = StreamEvent {
+            id: Some(2),
+            name: "task_progress".into(),
+            message: "Task progress".into(),
+            data: json!({
+                "completed": 2,
+                "total": 3,
+                "steps": [
+                    {"id": "s1", "title": "Inspect port 8080", "status": "completed"},
+                    {"id": "s2", "title": "Start local server", "status": "completed"},
+                    {"id": "s3", "title": "Verify HTTP response", "status": "in_progress"}
+                ]
+            }),
+        };
+        assert!(state.apply(&ev2).unwrap());
+        let p2 = state.task_progress.as_ref().unwrap();
+        assert_eq!((p2.completed, p2.total), (2, 3));
+        assert_eq!(p2.steps[1].status, TaskProgressStatus::Completed);
+        assert_eq!(p2.steps[2].status, TaskProgressStatus::InProgress);
     }
 }

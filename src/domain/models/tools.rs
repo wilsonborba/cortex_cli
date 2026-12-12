@@ -17,6 +17,8 @@ pub enum ToolName {
     RunCommand,
     /// The model asks the user to decide (Cortex 1.8, tool protocol mapped-v3).
     RequestDecision,
+    ProcessStatus,
+    ProcessStop,
 }
 
 impl ToolName {
@@ -28,6 +30,8 @@ impl ToolName {
             Self::ReplaceFileContent => "replace_file_content",
             Self::RunCommand => "run_command",
             Self::RequestDecision => "request_decision",
+            Self::ProcessStatus => "process_status",
+            Self::ProcessStop => "process_stop",
         }
     }
 }
@@ -157,6 +161,30 @@ impl DecisionRequest {
 struct CommandArgs {
     cwd: String,
     argv: Vec<String>,
+    #[serde(default)]
+    background: Option<bool>,
+    #[serde(default)]
+    wait_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProcessTargetArgs {
+    #[serde(default)]
+    process_id: Option<String>,
+    #[serde(default)]
+    pid: Option<u32>,
+}
+
+impl ProcessTargetArgs {
+    fn is_valid(&self) -> bool {
+        match (self.process_id.as_deref(), self.pid) {
+            (Some(id), None) => !id.trim().is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            (None, Some(pid)) => pid > 0,
+            (Some(id), Some(pid)) => pid > 0 && id.trim() == pid.to_string(),
+            (None, None) => false,
+        }
+    }
 }
 
 fn bounded(value: &str, max: usize) -> bool {
@@ -262,14 +290,32 @@ impl ToolRequest {
                         .argv
                         .iter()
                         .any(|arg| arg.len() > 4096 || arg.contains('\0'))
+                    || args.wait_ms.is_some_and(|ms| ms > 60_000)
                 {
                     return Err(ChatFailure::InvalidResponse);
                 }
+                let _ = args.background;
                 ToolName::RunCommand
             }
             "request_decision" => {
                 DecisionRequest::from_arguments(&arguments).ok_or(ChatFailure::InvalidResponse)?;
                 ToolName::RequestDecision
+            }
+            "process_status" => {
+                let args: ProcessTargetArgs = serde_json::from_value(arguments.clone())
+                    .map_err(|_| ChatFailure::InvalidResponse)?;
+                if !args.is_valid() {
+                    return Err(ChatFailure::InvalidResponse);
+                }
+                ToolName::ProcessStatus
+            }
+            "process_stop" => {
+                let args: ProcessTargetArgs = serde_json::from_value(arguments.clone())
+                    .map_err(|_| ChatFailure::InvalidResponse)?;
+                if !args.is_valid() {
+                    return Err(ChatFailure::InvalidResponse);
+                }
+                ToolName::ProcessStop
             }
             _ => return Err(ChatFailure::InvalidResponse),
         };
