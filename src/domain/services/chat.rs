@@ -684,6 +684,8 @@ pub struct OperationTranscriptEntry {
     pub depth: u8,
     pub parent_call_id: Option<String>,
     pub is_last_child: bool,
+    pub call_id: Option<String>,
+    pub working_dir: Option<String>,
 }
 
 fn valid_sha256(value: &str) -> bool {
