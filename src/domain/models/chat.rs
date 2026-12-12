@@ -52,6 +52,7 @@ impl fmt::Display for ChatFailure {
             Self::Rejected(Some(1076)) => f.write_str("The provider reached its output limit. The partial answer is incomplete, and any tool request in that response was not executed. Completed earlier actions remain in the work history."),
             Self::Rejected(Some(1201)) => f.write_str("The selected model's context budget cannot fit this request and its required context. Reduce the request or context before retrying."),
             Self::Rejected(Some(1075)) => f.write_str("The selected OpenRouter model is unavailable or does not support this request. Run /model openrouter to inspect current capabilities."),
+            Self::Rejected(Some(1014)) => f.write_str("Input was blocked by Cortex security policy (error 1014)."),
             Self::Rejected(Some(1062)) => f.write_str("The active tool stopped reporting progress (error 1062). Its execution outcome is unconfirmed; inspect the work history before retrying."),
             Self::Rejected(Some(1069)) => f.write_str("The model repeated actions without new progress (error 1069). Repeated actions were blocked; inspect the work history before choosing another approach."),
             Self::Rejected(Some(1061)) => f.write_str("The tool turn reached its execution deadline (error 1061). Inspect the work history for completed or interrupted actions before retrying."),
