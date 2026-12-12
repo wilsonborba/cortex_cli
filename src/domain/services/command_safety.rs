@@ -71,9 +71,18 @@ pub fn request(
         },
         history,
     };
-    let bytes = serde_json::to_vec(
-        &serde_json::json!({"action_digest":tool.action_digest(),"call_id":tool.call_id,"prepared":request}),
-    )
+    #[derive(serde::Serialize)]
+    struct OperationDigestInput<'a> {
+        action_digest: &'a str,
+        call_id: &'a str,
+        prepared: &'a Request,
+    }
+    let action_digest = tool.action_digest();
+    let bytes = serde_json::to_vec(&OperationDigestInput {
+        action_digest: &action_digest,
+        call_id: &tool.call_id,
+        prepared: &request,
+    })
     .ok()?;
     if bytes.len() > 120000 {
         return None;
@@ -395,5 +404,26 @@ mod fallback_privacy_tests {
         let mut malformed = assessment.clone();
         malformed.worker_bundle_sha256 = "not-a-sha256".into();
         assert!(!valid_first_party_assessment(&malformed, &request));
+    }
+
+    #[test]
+    fn operation_digest_serializes_request_fields_in_struct_declaration_order() {
+        let tool = ToolRequest {
+            call_id: "01a268aa-501f-7691-849d-d1c2b194195a".into(),
+            name: ToolName::RunCommand,
+            arguments: serde_json::json!({
+                "argv": ["echo", "ok"],
+                "cwd": "/tmp"
+            }),
+        };
+        let preimage = ActionPreimage::Command {
+            cwd: std::path::PathBuf::from("/tmp"),
+        };
+        let prepared = request(&tool, &preimage, &["Check echo".into()], &[]).unwrap();
+        let expected_json = r#"{"action_digest":""#.to_owned()
+            + &tool.action_digest()
+            + r#"","call_id":"01a268aa-501f-7691-849d-d1c2b194195a","prepared":{"schema_version":1,"operation_digest":"","command":{"argv":["echo","ok"],"cwd":"/tmp","execution_kind":"argv"},"task":{"human_messages":["Check echo"]},"history":[]}}"#;
+        let expected_digest = format!("{:x}", Sha256::digest(expected_json.as_bytes()));
+        assert_eq!(prepared.operation_digest, expected_digest);
     }
 }
