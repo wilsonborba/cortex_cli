@@ -2419,6 +2419,91 @@ struct RenderStamp {
     status_row: Option<usize>,
 }
 
+struct DynWrite<'a>(&'a mut dyn Write);
+
+impl io::Write for DynWrite<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LayoutMetrics {
+    pub(crate) columns: usize,
+    pub(crate) height: usize,
+    pub(crate) margin: &'static str,
+    pub(crate) margin_width: usize,
+    pub(crate) right_guard: usize,
+    pub(crate) content_width: usize,
+    pub(crate) available_width: usize,
+    pub(crate) rule_width: usize,
+    pub(crate) composer_width: usize,
+    pub(crate) user_band_width: usize,
+    pub(crate) prose_width: usize,
+    pub(crate) code_width: usize,
+    pub(crate) footer_width: usize,
+}
+
+impl LayoutMetrics {
+    pub(crate) fn from_terminal(columns: usize, height: usize) -> Self {
+        let columns = columns.max(8);
+        let height = height.max(5);
+        let (margin, margin_width, right_guard) = if columns >= 24 {
+            ("  ", 2, 2)
+        } else {
+            ("", 0, 1)
+        };
+        let content_width = columns.saturating_sub(margin_width + right_guard).max(1);
+        let available_width = margin_width + content_width;
+        let user_band_width = if columns > 96 {
+            content_width.min(92)
+        } else {
+            content_width
+        };
+        let prose_width = if columns > 96 {
+            (margin_width + 92).min(available_width)
+        } else {
+            available_width
+        };
+        let code_width = content_width.min(160);
+        Self {
+            columns,
+            height,
+            margin,
+            margin_width,
+            right_guard,
+            content_width,
+            available_width,
+            rule_width: content_width,
+            composer_width: content_width,
+            user_band_width,
+            prose_width,
+            code_width,
+            footer_width: available_width,
+        }
+    }
+
+    pub(crate) fn prose_limit_for_indent(&self, indent_width: usize) -> usize {
+        if self.columns > 96 {
+            (indent_width + 92).min(self.available_width)
+        } else {
+            self.available_width
+        }
+        .max(1)
+    }
+
+    pub(crate) fn code_width_for_indent(&self, indent_width: usize) -> usize {
+        self.columns
+            .saturating_sub(indent_width + self.right_guard)
+            .min(160)
+            .max(1)
+    }
+}
+
 pub struct Surface {
     columns: usize,
     height: usize,
@@ -2439,6 +2524,9 @@ pub struct Surface {
     colour: bool,
     truecolor: bool,
     tty_size_sync: bool,
+    inspect_alt_screen: bool,
+    deferred_main_out: Vec<u8>,
+    live_turn_finalized: bool,
     detail_anchor: Option<(u64, usize)>,
     last_panel_stamp: Option<RenderStamp>,
     last_voice_layout: Option<String>,
@@ -2486,6 +2574,9 @@ impl Surface {
             colour,
             truecolor: supports_truecolor(),
             tty_size_sync: false,
+            inspect_alt_screen: false,
+            deferred_main_out: Vec::new(),
+            live_turn_finalized: false,
             detail_anchor: None,
             last_panel_stamp: None,
             last_voice_layout: None,
@@ -2534,10 +2625,91 @@ impl Surface {
         self.transcript.clear();
         self.title.clear();
         self.diagnostics = false;
+        self.live_turn_finalized = false;
+    }
+
+    pub fn inspect_open(&self) -> bool {
+        self.inspect_alt_screen
+    }
+
+    pub fn open_inspect_view(&mut self, out: &mut impl Write) -> io::Result<()> {
+        if self.inspect_alt_screen {
+            return Ok(());
+        }
+        self.flush_responses(out)?;
+        self.flush_explored(out)?;
+        self.clear(out)?;
+        execute!(
+            out,
+            crossterm::terminal::EnterAlternateScreen,
+            Clear(ClearType::All),
+            crossterm::cursor::MoveTo(0, 0)
+        )?;
+        self.inspect_alt_screen = true;
+        self.panel_rows = 0;
+        self.panel_cursor_row = 0;
+        self.panel_cursor_column = 0;
+        self.panel_line_widths.clear();
+        self.last_panel_stamp = None;
+        self.last_voice_layout = None;
+        self.last_voice_row = None;
+        Ok(())
+    }
+
+    pub fn close_inspect_view(&mut self, out: &mut impl Write) -> io::Result<()> {
+        if !self.inspect_alt_screen {
+            return Ok(());
+        }
+        execute!(out, crossterm::terminal::LeaveAlternateScreen)?;
+        self.inspect_alt_screen = false;
+        self.panel_rows = 0;
+        self.panel_cursor_row = 0;
+        self.panel_cursor_column = 0;
+        self.panel_line_widths.clear();
+        self.last_panel_stamp = None;
+        self.last_voice_layout = None;
+        self.last_voice_row = None;
+        if !self.deferred_main_out.is_empty() {
+            let deferred = std::mem::take(&mut self.deferred_main_out);
+            out.write_all(&deferred)?;
+            out.flush()?;
+        }
+        Ok(())
+    }
+
+    fn with_main_transcript_sink(
+        &mut self,
+        out: &mut impl Write,
+        body: impl FnOnce(&mut Self, &mut DynWrite<'_>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if !self.inspect_alt_screen {
+            return body(self, &mut DynWrite(out));
+        }
+        let saved_panel_rows = self.panel_rows;
+        let saved_cursor_row = self.panel_cursor_row;
+        let saved_cursor_col = self.panel_cursor_column;
+        let saved_widths = std::mem::take(&mut self.panel_line_widths);
+        let saved_stamp = self.last_panel_stamp.take();
+        self.inspect_alt_screen = false;
+        self.panel_rows = 0;
+        let mut deferred = std::mem::take(&mut self.deferred_main_out);
+        let result = body(self, &mut DynWrite(&mut deferred));
+        self.deferred_main_out = deferred;
+        self.inspect_alt_screen = true;
+        self.panel_rows = saved_panel_rows;
+        self.panel_cursor_row = saved_cursor_row;
+        self.panel_cursor_column = saved_cursor_col;
+        self.panel_line_widths = saved_widths;
+        self.last_panel_stamp = saved_stamp;
+        result
     }
 
     pub fn resume_list(&mut self, out: &mut impl Write, menu: &str) -> io::Result<()> {
-        self.flush_responses(out)?;
+        self.with_main_transcript_sink(out, |surface, sink| surface.resume_list_inner(sink, menu))
+    }
+
+    fn resume_list_inner(&mut self, out: &mut impl Write, menu: &str) -> io::Result<()> {
+        self.flush_responses_inner(out)?;
         self.clear(out)?;
         self.message_indent.clear();
         self.raw_text(out, "\n")?;
@@ -2675,18 +2847,20 @@ impl Surface {
         }
         Ok(())
     }
+    pub(crate) fn layout(&self) -> LayoutMetrics {
+        LayoutMetrics::from_terminal(self.columns, self.height)
+    }
+
     fn panel_margin(&self) -> &'static str {
-        if self.columns >= 24 { "  " } else { "" }
+        self.layout().margin
     }
 
     fn available_width(&self) -> usize {
-        self.columns.saturating_sub(1).max(1)
+        self.layout().available_width
     }
 
     fn panel_content_width(&self) -> usize {
-        self.available_width()
-            .saturating_sub(self.panel_margin().width())
-            .max(1)
+        self.layout().content_width
     }
 
     pub fn editor_wrap_width(&self) -> usize {
@@ -2694,39 +2868,25 @@ impl Surface {
     }
 
     fn user_band_width(&self) -> usize {
-        let margin_w = self.panel_margin().width();
-        let capped = if self.columns > 96 {
-            (margin_w + 92).min(self.available_width())
-        } else {
-            self.available_width()
-        };
-        capped.saturating_sub(margin_w).max(1)
+        self.layout().user_band_width
     }
 
     fn code_or_diff_width(&self) -> usize {
-        if self.columns >= 24 {
-            self.columns
-                .saturating_sub(self.message_indent.width() + 2)
-                .min(160)
-                .max(1)
-        } else {
-            self.columns.saturating_sub(1).max(1)
-        }
+        self.layout().code_width_for_indent(self.message_indent.width())
     }
 
     fn prose_column_limit(&self) -> usize {
-        if self.columns > 96 {
-            (self.message_indent.width() + 92).min(self.columns.saturating_sub(1))
-        } else {
-            self.columns.saturating_sub(1)
-        }
-        .max(1)
+        self.layout().prose_limit_for_indent(self.message_indent.width())
     }
 
     /// Word-wrap human settings/help prose only. Tool argv, paths, code and
     /// diffs keep their existing literal renderers and underlying payloads.
     pub fn prose(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
-        self.flush_responses(out)?;
+        self.with_main_transcript_sink(out, |surface, sink| surface.prose_inner(sink, text))
+    }
+
+    fn prose_inner(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
+        self.flush_responses_inner(out)?;
         let width = self.prose_column_limit();
         let mut rows = Vec::new();
         for line in clean(text).split('\n') {
@@ -2746,14 +2906,28 @@ impl Surface {
     }
 
     pub fn text(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
-        self.flush_responses(out)?;
+        self.with_main_transcript_sink(out, |surface, sink| surface.text_inner(sink, text))
+    }
+
+    fn text_inner(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
+        self.flush_responses_inner(out)?;
         self.flush_word_buffer(out)?;
         self.prose_wrap = false;
         self.raw_text(out, text)
     }
 
     pub fn user_prompt_text(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
-        self.flush_responses(out)?;
+        self.with_main_transcript_sink(out, |surface, sink| {
+            surface.user_prompt_text_inner(sink, text)
+        })
+    }
+
+    fn user_prompt_text_inner(
+        &mut self,
+        out: &mut impl Write,
+        text: &str,
+    ) -> io::Result<()> {
+        self.flush_responses_inner(out)?;
         self.flush_word_buffer(out)?;
         let theme = self.surface_theme();
         let user_style = user_band_style_for(self.colour && self.message_band, theme, self.truecolor);
@@ -2814,22 +2988,30 @@ impl Surface {
     }
 
     pub fn assistant_text(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
-        let chunks = self.response.push(text);
-        self.response_chunks(out, chunks)
+        self.with_main_transcript_sink(out, |surface, sink| {
+            let chunks = surface.response.push(text);
+            surface.response_chunks(sink, chunks)
+        })
     }
 
     pub fn child_text(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
-        let chunks = self.child_response.push(text);
-        self.response_chunks(out, chunks)
+        self.with_main_transcript_sink(out, |surface, sink| {
+            let chunks = surface.child_response.push(text);
+            surface.response_chunks(sink, chunks)
+        })
     }
 
     pub fn flush_for_menu(&mut self, out: &mut impl Write) -> io::Result<()> {
         self.flush_responses(out)?;
-        self.flush_word_buffer(out)?;
+        self.with_main_transcript_sink(out, |surface, sink| surface.flush_word_buffer(sink))?;
         self.clear(out)
     }
 
     fn flush_responses(&mut self, out: &mut impl Write) -> io::Result<()> {
+        self.with_main_transcript_sink(out, |surface, sink| surface.flush_responses_inner(sink))
+    }
+
+    fn flush_responses_inner(&mut self, out: &mut impl Write) -> io::Result<()> {
         let chunks = self.response.flush();
         self.response_chunks(out, chunks)?;
         let chunks = self.child_response.flush();
@@ -2973,7 +3155,11 @@ impl Surface {
 
     pub fn error(&mut self, out: &mut impl Write, message: &str) -> io::Result<()> {
         self.diagnostic(message);
-        self.flush_responses(out)?;
+        self.with_main_transcript_sink(out, |surface, sink| surface.error_inner(sink, message))
+    }
+
+    fn error_inner(&mut self, out: &mut impl Write, message: &str) -> io::Result<()> {
+        self.flush_responses_inner(out)?;
         self.clear(out)?;
         self.message_indent.clear();
         self.message_band = false;
@@ -3213,14 +3399,6 @@ impl Surface {
                     self.work.push(&format!("  ! Notice {notice}"));
                 }
             }
-            "done" => {
-                if let Some(ms) = state.total_ms {
-                    self.work.push(&format!(
-                        "  ✓ Completed · {}",
-                        crate::core::duration::milliseconds(ms)
-                    ));
-                }
-            }
             _ => {}
         }
     }
@@ -3304,12 +3482,9 @@ impl Surface {
     }
 
     fn footer(&self) -> (String, String, String) {
-        let margin = self.panel_margin();
-        let width = if self.columns >= 24 {
-            self.columns.saturating_sub(2)
-        } else {
-            self.columns.saturating_sub(1)
-        };
+        let metrics = self.layout();
+        let margin = metrics.margin;
+        let width = metrics.footer_width;
         let compact = width < 38;
         let status = match (self.link, compact) {
             (Some(true), true) => "● Phone",
@@ -3361,6 +3536,7 @@ impl Surface {
 
     pub fn work_turn(&mut self, prompt: &str) {
         self.close_stats();
+        self.live_turn_finalized = false;
         if self.title.is_empty() {
             self.title(prompt.lines().next().unwrap_or_default());
         }
@@ -3394,6 +3570,10 @@ impl Surface {
     }
 
     pub fn flush_explored(&mut self, out: &mut impl Write) -> io::Result<()> {
+        self.with_main_transcript_sink(out, |surface, sink| surface.flush_explored_inner(sink))
+    }
+
+    fn flush_explored_inner(&mut self, out: &mut impl Write) -> io::Result<()> {
         let Some(block) = self.transcript.flush_explored() else {
             return Ok(());
         };
@@ -3403,7 +3583,8 @@ impl Surface {
         self.clear(out)?;
         let theme = self.surface_theme();
         let render_state = ChatState::default();
-        let rows = super::transcript::format_explored_group_lines(&items, self.columns);
+        let rows =
+            super::transcript::format_explored_group_lines(&items, self.layout().available_width);
         if self.has_transcript_block {
             write!(out, "\r\n")?;
         }
@@ -3421,21 +3602,52 @@ impl Surface {
         self.finish_turn(out, super::transcript::TurnOutcome::Completed, elapsed_ms)
     }
 
+    pub fn finish_live_turn(
+        &mut self,
+        out: &mut impl Write,
+        outcome: super::transcript::TurnOutcome,
+        elapsed_ms: u64,
+    ) -> io::Result<()> {
+        if self.live_turn_finalized {
+            return Ok(());
+        }
+        self.live_turn_finalized = true;
+        self.finish_turn(out, outcome, elapsed_ms)
+    }
+
     pub fn finish_turn(
         &mut self,
         out: &mut impl Write,
         outcome: super::transcript::TurnOutcome,
         elapsed_ms: u64,
     ) -> io::Result<()> {
+        self.with_main_transcript_sink(out, |surface, sink| {
+            surface.finish_turn_inner(sink, outcome, elapsed_ms)
+        })
+    }
+
+    fn finish_turn_inner(
+        &mut self,
+        out: &mut impl Write,
+        outcome: super::transcript::TurnOutcome,
+        elapsed_ms: u64,
+    ) -> io::Result<()> {
         self.clear(out)?;
-        self.flush_responses(out)?;
-        self.flush_explored(out)?;
+        self.flush_responses_inner(out)?;
+        self.flush_explored_inner(out)?;
         self.clear(out)?;
         self.line.clear();
         self.transcript
             .push_completion_with_outcome(outcome, elapsed_ms);
         let summary = super::transcript::format_turn_outcome_line(outcome, elapsed_ms);
-        self.work.push(&summary);
+        if self
+            .work
+            .lines
+            .back()
+            .is_none_or(|(line, _, _)| line != &summary)
+        {
+            self.work.push(&summary);
+        }
         let theme = self.surface_theme();
         let render_state = ChatState::default();
         write!(out, "\r\n")?;
@@ -3450,6 +3662,16 @@ impl Surface {
         out: &mut impl Write,
         entry: &crate::domain::services::chat::OperationTranscriptEntry,
     ) -> io::Result<()> {
+        self.with_main_transcript_sink(out, |surface, sink| {
+            surface.operation_result_inner(sink, entry)
+        })
+    }
+
+    fn operation_result_inner(
+        &mut self,
+        out: &mut impl Write,
+        entry: &crate::domain::services::chat::OperationTranscriptEntry,
+    ) -> io::Result<()> {
         let entry = crate::domain::services::chat::OperationTranscriptEntry {
             target: crate::core::terminal_text::tool_display(&entry.target),
             output: crate::core::terminal_text::tool_display(&entry.output),
@@ -3457,12 +3679,12 @@ impl Surface {
         };
         let entry = &entry;
         self.work.result(entry);
-        self.flush_responses(out)?;
+        self.flush_responses_inner(out)?;
         if self.transcript.push_operation(entry).is_none() {
             // Consecutive depth-0 Read/Search operations group into one live `• Explored` block.
             return Ok(());
         }
-        self.flush_explored(out)?;
+        self.flush_explored_inner(out)?;
         self.clear(out)?;
         self.message_indent.clear();
         self.line.clear();
@@ -3471,11 +3693,7 @@ impl Surface {
             operations: vec![entry.clone()],
             ..Default::default()
         };
-        let max_width = if self.columns >= 24 {
-            self.columns.saturating_sub(2).min(160)
-        } else {
-            self.columns.saturating_sub(1).max(1)
-        };
+        let max_width = self.layout().code_width;
         let header = operation_header(entry);
         write!(out, "\r\n")?;
         render_activity_line(
@@ -3537,18 +3755,28 @@ impl Surface {
     }
 
     pub fn commentary(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
+        self.with_main_transcript_sink(out, |surface, sink| surface.commentary_inner(sink, text))
+    }
+
+    fn commentary_inner(&mut self, out: &mut impl Write, text: &str) -> io::Result<()> {
         if !self.transcript.push_commentary(text) {
             return Ok(());
         }
         let cleaned = clean(text).trim().to_owned();
         self.work.activity(&format!("● {cleaned}"));
-        self.flush_responses(out)?;
-        self.flush_explored(out)?;
+        self.flush_responses_inner(out)?;
+        self.flush_explored_inner(out)?;
         self.clear(out)?;
         self.message_indent.clear();
         self.line.clear();
         let theme = self.surface_theme();
-        super::transcript::render_commentary_bold(out, &cleaned, self.columns, self.colour, theme)?;
+        super::transcript::render_commentary_bold(
+            out,
+            &cleaned,
+            self.layout().available_width,
+            self.colour,
+            theme,
+        )?;
         out.flush()?;
         self.has_transcript_block = true;
         Ok(())
@@ -3559,7 +3787,7 @@ impl Surface {
             self.detail_anchor,
             pages,
             self.detail_capacity,
-            self.columns.saturating_sub(1),
+            self.layout().available_width,
             self.diagnostics,
         );
     }
@@ -3609,6 +3837,17 @@ impl Surface {
         action: &crate::domain::services::chat::PendingOutputAction,
         child: bool,
     ) -> io::Result<()> {
+        self.with_main_transcript_sink(out, |surface, sink| {
+            surface.approval_inner(sink, action, child)
+        })
+    }
+
+    fn approval_inner(
+        &mut self,
+        out: &mut impl Write,
+        action: &crate::domain::services::chat::PendingOutputAction,
+        child: bool,
+    ) -> io::Result<()> {
         if action
             .assessment
             .as_ref()
@@ -3626,10 +3865,10 @@ impl Surface {
         use crate::domain::models::tools::ToolName;
 
         if !action.receipt.matches(&action.request) || action.receipt.status != "pending" {
-            self.text(out, "\n  • Approval details unavailable\n")?;
+            self.text_inner(out, "\n  • Approval details unavailable\n")?;
             return Ok(());
         }
-        self.flush_explored(out)?;
+        self.flush_explored_inner(out)?;
         if self.message_band {
             queue!(out, ResetColor)?;
             self.message_band = false;
@@ -3651,7 +3890,7 @@ impl Surface {
             ToolName::ReplaceFileContent => "Edit file",
             _ => "Execute action",
         };
-        self.text(
+        self.text_inner(
             out,
             if self.has_transcript_block {
                 "\n\n  ? "
@@ -3667,9 +3906,9 @@ impl Surface {
             )?;
         }
         if child {
-            self.text(out, "Child · ")?;
+            self.text_inner(out, "Child · ")?;
         }
-        self.text(out, question)?;
+        self.text_inner(out, question)?;
         if self.colour {
             queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
         }
@@ -3721,7 +3960,7 @@ impl Surface {
                 self.approval_fragment(out, '-', before, false)?;
                 self.approval_fragment(out, '+', after, true)?;
             }
-            _ => self.text(out, "\n    Unsupported action details")?,
+            _ => self.text_inner(out, "\n    Unsupported action details")?,
         }
         if let Some(badge) = action.safety_badge() {
             self.approval_line(out, 4, &format!("Safety: {}", visible_literal(&badge)))?;
@@ -3752,7 +3991,7 @@ impl Surface {
         if self.colour {
             queue!(out, ResetColor)?;
         }
-        self.text(out, "\n")?;
+        self.text_inner(out, "\n")?;
         self.awaiting_approval = true;
         self.approval_choice = super::choice::ChoicePrompt::approval();
         self.decision_call = None;
@@ -3767,12 +4006,20 @@ impl Surface {
         out: &mut impl Write,
         pending: &crate::domain::services::chat::PendingDecision,
     ) -> io::Result<()> {
+        self.with_main_transcript_sink(out, |surface, sink| surface.decision_inner(sink, pending))
+    }
+
+    fn decision_inner(
+        &mut self,
+        out: &mut impl Write,
+        pending: &crate::domain::services::chat::PendingDecision,
+    ) -> io::Result<()> {
         if self.message_band {
             queue!(out, ResetColor)?;
             self.message_band = false;
         }
         self.message_indent.clear();
-        self.text(
+        self.text_inner(
             out,
             if self.has_transcript_block {
                 "\n\n  ? "
@@ -3787,7 +4034,7 @@ impl Surface {
                 SetForegroundColor(self.surface_theme().map_or(Color::Yellow, |theme| theme.pending))
             )?;
         }
-        self.text(out, "Cortex needs your decision")?;
+        self.text_inner(out, "Cortex needs your decision")?;
         if self.colour {
             queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
         }
@@ -3819,7 +4066,7 @@ impl Surface {
                 visible_literal(decision.alternative.trim())
             ),
         )?;
-        self.text(out, "\n")?;
+        self.text_inner(out, "\n")?;
         self.show_decision_choice(pending);
         self.has_transcript_block = true;
         out.flush()
@@ -3862,10 +4109,15 @@ impl Surface {
         self.approval_choice.key(key)
     }
 
-    fn approval_line(&mut self, out: &mut impl Write, indent: usize, text: &str) -> io::Result<()> {
-        self.text(out, "\n")?;
+    fn approval_line(
+        &mut self,
+        out: &mut impl Write,
+        indent: usize,
+        text: &str,
+    ) -> io::Result<()> {
+        self.text_inner(out, "\n")?;
         self.message_indent = " ".repeat(indent.min(self.columns.saturating_sub(2)));
-        let result = self.text(out, text);
+        let result = self.text_inner(out, text);
         self.message_indent.clear();
         result
     }
@@ -3903,7 +4155,7 @@ impl Surface {
                     )?;
                 }
                 self.message_indent = " ".repeat(8.min(self.columns.saturating_sub(2)));
-                let result = self.text(out, "  \\n");
+                let result = self.text_inner(out, "  \\n");
                 self.message_indent.clear();
                 result?;
                 if self.colour {
@@ -3912,7 +4164,7 @@ impl Surface {
             }
         }
         if fragment.is_empty() {
-            self.text(out, "\n      (empty fragment)")?;
+            self.text_inner(out, "\n      (empty fragment)")?;
         }
         Ok(())
     }
@@ -3925,6 +4177,7 @@ impl Surface {
     }
 
     pub fn begin_input_turn(&mut self, out: &mut impl Write, source: &str) -> io::Result<()> {
+        self.live_turn_finalized = false;
         let marker = match source {
             "CLI" => "›".to_owned(),
             other => format!("{other} ›"),
@@ -3946,13 +4199,25 @@ impl Surface {
         user_band: bool,
         labelled: bool,
     ) -> io::Result<()> {
+        self.with_main_transcript_sink(out, |surface, sink| {
+            surface.begin_turn_inner(sink, marker, user_band, labelled)
+        })
+    }
+
+    fn begin_turn_inner(
+        &mut self,
+        out: &mut impl Write,
+        marker: &str,
+        user_band: bool,
+        labelled: bool,
+    ) -> io::Result<()> {
         if self.message_band {
             queue!(out, ResetColor)?;
             self.message_band = false;
         }
         self.clear(out)?;
-        self.flush_responses(out)?;
-        self.flush_explored(out)?;
+        self.flush_responses_inner(out)?;
+        self.flush_explored_inner(out)?;
         if self.has_transcript_block {
             write!(out, "\r\n\r\n")?;
         } else {
@@ -4111,21 +4376,25 @@ impl Surface {
         if self.stats_open() && editor.is_some() && elapsed.is_none() {
             return self.paint_stats(out);
         }
+        let metrics = self.layout();
+        let theme = self.surface_theme();
+        if self.inspect_alt_screen && expanded {
+            return self.paint_inspect_frame(out, state, elapsed, theme, metrics);
+        }
         if state.complete || (editor.is_some() && elapsed.is_none()) {
             self.flush_responses(out)?;
         }
-        let theme = self.surface_theme();
         let mut lines = Vec::new();
         for steer in &self.queued_steers {
             lines.push(clipped(
                 &format!("  › [Steer] {steer}"),
-                self.columns.saturating_sub(1),
+                metrics.available_width,
             ));
         }
         if self.execution_paused {
             lines.push(clipped(
                 "  Paused - Enter steer note, R to resume, Esc to cancel",
-                self.columns.saturating_sub(1),
+                metrics.available_width,
             ));
         }
         lines.extend(active_status(state, elapsed, expanded));
@@ -4133,20 +4402,20 @@ impl Surface {
             if let Some(progress) = state.task_progress.as_ref() {
                 lines.extend(super::transcript::format_task_progress_lines(
                     progress,
-                    self.columns,
+                    metrics.available_width,
                 ));
             }
             if let Some(explored) = self.transcript.open_explored() {
                 lines.extend(super::transcript::format_explored_group_lines(
                     explored,
-                    self.columns,
+                    metrics.available_width,
                 ));
             }
         }
         let has_active_status = !lines.is_empty();
         if !expanded {
             for line in &mut lines {
-                *line = clipped(line, self.columns.saturating_sub(1));
+                *line = clipped(line, metrics.available_width);
             }
         }
         let suggestion_limit = if self.height < 8 {
@@ -4167,15 +4436,19 @@ impl Surface {
         let selected_visible = selected_suggestion.saturating_sub(suggestion_start_index);
         let suggestion_start = lines.len();
         lines.extend(visible_suggestions.iter().enumerate().map(|(index, item)| {
-            format!(
-                "  {} {}  {}",
-                if index == selected_visible {
-                    '›'
-                } else {
-                    ' '
-                },
-                item.command,
-                item.description
+            clipped(
+                &format!(
+                    "{}{} {}  {}",
+                    metrics.margin,
+                    if index == selected_visible {
+                        '›'
+                    } else {
+                        ' '
+                    },
+                    item.command,
+                    item.description
+                ),
+                metrics.available_width,
             )
         }));
         let suggestion_range = suggestion_start..lines.len();
@@ -4187,28 +4460,30 @@ impl Surface {
                 } else {
                     "    Work · PgUp/PgDn · Ctrl+L earlier · Ctrl+O close"
                 },
-                self.columns.saturating_sub(1),
+                metrics.available_width,
             ));
         } else if editor.is_none() && elapsed.is_some() {
             lines.push(clipped(
                 "    Ctrl+O work · Ctrl+C stop",
-                self.columns.saturating_sub(1),
+                metrics.available_width,
             ));
         }
         if self.awaiting_approval {
             if self.height >= 8 {
                 lines.push(String::new());
             }
-            lines.extend(self.approval_choice.lines(self.columns, self.height));
+            for row in self.approval_choice.lines(metrics.available_width, metrics.height) {
+                lines.push(clipped(&row, metrics.available_width));
+            }
             lines.push(String::new());
         }
         let mut cursor: Option<(u16, u16)> = None;
         let mut composer_band: Option<std::ops::Range<usize>> = None;
         let mut composer_draft: Option<std::ops::Range<usize>> = None;
-        let available_width = self.available_width();
-        let margin = self.panel_margin();
-        let margin_w = margin.width();
-        let inner_width = available_width.saturating_sub(margin_w).max(1);
+        let available_width = metrics.available_width;
+        let margin = metrics.margin;
+        let margin_w = metrics.margin_width;
+        let inner_width = metrics.content_width;
         let composer_style = composer_band_style_for(self.colour, theme, self.truecolor);
         let is_placeholder = editor.is_some_and(|editor| editor.text.is_empty());
         let voice_logical_row = voice_status.map(|_| lines.len());
@@ -4216,9 +4491,9 @@ impl Surface {
             lines.push(clipped(&format!("{margin}{status}"), available_width));
         }
         if let Some(editor) = editor {
-            let editor_cols = inner_width;
+            let editor_cols = metrics.composer_width;
             let tinted = composer_style.is_some();
-            let rule_width = inner_width.max(1);
+            let rule_width = metrics.rule_width.max(1);
             lines.push(format!("{margin}{}", "─".repeat(rule_width)));
             let max_rows = if self.height >= 18 {
                 6
@@ -4361,7 +4636,7 @@ impl Surface {
             history_rows = log.anchored_page(
                 self.detail_anchor,
                 self.detail_capacity,
-                self.columns.saturating_sub(1),
+                metrics.available_width,
                 self.diagnostics,
             );
             if history_rows.is_empty() && self.detail_capacity > 0 {
@@ -4568,6 +4843,152 @@ impl Surface {
         self.last_panel_stamp = Some(stamp);
         self.last_voice_layout = voice_layout;
         self.last_voice_row = voice_row;
+        out.flush()
+    }
+
+    fn paint_inspect_frame(
+        &mut self,
+        out: &mut impl Write,
+        state: &ChatState,
+        elapsed: Option<Duration>,
+        theme: Option<ThemeColors>,
+        metrics: LayoutMetrics,
+    ) -> io::Result<()> {
+        let mut status_lines = active_status(state, elapsed, true);
+        for line in &mut status_lines {
+            *line = clipped(line, metrics.available_width);
+        }
+        let header = if self.diagnostics {
+            "  Session logs"
+        } else {
+            "  Work"
+        };
+        let header = if self.title.is_empty() {
+            clipped(header, metrics.available_width)
+        } else {
+            clipped(
+                &format!("{header} · {}", clean(&self.title)),
+                metrics.available_width,
+            )
+        };
+        let controls = clipped(
+            if self.diagnostics {
+                "  Session logs · PgUp/PgDn · Ctrl+O or Esc close"
+            } else {
+                "  Work · PgUp/PgDn · Ctrl+L earlier · Ctrl+O or Esc close"
+            },
+            metrics.available_width,
+        );
+        let (footer_left, footer_status, _) = self.footer();
+        let footer_line = clipped(&format!("{footer_left}{footer_status}"), metrics.available_width);
+        let chrome_rows = 3 + status_lines.len();
+        self.detail_capacity = metrics.height.saturating_sub(chrome_rows).max(1);
+        let fallback;
+        let log = if self.work.lines.is_empty() {
+            fallback = {
+                let mut log = WorkLog::default();
+                log.snapshot(state);
+                log
+            };
+            &fallback
+        } else {
+            &self.work
+        };
+        let mut history_rows = log.anchored_page(
+            self.detail_anchor,
+            self.detail_capacity,
+            metrics.available_width,
+            self.diagnostics,
+        );
+        if history_rows.is_empty() {
+            history_rows.push(clipped("  No work recorded yet.", metrics.available_width));
+        }
+
+        let mut layout_hasher = DefaultHasher::new();
+        self.columns.hash(&mut layout_hasher);
+        self.height.hash(&mut layout_hasher);
+        self.diagnostics.hash(&mut layout_hasher);
+        self.link.hash(&mut layout_hasher);
+        self.executor_degraded.hash(&mut layout_hasher);
+        header.hash(&mut layout_hasher);
+        history_rows.hash(&mut layout_hasher);
+        controls.hash(&mut layout_hasher);
+        footer_line.hash(&mut layout_hasher);
+        let layout_hash = layout_hasher.finish();
+        let mut full_hasher = DefaultHasher::new();
+        layout_hash.hash(&mut full_hasher);
+        status_lines.hash(&mut full_hasher);
+        let stamp = RenderStamp {
+            hash: full_hasher.finish(),
+            layout_hash,
+            status_row: None,
+        };
+        if self.last_panel_stamp == Some(stamp) {
+            return Ok(());
+        }
+
+        queue!(
+            out,
+            crossterm::cursor::MoveTo(0, 0),
+            Clear(ClearType::All)
+        )?;
+        let mut widths = Vec::new();
+        let palette = theme.unwrap_or_else(|| dark_theme_colors(self.truecolor));
+        if self.colour {
+            queue!(
+                out,
+                SetForegroundColor(palette.path),
+                SetAttribute(Attribute::Bold)
+            )?;
+        }
+        write!(out, "{header}")?;
+        if self.colour {
+            queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
+        }
+        widths.push(header.width());
+        for row in &history_rows {
+            write!(out, "\r\n")?;
+            render_activity_line(out, row, state, theme, self.colour)?;
+            widths.push(row.width());
+        }
+        for row in &status_lines {
+            write!(out, "\r\n")?;
+            render_activity_line(out, row, state, theme, self.colour)?;
+            widths.push(row.width());
+        }
+        write!(out, "\r\n")?;
+        if self.colour {
+            queue!(out, SetForegroundColor(palette.chrome))?;
+        }
+        write!(out, "{controls}")?;
+        if self.colour {
+            queue!(out, ResetColor)?;
+        }
+        widths.push(controls.width());
+        write!(out, "\r\n{footer_left}")?;
+        if self.colour {
+            let color = if self.executor_degraded {
+                Color::Yellow
+            } else {
+                match self.link {
+                    Some(true) => Color::Green,
+                    Some(false) => Color::Red,
+                    None => Color::DarkGrey,
+                }
+            };
+            queue!(out, SetForegroundColor(color))?;
+        }
+        write!(out, "{footer_status}")?;
+        if self.colour {
+            queue!(out, ResetColor)?;
+        }
+        widths.push(footer_line.width());
+
+        self.panel_rows = widths.len() as u16;
+        self.panel_cursor_row = self.panel_rows.saturating_sub(1);
+        self.panel_cursor_column = widths.last().copied().unwrap_or(0) as u16;
+        self.panel_line_widths = widths;
+        self.last_panel_stamp = Some(stamp);
         out.flush()
     }
 
@@ -6305,7 +6726,7 @@ mod recording_row_update_tests {
             .find(|line| line.contains("────"))
             .expect("rule row present");
         let dashes = rule_row.chars().filter(|c| *c == '─').count();
-        assert_eq!(dashes, 157);
+        assert_eq!(dashes, 156);
         let (footer_left, footer_status, _) = surface.footer();
         assert_eq!(footer_left.width() + footer_status.width(), 158);
         assert!(rendered.contains("  cortex-m0 · high · Context 7%"));
@@ -6544,7 +6965,14 @@ mod recording_row_update_tests {
 
     #[test]
     fn composer_keystrokes_multiline_stream_and_resize_never_drift_or_wrap_rules() {
-        for &(cols, rows) in &[(40u16, 16u16), (80, 24), (120, 36), (180, 45), (240, 50)] {
+        for &(cols, rows) in &[
+            (40u16, 16u16),
+            (80, 24),
+            (120, 36),
+            (180, 45),
+            (240, 50),
+            (300, 50),
+        ] {
             let mut surface = Surface::new(cols, rows, true);
             let mut out = Vec::new();
             let state = ChatState::default();
@@ -6575,7 +7003,7 @@ mod recording_row_update_tests {
                 assert!(surface.panel_cursor_row < surface.panel_rows);
             }
             let rendered = crate::core::terminal_text::clean(&String::from_utf8(out).unwrap());
-            let expected_rule_len = usize::from(cols) - 1 - if cols >= 24 { 2 } else { 0 };
+            let expected_rule_len = LayoutMetrics::from_terminal(usize::from(cols), usize::from(rows)).rule_width;
             assert!(
                 rendered.contains(&"─".repeat(expected_rule_len)),
                 "{cols}x{rows}: expected unbroken rule of {expected_rule_len} dashes"
@@ -6757,5 +7185,186 @@ mod recording_row_update_tests {
             assert!(typed_raw.contains(prompt_fg), "typed missing {prompt_fg}: {typed_raw:?}");
             assert!(typed_raw.contains(text_fg), "typed missing {text_fg}: {typed_raw:?}");
         }
+    }
+
+    #[test]
+    fn layout_metrics_enforces_right_guard_across_all_widths_and_components() {
+        for cols in [16usize, 24, 40, 80, 100, 120, 160, 200, 240, 300] {
+            let m = LayoutMetrics::from_terminal(cols, 30);
+            assert!(
+                m.margin_width + m.content_width <= cols.saturating_sub(1),
+                "cols={cols}: margin {} + content {} exceeded cols-1",
+                m.margin_width,
+                m.content_width
+            );
+            assert_eq!(m.available_width, m.margin_width + m.content_width);
+            assert_eq!(m.rule_width, m.content_width);
+            assert_eq!(m.composer_width, m.content_width);
+            assert_eq!(m.footer_width, m.available_width);
+            assert!(m.margin_width + m.user_band_width <= m.available_width);
+            assert!(m.prose_width <= m.available_width);
+            assert!(m.code_width <= m.content_width);
+
+            let mut surface = Surface::new(cols as u16, 30, false);
+            surface.set_runtime_metadata_full(
+                "very-long-model-identifier-for-width-testing",
+                "high",
+                Some((5000, 16384)),
+                true,
+                Some("global"),
+                true,
+            );
+            surface.set_link(Some(true));
+            surface.set_awaiting_approval(true);
+            let suggestions = super::super::slash::suggestions("/");
+            let state = ChatState {
+                task_progress: Some(crate::domain::services::chat::TaskProgressState {
+                    completed: 1,
+                    total: 2,
+                    steps: vec![
+                        crate::domain::services::chat::TaskProgressItem {
+                            id: "1".into(),
+                            title: "A very long task step description spanning across columns cleanly".into(),
+                            status: crate::domain::services::chat::TaskProgressStatus::Completed,
+                        },
+                        crate::domain::services::chat::TaskProgressItem {
+                            id: "2".into(),
+                            title: "Second long task step description".into(),
+                            status: crate::domain::services::chat::TaskProgressStatus::InProgress,
+                        },
+                    ],
+                }),
+                ..Default::default()
+            };
+            let editor = Editor::default();
+            let mut out = Vec::new();
+            surface
+                .paint_with_commands(
+                    &mut out,
+                    &state,
+                    false,
+                    Some(Duration::from_secs(1)),
+                    Some(&editor),
+                    None,
+                    &suggestions,
+                    0,
+                    None,
+                    true,
+                )
+                .unwrap();
+            assert!(
+                surface.panel_line_widths.iter().all(|w| *w <= m.available_width && *w < cols),
+                "cols={cols}: panel line exceeded guard: widths={:?}, available={}",
+                surface.panel_line_widths,
+                m.available_width
+            );
+        }
+    }
+
+    #[test]
+    fn inspect_alt_screen_preserves_chronological_main_order_across_toggle() {
+        let mut surface = Surface::new(80, 24, false);
+        let mut out = Vec::new();
+        let state = ChatState::default();
+        let editor = Editor::default();
+
+        surface.begin_user_turn(&mut out).unwrap();
+        surface.user_prompt_text(&mut out, "First question").unwrap();
+        surface.begin_assistant_turn(&mut out).unwrap();
+        surface.assistant_text(&mut out, "First answer.\n").unwrap();
+        surface.work("earlier-log-entry");
+        surface.paint(&mut out, &state, false, None, Some(&editor), None).unwrap();
+
+        // Enter Ctrl+O inspect view on alternate screen.
+        let before_alt = out.len();
+        surface.open_inspect_view(&mut out).unwrap();
+        assert!(surface.inspect_open());
+        surface.paint(&mut out, &state, true, None, Some(&editor), None).unwrap();
+        let alt_slice = String::from_utf8(out[before_alt..].to_vec()).unwrap();
+        assert!(alt_slice.contains("\x1b[?1049h"));
+        assert!(alt_slice.contains("earlier-log-entry"));
+
+        // Any streaming output while inspect view is open buffers off the alt screen.
+        let before_stream = out.len();
+        surface.begin_assistant_turn(&mut out).unwrap();
+        surface.assistant_text(&mut out, "Second answer.\n").unwrap();
+        surface.finish_live_turn(&mut out, super::super::transcript::TurnOutcome::Completed, 1200).unwrap();
+        assert_eq!(out.len(), before_stream, "must not pollute alternate screen");
+
+        // Leaving inspect view restores main screen and replays deferred output in order.
+        let before_close = out.len();
+        surface.close_inspect_view(&mut out).unwrap();
+        assert!(!surface.inspect_open());
+        let after_close = String::from_utf8(out[before_close..].to_vec()).unwrap();
+        assert!(after_close.contains("\x1b[?1049l"));
+        assert!(after_close.contains("Second answer."));
+        assert!(after_close.contains("✓ Completed · 1s"));
+
+        // Composer paints right below the newest answer on main screen.
+        let before_composer = out.len();
+        surface.paint(&mut out, &state, false, None, Some(&editor), None).unwrap();
+        let full = String::from_utf8(out).unwrap();
+        let pos_ans1 = full.find("First answer.").unwrap();
+        let pos_ans2 = full.find("Second answer.").unwrap();
+        let pos_done = full.find("✓ Completed · 1s").unwrap();
+        let pos_comp = before_composer;
+        assert!(pos_ans1 < pos_ans2 && pos_ans2 < pos_done && pos_done < pos_comp);
+    }
+
+    #[test]
+    fn single_turn_finalizer_and_completed_task_progress_avoid_duplicates() {
+        let mut surface = Surface::new(100, 30, false);
+        let mut out = Vec::new();
+        let mut state = ChatState {
+            total_ms: Some(19_000),
+            ..Default::default()
+        };
+        surface.work_turn("Run check");
+        surface.record_event(&state, "done");
+        assert!(
+            !surface.work.lines.iter().any(|(line, _, _)| line.contains("✓ Completed")),
+            "record_event(done) must not duplicate completion line in WorkLog"
+        );
+        surface
+            .finish_live_turn(&mut out, super::super::transcript::TurnOutcome::Completed, 19_000)
+            .unwrap();
+        surface
+            .finish_live_turn(&mut out, super::super::transcript::TurnOutcome::Completed, 19_000)
+            .unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert_eq!(rendered.matches("✓ Completed · 19s").count(), 1);
+        assert_eq!(
+            surface
+                .work
+                .lines
+                .iter()
+                .filter(|(line, _, _)| line.contains("✓ Completed"))
+                .count(),
+            1
+        );
+
+        // Completed N-of-N TaskProgress must not render in the active live spinner area.
+        state.task_progress = Some(crate::domain::services::chat::TaskProgressState {
+            completed: 2,
+            total: 2,
+            steps: vec![
+                crate::domain::services::chat::TaskProgressItem {
+                    id: "1".into(),
+                    title: "Step 1".into(),
+                    status: crate::domain::services::chat::TaskProgressStatus::Completed,
+                },
+                crate::domain::services::chat::TaskProgressItem {
+                    id: "2".into(),
+                    title: "Step 2".into(),
+                    status: crate::domain::services::chat::TaskProgressStatus::Completed,
+                },
+            ],
+        });
+        let mut active_out = Vec::new();
+        surface
+            .paint(&mut active_out, &state, false, Some(Duration::from_secs(2)), None, None)
+            .unwrap();
+        let active_text = String::from_utf8(active_out).unwrap();
+        assert!(!active_text.contains("Task progress · 2 of 2"));
     }
 }
