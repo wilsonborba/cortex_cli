@@ -1,3 +1,8 @@
+## 0.12.1
+
+- Replace the blue-tinted input composer and user message bands with neutral grey backgrounds in dark and light terminal themes, including exact xterm-256 grayscale ramp values when truecolor is not active.
+- Give typed user text stronger, readable foreground contrast while keeping the `>` prompt and empty composer placeholders (`Message Cortex`, `Steer active turn...`, `Steer Cortex...`) softer even when `COLORFGBG` is unset.
+
 ## 0.9.11
 
 - Discover /connect from the slash menu, or use /connect openrouter. Choose a provider, enter a masked device key, verify it through Cortex without a model generation, and choose a model for this chat or explicitly save an account default for new chats. Existing keys survive failed replacement checks; disconnecting changes only the device keyring. Requires API2.16 for guided verification/account model defaults.
