@@ -1,3 +1,9 @@
+## 0.13.0
+
+- Unify live conversation turns, execution items, assistant answers, and saved history into a chronological `TranscriptStore` rendered directly in place.
+- Change `Ctrl+O` to expand and collapse details in place inside the active conversation instead of opening a separate alternate-screen work view, keeping `/logs` available on demand for session diagnostics.
+- Replace raw backend phase receipts and diagnostic dumps in primary conversation and `/resume` history with concise structured activity items (`Explored`, commands, diffs, subagents, commentary, and measured directory counts).
+
 ## 0.12.3
 
 - Remove all fixed 92, 96, 120, 144, and 160-column horizontal width clamps across user message bands, assistant prose, fenced code/diffs, task progress, explored groups, session logs, and `/resume` pickers so the entire conversation fills the dynamic terminal width identically to the input bar and separator rules.
