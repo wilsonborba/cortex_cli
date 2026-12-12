@@ -1,10 +1,13 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fs,
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -79,6 +82,244 @@ struct ReplaceActionArgs {
 struct CommandActionArgs {
     cwd: String,
     argv: Vec<String>,
+    #[serde(default)]
+    background: Option<bool>,
+    #[serde(default)]
+    wait_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProcessTargetArgs {
+    #[serde(default)]
+    process_id: Option<String>,
+    #[serde(default)]
+    pid: Option<u32>,
+}
+
+impl ProcessTargetArgs {
+    fn resolve_pid(&self) -> Option<u32> {
+        if let Some(pid) = self.pid.filter(|p| *p > 0) {
+            return Some(pid);
+        }
+        self.process_id
+            .as_deref()
+            .and_then(|id| id.trim().strip_prefix("proc-").unwrap_or(id.trim()).parse::<u32>().ok())
+            .filter(|p| *p > 0)
+    }
+
+    fn display_id(&self) -> String {
+        if let Some(id) = self.process_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            id.trim().to_owned()
+        } else if let Some(pid) = self.pid {
+            pid.to_string()
+        } else {
+            "unknown".to_owned()
+        }
+    }
+}
+
+const MANAGED_TAIL_BYTES: usize = 16 * 1024;
+
+#[derive(Clone, Default)]
+pub struct ManagedProcessRegistry {
+    inner: Arc<Mutex<HashMap<u32, ManagedProcess>>>,
+}
+
+struct ManagedProcess {
+    pid: u32,
+    command: String,
+    cwd: String,
+    started_at: Instant,
+    child: Child,
+    stdout_tail: Arc<Mutex<VecDeque<u8>>>,
+    stderr_tail: Arc<Mutex<VecDeque<u8>>>,
+    stopped: bool,
+    exit_code: Option<i32>,
+    exit_signal: Option<i32>,
+}
+
+impl Drop for ManagedProcess {
+    fn drop(&mut self) {
+        if !self.stopped
+            && self.exit_code.is_none()
+            && self.exit_signal.is_none()
+            && let Ok(None) = self.child.try_wait()
+        {
+            terminate_process_tree(&mut self.child);
+        }
+    }
+}
+
+fn format_shell_command(argv: &[String]) -> String {
+    argv.iter()
+        .map(|arg| {
+            if !arg.is_empty()
+                && arg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_-./:@%=+,".contains(c))
+            {
+                arg.clone()
+            } else {
+                format!("'{}'", arg.replace('\'', "'\\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn spawn_tail_reader(mut pipe: impl Read + Send + 'static) -> Arc<Mutex<VecDeque<u8>>> {
+    let tail = Arc::new(Mutex::new(VecDeque::with_capacity(MANAGED_TAIL_BYTES)));
+    let sink = tail.clone();
+    thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Ok(mut guard) = sink.lock() {
+                        for &byte in &buf[..n] {
+                            if guard.len() == MANAGED_TAIL_BYTES {
+                                guard.pop_front();
+                            }
+                            guard.push_back(byte);
+                        }
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    });
+    tail
+}
+
+fn tail_to_string(tail: &Arc<Mutex<VecDeque<u8>>>) -> String {
+    let Ok(guard) = tail.lock() else {
+        return String::new();
+    };
+    let bytes: Vec<u8> = guard.iter().copied().collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn extract_exit_parts(status: &ExitStatus) -> (Option<i32>, Option<i32>) {
+    #[cfg(unix)]
+    let signal = {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal()
+    };
+    #[cfg(not(unix))]
+    let signal = None;
+    (status.code(), signal)
+}
+
+impl ManagedProcessRegistry {
+    fn refresh_entry(entry: &mut ManagedProcess) {
+        if !entry.stopped
+            && entry.exit_code.is_none()
+            && entry.exit_signal.is_none()
+            && let Ok(Some(status)) = entry.child.try_wait()
+        {
+            let (code, signal) = extract_exit_parts(&status);
+            entry.exit_code = code;
+            entry.exit_signal = signal;
+        }
+    }
+
+    pub fn status(&self, pid: u32) -> String {
+        let Ok(mut guard) = self.inner.lock() else {
+            return format!("Not executed: could not access process {pid}.");
+        };
+        let Some(entry) = guard.get_mut(&pid) else {
+            return format!("Not executed: process {pid} is not managed by this session.");
+        };
+        Self::refresh_entry(entry);
+        let state = if entry.stopped {
+            "stopped"
+        } else if entry.exit_code.is_some() || entry.exit_signal.is_some() {
+            "exited"
+        } else {
+            "running"
+        };
+        serde_json::json!({
+            "process_id": entry.pid.to_string(),
+            "pid": entry.pid,
+            "status": state,
+            "outcome_kind": if state == "running" { "process_running" } else { "success" },
+            "exit_code": entry.exit_code,
+            "signal": entry.exit_signal,
+            "command": entry.command,
+            "cwd": entry.cwd,
+            "uptime_ms": entry.started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+            "stdout": tail_to_string(&entry.stdout_tail),
+            "stderr": tail_to_string(&entry.stderr_tail),
+        })
+        .to_string()
+    }
+
+    pub fn stop(&self, pid: u32) -> String {
+        let Ok(mut guard) = self.inner.lock() else {
+            return format!("Not executed: could not access process {pid}.");
+        };
+        let Some(entry) = guard.get_mut(&pid) else {
+            return format!("Not executed: process {pid} is not managed by this session.");
+        };
+        Self::refresh_entry(entry);
+        if !entry.stopped && entry.exit_code.is_none() && entry.exit_signal.is_none() {
+            terminate_process_tree(&mut entry.child);
+            if let Ok(Some(status)) = entry.child.try_wait() {
+                let (code, signal) = extract_exit_parts(&status);
+                entry.exit_code = code;
+                entry.exit_signal = signal;
+            }
+            entry.stopped = true;
+        }
+        serde_json::json!({
+            "process_id": entry.pid.to_string(),
+            "pid": entry.pid,
+            "status": "stopped",
+            "outcome_kind": "success",
+            "exit_code": entry.exit_code,
+            "signal": entry.exit_signal,
+            "command": entry.command,
+            "cwd": entry.cwd,
+            "stdout": tail_to_string(&entry.stdout_tail),
+            "stderr": tail_to_string(&entry.stderr_tail),
+        })
+        .to_string()
+    }
+
+    pub fn active_summaries(&self) -> Vec<(u32, String, String)> {
+        let Ok(mut guard) = self.inner.lock() else {
+            return Vec::new();
+        };
+        let mut active = Vec::new();
+        for entry in guard.values_mut() {
+            Self::refresh_entry(entry);
+            if !entry.stopped && entry.exit_code.is_none() && entry.exit_signal.is_none() {
+                active.push((entry.pid, entry.command.clone(), entry.cwd.clone()));
+            }
+        }
+        active.sort_by_key(|(pid, _, _)| *pid);
+        active
+    }
+
+    pub fn shutdown_all(&self) -> Vec<u32> {
+        let Ok(mut guard) = self.inner.lock() else {
+            return Vec::new();
+        };
+        let mut stopped = Vec::new();
+        for entry in guard.values_mut() {
+            Self::refresh_entry(entry);
+            if !entry.stopped && entry.exit_code.is_none() && entry.exit_signal.is_none() {
+                terminate_process_tree(&mut entry.child);
+                entry.stopped = true;
+                stopped.push(entry.pid);
+            }
+        }
+        stopped.sort_unstable();
+        stopped
+    }
 }
 
 fn digest_bytes(bytes: &[u8]) -> String {
@@ -312,11 +553,21 @@ pub fn execute_approved_action(
     preimage: &ActionPreimage,
     cancelled: &AtomicBool,
 ) -> Result<String, ToolError> {
-    execute_approved_action_with_deadline(
+    execute_approved_action_with_registry(request, preimage, cancelled, None)
+}
+
+pub fn execute_approved_action_with_registry(
+    request: &ToolRequest,
+    preimage: &ActionPreimage,
+    cancelled: &AtomicBool,
+    registry: Option<&ManagedProcessRegistry>,
+) -> Result<String, ToolError> {
+    execute_approved_action_with_deadline_and_registry(
         request,
         preimage,
         cancelled,
         Instant::now() + Duration::from_secs(30),
+        registry,
     )
 }
 
@@ -326,13 +577,29 @@ pub fn execute_approved_action_with_deadline(
     cancelled: &AtomicBool,
     deadline: Instant,
 ) -> Result<String, ToolError> {
+    execute_approved_action_with_deadline_and_registry(
+        request,
+        preimage,
+        cancelled,
+        deadline,
+        None,
+    )
+}
+
+pub fn execute_approved_action_with_deadline_and_registry(
+    request: &ToolRequest,
+    preimage: &ActionPreimage,
+    cancelled: &AtomicBool,
+    deadline: Instant,
+    registry: Option<&ManagedProcessRegistry>,
+) -> Result<String, ToolError> {
     if cancelled.load(Ordering::Acquire) {
         return Err(ToolError::ActionCancelled);
     }
     let root = std::env::current_dir()
         .and_then(|path| path.canonicalize())
         .map_err(|_| ToolError::InvalidWorkspace)?;
-    execute_approved_action_at_deadline(request, preimage, cancelled, &root, deadline)
+    execute_approved_action_at_deadline(request, preimage, cancelled, &root, deadline, registry)
 }
 
 #[cfg(test)]
@@ -348,6 +615,7 @@ fn execute_approved_action_at(
         cancelled,
         root,
         Instant::now() + Duration::from_secs(30),
+        None,
     )
 }
 
@@ -357,6 +625,7 @@ fn execute_approved_action_at_deadline(
     cancelled: &AtomicBool,
     root: &Path,
     deadline: Instant,
+    registry: Option<&ManagedProcessRegistry>,
 ) -> Result<String, ToolError> {
     if Instant::now() >= deadline {
         return Err(ToolError::ActionTimedOut);
@@ -421,10 +690,151 @@ fn execute_approved_action_at_deadline(
             if cancelled.load(Ordering::Acquire) {
                 return Err(ToolError::ActionCancelled);
             }
+            if args.background == Some(true) {
+                let Some(registry) = registry else {
+                    return Err(ToolError::ActionOutcomeUnknown);
+                };
+                return start_background_command(&args, cwd, cancelled, deadline, registry);
+            }
             run_command(&args, cwd, cancelled, deadline)
         }
         _ => Err(ToolError::ReadFailed),
     }
+}
+
+fn start_background_command(
+    args: &CommandActionArgs,
+    cwd: &Path,
+    cancelled: &AtomicBool,
+    deadline: Instant,
+    registry: &ManagedProcessRegistry,
+) -> Result<String, ToolError> {
+    if Instant::now() >= deadline {
+        return Err(ToolError::ActionTimedOut);
+    }
+    let mut command = Command::new(&args.argv[0]);
+    command
+        .args(&args.argv[1..])
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn().map_err(|_| ToolError::CommandNotStarted)?;
+    let pid = child.id();
+    let stdout_pipe = child.stdout.take().ok_or(ToolError::ReadFailed)?;
+    let stderr_pipe = child.stderr.take().ok_or(ToolError::ReadFailed)?;
+    let stdout_tail = spawn_tail_reader(stdout_pipe);
+    let stderr_tail = spawn_tail_reader(stderr_pipe);
+
+    let observe = Duration::from_millis(args.wait_ms.unwrap_or(650).clamp(100, 5_000));
+    let observe_until = (Instant::now() + observe).min(deadline);
+    let mut exited: Option<ExitStatus> = None;
+    while Instant::now() < observe_until {
+        if cancelled.load(Ordering::Acquire) {
+            terminate_process_tree(&mut child);
+            return Err(ToolError::ActionCancelled);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                exited = Some(status);
+                break;
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(25)),
+            Err(_) => {
+                terminate_process_tree(&mut child);
+                return Err(ToolError::ActionOutcomeUnknown);
+            }
+        }
+    }
+
+    if let Some(status) = exited {
+        thread::sleep(Duration::from_millis(40));
+        let (code, signal) = extract_exit_parts(&status);
+        return Ok(serde_json::json!({
+            "process_id": pid.to_string(),
+            "pid": pid,
+            "status": "exited",
+            "outcome_kind": if status.success() { "success" } else { "failed" },
+            "exit_code": code,
+            "signal": signal,
+            "cwd": cwd.display().to_string(),
+            "stdout": tail_to_string(&stdout_tail),
+            "stderr": tail_to_string(&stderr_tail),
+        })
+        .to_string());
+    }
+
+    let command_text = format_shell_command(&args.argv);
+    let cwd_text = cwd.display().to_string();
+    let mut guard = registry
+        .inner
+        .lock()
+        .map_err(|_| ToolError::ActionOutcomeUnknown)?;
+    guard.insert(
+        pid,
+        ManagedProcess {
+            pid,
+            command: command_text,
+            cwd: cwd_text.clone(),
+            started_at: Instant::now(),
+            child,
+            stdout_tail: stdout_tail.clone(),
+            stderr_tail: stderr_tail.clone(),
+            stopped: false,
+            exit_code: None,
+            exit_signal: None,
+        },
+    );
+    Ok(serde_json::json!({
+        "process_id": pid.to_string(),
+        "pid": pid,
+        "status": "running",
+        "outcome_kind": "process_running",
+        "cwd": cwd_text,
+        "stdout": tail_to_string(&stdout_tail),
+        "stderr": tail_to_string(&stderr_tail),
+    })
+    .to_string())
+}
+
+pub fn execute_session_process_tool(
+    request: &ToolRequest,
+    registry: &ManagedProcessRegistry,
+) -> Result<Option<String>, ToolError> {
+    let result = match request.name {
+        ToolName::ProcessStatus => {
+            let args: ProcessTargetArgs = serde_json::from_value(request.arguments.clone())
+                .map_err(|_| ToolError::ReadFailed)?;
+            match args.resolve_pid() {
+                Some(pid) => registry.status(pid),
+                None => format!(
+                    "Not executed: process {} is not managed by this session.",
+                    args.display_id()
+                ),
+            }
+        }
+        ToolName::ProcessStop => {
+            let args: ProcessTargetArgs = serde_json::from_value(request.arguments.clone())
+                .map_err(|_| ToolError::ReadFailed)?;
+            match args.resolve_pid() {
+                Some(pid) => registry.stop(pid),
+                None => format!(
+                    "Not executed: process {} is not managed by this session.",
+                    args.display_id()
+                ),
+            }
+        }
+        _ => return Ok(None),
+    };
+    if result.len() > MAX_TOOL_RESULT_BYTES {
+        return Err(ToolError::ResultTooLarge);
+    }
+    Ok(Some(result))
 }
 
 fn run_command(
@@ -501,6 +911,7 @@ fn run_command(
         thread::sleep(Duration::from_millis(25));
     };
     Ok(format_command_result(
+        &args.argv[0],
         &status,
         &stdout_capture,
         &stderr_capture,
@@ -750,18 +1161,50 @@ fn command_exit_description(status: &ExitStatus) -> String {
     "terminated without an exit code".into()
 }
 
+pub(crate) fn no_matches_message(program: &str) -> Option<&'static str> {
+    let bin = Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(program);
+    if matches!(bin, "lsof" | "pgrep") {
+        Some("No matching process found.")
+    } else if matches!(
+        bin,
+        "grep" | "egrep" | "fgrep" | "rg" | "ag" | "find" | "test" | "diff" | "["
+    ) {
+        Some("No matches found.")
+    } else {
+        None
+    }
+}
+
 fn format_command_result(
+    program: &str,
     status: &ExitStatus,
     stdout: &CapturedOutput,
     stderr: &CapturedOutput,
 ) -> String {
-    let mut output = format!(
-        "{}\nstdout:\n{}\nstderr:\n{}",
-        command_exit_description(status),
-        stdout.render("stdout", COMMAND_STREAM_RESULT_BYTES),
-        stderr.render("stderr", COMMAND_STREAM_RESULT_BYTES),
-    );
-    if stdout.total_bytes == 0 && stderr.total_bytes == 0 {
+    let no_matches = (status.code() == Some(1)
+        && stdout.total_bytes == 0
+        && stderr.total_bytes == 0)
+        .then(|| no_matches_message(program))
+        .flatten();
+    let mut output = if let Some(msg) = no_matches {
+        format!(
+            "{}\noutcome_kind: no_matches\nstdout:\n{}\nstderr:\n{}\n{msg}",
+            command_exit_description(status),
+            stdout.render("stdout", COMMAND_STREAM_RESULT_BYTES),
+            stderr.render("stderr", COMMAND_STREAM_RESULT_BYTES),
+        )
+    } else {
+        format!(
+            "{}\nstdout:\n{}\nstderr:\n{}",
+            command_exit_description(status),
+            stdout.render("stdout", COMMAND_STREAM_RESULT_BYTES),
+            stderr.render("stderr", COMMAND_STREAM_RESULT_BYTES),
+        )
+    };
+    if no_matches.is_none() && stdout.total_bytes == 0 && stderr.total_bytes == 0 {
         // A command that ran and found nothing is a result, unlike one that
         // did not run (Cortex 1.6).
         output.push_str("\nThe command ran and printed no output.");
@@ -849,7 +1292,9 @@ fn execute_readonly_at(request: &ToolRequest, root: &Path) -> Result<Option<Stri
         ToolName::InvokeSubagent
         | ToolName::ReplaceFileContent
         | ToolName::RunCommand
-        | ToolName::RequestDecision => {
+        | ToolName::RequestDecision
+        | ToolName::ProcessStatus
+        | ToolName::ProcessStop => {
             return Ok(None);
         }
     };
@@ -1084,9 +1529,9 @@ fn grep(root: &Path, args: &GrepArgs) -> Result<String, ToolError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ActionPreimage, MAX_TOOL_RESULT_BYTES, ToolError, applied_change_result,
-        execute_approved_action_at, execute_approved_action_at_deadline, execute_readonly_at,
-        prepare_action_at,
+        ActionPreimage, MAX_TOOL_RESULT_BYTES, ManagedProcessRegistry, ToolError,
+        applied_change_result, execute_approved_action_at, execute_approved_action_at_deadline,
+        execute_readonly_at, execute_session_process_tool, no_matches_message, prepare_action_at,
     };
     use crate::domain::models::tools::ToolRequest;
     use serde_json::json;
@@ -1096,7 +1541,7 @@ mod tests {
         path::PathBuf,
         process::Command,
         sync::atomic::AtomicBool,
-        time::{Instant, SystemTime, UNIX_EPOCH},
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
 
     #[test]
@@ -1120,6 +1565,7 @@ mod tests {
                 &AtomicBool::new(false),
                 &root,
                 deadline,
+                None,
             ),
             Err(ToolError::ActionTimedOut)
         );
@@ -1149,6 +1595,7 @@ mod tests {
                 &AtomicBool::new(false),
                 &root,
                 deadline,
+                None,
             ),
             Err(ToolError::ActionTimedOut)
         );
@@ -1810,6 +2257,98 @@ mod tests {
             let output = run(&request(json!({"cwd":"~","argv":["pwd","-P"]}))).unwrap();
             assert!(output.contains(&*home.to_string_lossy()));
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn background_process_registry_tracks_status_and_stops_cleanly() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("cortex-cli-bg-{nonce}"));
+        fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let registry = ManagedProcessRegistry::default();
+        let request = ToolRequest::from_event(&json!({
+            "call_id": "30000000-0000-4000-8000-000000000020",
+            "name": "run_command",
+            "arguments": {
+                "cwd": ".",
+                "argv": ["python3", "-m", "http.server", "0"],
+                "background": true,
+                "wait_ms": 250
+            }
+        }))
+        .unwrap();
+        let preimage = prepare_action_at(&request, &root).unwrap();
+        let started_json = execute_approved_action_at_deadline(
+            &request,
+            &preimage,
+            &AtomicBool::new(false),
+            &root,
+            Instant::now() + Duration::from_secs(10),
+            Some(&registry),
+        )
+        .unwrap();
+        let started: serde_json::Value = serde_json::from_str(&started_json).unwrap();
+        assert_eq!(started["status"], "running");
+        let pid = started["pid"].as_u64().unwrap() as u32;
+        assert!(pid > 0);
+        assert_eq!(registry.active_summaries().len(), 1);
+
+        let status_req = ToolRequest::from_event(&json!({
+            "call_id": "30000000-0000-4000-8000-000000000021",
+            "name": "process_status",
+            "arguments": { "process_id": pid.to_string() }
+        }))
+        .unwrap();
+        let status_json = execute_session_process_tool(&status_req, &registry)
+            .unwrap()
+            .unwrap();
+        let status_val: serde_json::Value = serde_json::from_str(&status_json).unwrap();
+        assert_eq!(status_val["status"], "running");
+        assert_eq!(status_val["outcome_kind"], "process_running");
+        assert_eq!(status_val["process_id"], pid.to_string());
+
+        let stop_req = ToolRequest::from_event(&json!({
+            "call_id": "30000000-0000-4000-8000-000000000022",
+            "name": "process_stop",
+            "arguments": { "pid": pid }
+        }))
+        .unwrap();
+        let stop_json = execute_session_process_tool(&stop_req, &registry)
+            .unwrap()
+            .unwrap();
+        let stop_val: serde_json::Value = serde_json::from_str(&stop_json).unwrap();
+        assert_eq!(stop_val["status"], "stopped");
+        assert!(registry.active_summaries().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn no_matches_probe_commands_report_non_failure_status() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("cortex-cli-nomatch-{nonce}"));
+        fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        fs::write(root.join("sample.txt"), "hello world\n").unwrap();
+        let grep_req = ToolRequest::from_event(&json!({
+            "call_id": "30000000-0000-4000-8000-000000000023",
+            "name": "run_command",
+            "arguments": { "cwd": ".", "argv": ["grep", "NO_SUCH_TOKEN_XYZ", "sample.txt"] }
+        }))
+        .unwrap();
+        let preimage = prepare_action_at(&grep_req, &root).unwrap();
+        let output =
+            execute_approved_action_at(&grep_req, &preimage, &AtomicBool::new(false), &root)
+                .unwrap();
+        assert!(output.contains("outcome_kind: no_matches"), "{output}");
+        assert!(output.contains("No matches found."), "{output}");
+        assert_eq!(no_matches_message("lsof"), Some("No matching process found."));
         fs::remove_dir_all(root).unwrap();
     }
 }

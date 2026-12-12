@@ -43,11 +43,16 @@ const FILES: &[(&str, &[u8])] = &[
     ),
 ];
 pub fn cache() -> Option<PathBuf> {
-    std::env::var_os("XDG_CACHE_HOME")
+    std::env::var_os("CORTEX_COMMAND_SAFETY_DIR")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache")))
-        .map(|p| p.join("asodya/cortex/command-safety"))
+        .or_else(|| {
+            std::env::var_os("XDG_CACHE_HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache")))
+                .map(|p| p.join("asodya/cortex/command-safety"))
+        })
 }
 pub fn bundle_fingerprint() -> String {
     let mut hash = Sha256::new();
@@ -262,15 +267,19 @@ impl Supervisor {
     }
 
     pub fn assess(&self, request: &Request) -> LocalResult {
+        let Some(cache) = cache() else {
+            return LocalResult::Unavailable;
+        };
+        self.assess_with_cache(&cache, request)
+    }
+
+    fn assess_with_cache(&self, cache: &Path, request: &Request) -> LocalResult {
         let Ok(mut state) = self.state.try_lock() else {
             return LocalResult::Busy;
         };
         if state.retry_after.is_some_and(|at| Instant::now() < at) {
             return LocalResult::Busy;
         }
-        let Some(cache) = cache() else {
-            return LocalResult::Unavailable;
-        };
         if state
             .worker
             .as_mut()
@@ -280,7 +289,8 @@ impl Supervisor {
         }
         if state.worker.is_none() {
             if !cache.join("runtime").exists() {
-                state.retry_after = Some(Instant::now() + Duration::from_secs(60));
+                // Missing optional local runtime must stay non-blocking so subsequent
+                // commands can still evaluate fallback instead of hitting cooldown.
                 return LocalResult::Unavailable;
             }
             state.worker = Worker::start(&cache, self.location);
@@ -354,5 +364,38 @@ mod tests {
         );
         assert!(read_line_bounded(&mut BufReader::new(&b"{}"[..])).is_none());
         assert!(read_line_bounded(&mut BufReader::new(vec![b'a'; 131073].as_slice())).is_none());
+    }
+
+    #[test]
+    fn missing_runtime_returns_unavailable_without_cooldown_or_dir_creation() {
+        let missing = std::env::temp_dir().join(format!(
+            "cortex-missing-safety-runtime-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&missing);
+        let supervisor = Supervisor::default();
+        let request = crate::domain::models::command_safety::Request {
+            schema_version: 1,
+            operation_digest: "a".repeat(64),
+            command: crate::domain::models::command_safety::Command {
+                argv: vec!["pwd".into()],
+                cwd: "/tmp".into(),
+                execution_kind: "argv".into(),
+                shell: None,
+            },
+            task: crate::domain::models::command_safety::Task {
+                human_messages: vec![],
+            },
+            history: vec![],
+        };
+        assert!(matches!(
+            supervisor.assess_with_cache(&missing, &request),
+            LocalResult::Unavailable
+        ));
+        assert!(matches!(
+            supervisor.assess_with_cache(&missing, &request),
+            LocalResult::Unavailable
+        ));
+        assert!(!missing.exists());
     }
 }
