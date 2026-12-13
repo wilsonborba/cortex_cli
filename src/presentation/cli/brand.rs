@@ -1,7 +1,7 @@
 //! Welcome identity derived from the original Asodya image, never hand-drawn.
 //!
 //! The owner selected the dense, foreground-only ASCII32 and ASCII40 studies.
-//! Both come from `assets/asodya-logo.png`, using Chafa --format=symbols
+//! Both come from `src/presentation/cli/assets/asodya-logo.png`, using Chafa --format=symbols
 //! --symbols=ascii --fill=ascii --fg-only --colors=full --size=32x16 (or 40x20)
 //! --animate=off --threads=1 --work=9 --optimize=0 --polite=on --preprocess=on.
 //! Indexed assets preserve every glyph, mapping RGB instructions to the nearest
@@ -16,10 +16,10 @@ use crate::core::terminal_text::clean;
 use std::io::{self, Write};
 use unicode_width::UnicodeWidthStr;
 
-const TRUECOLOR: &str = include_str!("../../../assets/asodya-logo-32x16-truecolor.ansi");
-const INDEXED: &str = include_str!("../../../assets/asodya-logo-32x16-256.ansi");
-const LARGE_TRUECOLOR: &str = include_str!("../../../assets/asodya-logo-40x20-truecolor.ansi");
-const LARGE_INDEXED: &str = include_str!("../../../assets/asodya-logo-40x20-256.ansi");
+const TRUECOLOR: &str = include_str!("assets/asodya-logo-32x16-truecolor.ansi");
+const INDEXED: &str = include_str!("assets/asodya-logo-32x16-256.ansi");
+const LARGE_TRUECOLOR: &str = include_str!("assets/asodya-logo-40x20-truecolor.ansi");
+const LARGE_INDEXED: &str = include_str!("assets/asodya-logo-40x20-256.ansi");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LogoMode {
@@ -200,7 +200,7 @@ mod tests {
 
     #[test]
     fn embedded_brand_retains_the_original_image_and_bounded_color_grids() {
-        let png = include_bytes!("../../../assets/asodya-logo.png");
+        let png = include_bytes!("assets/asodya-logo.png");
         assert_eq!(
             format!("{:x}", Sha256::digest(png)),
             "6bd9b1d281521245729728dc815957d451d8c10b3cc1882e131f2eee36148d54"
