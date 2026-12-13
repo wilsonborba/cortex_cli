@@ -1,3 +1,8 @@
+## 0.13.2
+
+- Move the embedded terminal brand assets into `src/presentation/cli/assets/` and update `src/presentation/cli/brand.rs` asset paths to match.
+- Move the Android Keystore Java bridge `SessionCipher.java` into `src/dal/local/` beside `session_android.rs` and update `build.rs` to match.
+
 ## 0.13.1
 
 - Add rich inline and block terminal Markdown rendering across streaming, `Ctrl+O` expand/collapse, `/resume`, and terminal resize (headings, bold, italic, strikethrough, inline code, blue underlined OSC 8 links without duplicating `url`, nested/ordered/checkbox lists, blockquotes, horizontal rules, syntax-highlighted fenced code blocks, and Unicode box-drawn tables).
