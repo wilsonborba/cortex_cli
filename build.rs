@@ -2,7 +2,7 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
-    println!("cargo:rerun-if-changed=android/SessionCipher.java");
+    println!("cargo:rerun-if-changed=src/dal/local/SessionCipher.java");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("android") {
         return;
     }
@@ -16,7 +16,7 @@ fn main() {
         .arg(&android)
         .arg("-d")
         .arg(&out)
-        .arg("android/SessionCipher.java")
+        .arg("src/dal/local/SessionCipher.java")
         .status()
         .expect("run javac");
     assert!(javac.success(), "Could not compile Android Keystore bridge");
