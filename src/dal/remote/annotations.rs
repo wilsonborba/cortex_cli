@@ -75,7 +75,7 @@ impl AnnotationsClient {
         }
         let response = self
             .client
-            .get(format!("{}/me/notes/{note_id}?view=typed", self.base))
+            .get(format!("{}/notes/{note_id}?view=typed", self.base))
             .header(
                 "Cookie",
                 format!(
@@ -811,7 +811,7 @@ mod tests {
         let note = client.selected_note(NOTE).unwrap();
         let request = worker.join().unwrap();
         assert!(request.starts_with(&format!(
-            "GET /apps/annotations/v1/me/notes/{NOTE}?view=typed HTTP/1.1"
+            "GET /apps/annotations/v1/notes/{NOTE}?view=typed HTTP/1.1"
         )));
         let lower = request.to_lowercase();
         assert!(lower.contains("cookie: sid=fixture-session; csrf=fixture-csrf"));
