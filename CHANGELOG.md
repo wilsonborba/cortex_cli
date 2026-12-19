@@ -1,3 +1,8 @@
+## 0.13.3
+
+- Update the Annotations API caller in `src/dal/remote/annotations.rs` from `/me/notes/{note_id}?view=typed` to `/notes/{note_id}?view=typed` (PR #35, closes #34).
+- Leave Cortex's own `/me/settings` and `/me/events` routes unchanged.
+
 ## 0.13.2
 
 - Move the embedded terminal brand assets into `src/presentation/cli/assets/` and update `src/presentation/cli/brand.rs` asset paths to match.
